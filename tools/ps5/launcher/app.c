@@ -1,0 +1,487 @@
+#include <Python.h>
+#include "screen.h"
+#include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ps5platform/heap.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int opensmash_cpu_check(void);
+PyObject *PyInit_pyexpat(void);
+PyObject *PyInit__opensmash_io(void);
+PyObject *PyInit_zlib(void);
+PyObject *PyInit_binascii(void);
+PyObject *PyInit_math(void);
+void opensmash_services_pad(int);
+extern const struct _frozen opensmash_modules[];
+int sceUserServiceInitialize(const void *);
+int sceUserServiceGetInitialUser(int *);
+int scePadInit(void);
+int scePadOpen(int, int, int, const void *);
+int scePadReadState(int, void *);
+#ifdef OPENSMASH_PRIVATE_STARTUP_CHECK
+void boot_open_gamepads(void);
+int scePadGetHandle(int, int, int);
+#endif
+int scePadClose(int);
+
+int brp_python_isatty(int fd) { (void)fd; errno = ENOTTY; return 0; }
+
+/* OpenSmash's x86-64 target uses SSE for floating point. The SDK headers use
+ * the FreeBSD FLT_ROUNDS interface in CPython's decimal conversion. */
+int __flt_rounds(void) {
+    static const int c_modes[] = {1, 3, 2, 0};
+    unsigned mxcsr;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    return c_modes[(mxcsr >> 13) & 3];
+}
+
+static FILE *logfile;
+#ifdef OPENSMASH_PRIVATE_STARTUP_CHECK
+const char *opensmash_check_startup(const char *path);
+#include "gpu_vulkan.h"
+#endif
+#ifdef OPENSMASH_GAME_PLAYER
+#include "../../../runtime/ps5/roster.h"
+#include "../../../runtime/ps5/services.h"
+int opensmash_player_main(int argc, char **argv);
+uint64_t rt_now_ns(void);
+static int time_resource_reads;
+static int online_play;
+
+/* Use the title's own FILE objects for the PC player's console output. The
+ * launcher can start with no inherited host streams when opened from Home. */
+FILE *__wrap___stdoutp, *__wrap___stderrp;
+
+int __wrap_printf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int count = vfprintf(__wrap___stdoutp, format, args);
+    va_end(args);
+    return count;
+}
+
+int __wrap_puts(const char *s) {
+    return fputs(s, __wrap___stdoutp) == EOF ? EOF : fputc('\n', __wrap___stdoutp);
+}
+
+int __wrap_putchar(int c) { return fputc(c, __wrap___stdoutp); }
+#endif
+#if defined(OPENSMASH_GAME_PLAYER) || defined(OPENSMASH_PRIVATE_STARTUP_CHECK)
+#include "../../../runtime/ps5/romfs.h"
+#endif
+void opensmash_log(const char *format, ...) {
+    if (!logfile) return;
+    va_list ap;
+    va_start(ap, format);
+    vfprintf(logfile, format, ap);
+    va_end(ap);
+    fputc('\n', logfile);
+    fflush(logfile);
+}
+
+static int start_python(void) {
+    /* PS5 open() accepts O_CLOEXEC. Its fcntl(F_GETFD) returns EINVAL, which
+     * makes CPython close the successfully opened file while probing support. */
+    extern int _Py_open_cloexec_works;
+    _Py_open_cloexec_works = 1;
+    if (PyImport_AppendInittab("pyexpat", PyInit_pyexpat) < 0) return -1;
+    if (PyImport_AppendInittab("_opensmash_io", PyInit__opensmash_io) < 0) return -1;
+    if (PyImport_AppendInittab("zlib", PyInit_zlib) < 0 ||
+        PyImport_AppendInittab("binascii", PyInit_binascii) < 0 ||
+        PyImport_AppendInittab("math", PyInit_math) < 0) return -1;
+    PyImport_FrozenModules = opensmash_modules;
+    PyConfig cfg;
+    PyConfig_InitIsolatedConfig(&cfg);
+    cfg.install_signal_handlers = cfg.write_bytecode = cfg.site_import = cfg.user_site_directory = 0;
+    cfg.parse_argv = cfg.configure_c_stdio = 0;
+    cfg.use_hash_seed = 1;
+    cfg.hash_seed = 1;
+    cfg.module_search_paths_set = 1;
+    PyStatus status = PyConfig_SetString(&cfg, &cfg.program_name, L"/app0/eboot.bin");
+    wchar_t **roots[] = {&cfg.prefix, &cfg.exec_prefix, &cfg.base_prefix, &cfg.base_exec_prefix,
+                         &cfg.stdlib_dir, &cfg.home};
+    for (unsigned i = 0; i < sizeof(roots)/sizeof(*roots) && !PyStatus_Exception(status); ++i)
+        status = PyConfig_SetString(&cfg, roots[i], L"/app0");
+    if (!PyStatus_Exception(status)) status = PyConfig_SetString(&cfg, &cfg.executable, L"/app0/eboot.bin");
+    if (!PyStatus_Exception(status)) status = PyConfig_SetString(&cfg, &cfg.base_executable, L"/app0/eboot.bin");
+    if (!PyStatus_Exception(status)) status = PyWideStringList_Append(&cfg.argv, L"/app0/eboot.bin");
+    if (!PyStatus_Exception(status)) status = Py_InitializeFromConfig(&cfg);
+    int failed = PyStatus_Exception(status);
+    if (failed) opensmash_log("Interpreter: %s", status.err_msg ? status.err_msg : "initialization failed");
+    PyConfig_Clear(&cfg);
+    return failed ? -1 : 0;
+}
+
+static void log_python_error(void) {
+    PyObject *e = PyErr_GetRaisedException();
+    if (!e) return;
+    PyObject *trace = PyException_GetTraceback(e);
+    while (trace && PyTraceBack_Check(trace)) {
+        PyTracebackObject *tb = (PyTracebackObject *)trace;
+        PyCodeObject *code = PyFrame_GetCode(tb->tb_frame);
+        if (code) {
+            opensmash_log("Frame %s at line %d", PyUnicode_AsUTF8(code->co_name), PyFrame_GetLineNumber(tb->tb_frame));
+            Py_DECREF(code);
+        }
+        PyObject *next = Py_XNewRef((PyObject *)tb->tb_next);
+        Py_DECREF(trace); trace = next;
+    }
+    Py_XDECREF(trace);
+    PyObject *s = PyObject_Str(e);
+    const char *message = s ? PyUnicode_AsUTF8(s) : NULL;
+    opensmash_log("%s: %s", Py_TYPE(e)->tp_name, message ? message : "unknown error");
+    Py_XDECREF(s);
+    Py_DECREF(e);
+}
+
+#if defined(OPENSMASH_GAME_PLAYER) || defined(OPENSMASH_PRIVATE_STARTUP_CHECK)
+/* The game supplies the original NRO and matches it to its compiled module. */
+#ifdef OPENSMASH_GAME_PLAYER
+/* GIL held. Make one consistent copy for the renderer, including the
+ * generation actually mounted, independently of next launch's switches. */
+static int refresh_mod_list(void) {
+    PyObject *module = PyImport_ImportModule("service_mods");
+    PyObject *snapshot = module ? PyObject_CallMethod(module, "snapshot", NULL) : NULL;
+    PyObject *entries;
+    Ps5ModList list = {0};
+    int ok = snapshot && PyArg_ParseTuple(snapshot, "iO!", &list.patches, &PyList_Type, &entries);
+    if (ok) {
+        list.installed = (int)PyList_GET_SIZE(entries);
+        for (int i = 0; i < list.installed; ++i) {
+            const char *title;
+            int enabled, running;
+            if (!PyArg_ParseTuple(PyList_GET_ITEM(entries, i), "spp", &title, &enabled, &running)) {
+                ok = 0;
+                break;
+            }
+            list.enabled += enabled;
+            list.running += running;
+            if (i >= PS5_MOD_PREVIEW) continue;
+            snprintf(list.mods[i].title, sizeof list.mods[i].title, "%s", title);
+            list.mods[i].enabled = enabled;
+            list.mods[i].running = running;
+        }
+    }
+    if (ok) ps5_publish_mods(&list);
+    else log_python_error();
+    Py_XDECREF(snapshot);
+    Py_XDECREF(module);
+    return ok;
+}
+
+static int game_service(const char *page, int index) {
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *module = PyImport_ImportModule("services");
+    PyObject *result = module ? PyObject_CallMethod(module, "in_game", "si", page, index) : NULL;
+    int ok = result && PyObject_IsTrue(result) == 1;
+    if (PyErr_Occurred()) {
+        /* Never include account responses or browser URLs in diagnostics. */
+        opensmash_log("In-game service %s failed", page);
+        PyErr_Clear();
+    }
+    Py_XDECREF(result);
+    Py_XDECREF(module);
+    refresh_mod_list();
+    PyGILState_Release(gil);
+    return ok;
+}
+
+static int unlock_game_roster(void *save, size_t size) {
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *module = PyImport_ImportModule("addons");
+    PyObject *view = module ? PyMemoryView_FromMemory(save, (Py_ssize_t)size, PyBUF_WRITE) : NULL;
+    PyObject *result = view ? PyObject_CallMethod(module, "unlock_live_roster", "Os", view, getenv("SSBU_DATA_ROOT")) : NULL;
+    int added = result ? (int)PyLong_AsLong(result) : -1;
+    if (PyErr_Occurred()) { log_python_error(); added = -1; }
+    Py_XDECREF(result);
+    Py_XDECREF(view);
+    Py_XDECREF(module);
+    PyGILState_Release(gil);
+    return added;
+}
+
+static int prepare_game_nro(const char *folder, const char *name, const char *id, uint64_t base,
+                            size_t image_size, const void *raw, size_t raw_size) {
+    opensmash_log("Preparing %s from the game archive (%zu bytes)", name, raw_size);
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *module = PyImport_ImportModule("player_files");
+    PyObject *data = module ? PyBytes_FromStringAndSize(raw, (Py_ssize_t)raw_size) : NULL;
+    PyObject *result = data ? PyObject_CallMethod(module, "prepare_nro", "sssKKO", folder, name, id,
+                                                  (unsigned long long)base, (unsigned long long)image_size, data) : NULL;
+    int ok = result != NULL;
+    if (ok) opensmash_log("Prepared %s on PS5 from the game archive", name);
+    else log_python_error();
+    Py_XDECREF(result);
+    Py_XDECREF(data);
+    Py_XDECREF(module);
+    PyGILState_Release(gil);
+    return ok;
+}
+#endif
+static int read_player_files(void *source, uint64_t offset, void *dst, size_t size) {
+#ifdef OPENSMASH_GAME_PLAYER
+    const size_t total = size;
+    uint64_t start = time_resource_reads ? rt_now_ns() : 0;
+#endif
+    PyGILState_STATE gil = PyGILState_Ensure();
+#ifdef OPENSMASH_GAME_PLAYER
+    uint64_t acquired = time_resource_reads ? rt_now_ns() : 0;
+#endif
+    unsigned char *out = dst;
+    int ok = 1;
+    while (size) {
+        size_t take = size < (1u << 20) ? size : (1u << 20);
+        PyObject *data = PyObject_CallFunction((PyObject *)source, "Kn", (unsigned long long)offset, (Py_ssize_t)take);
+        ok = data && PyBytes_Check(data) && PyBytes_GET_SIZE(data) == (Py_ssize_t)take;
+        if (ok) memcpy(out, PyBytes_AS_STRING(data), take);
+        Py_XDECREF(data);
+        if (!ok) {
+            opensmash_log("Game resource read failed at byte %llu", (unsigned long long)offset);
+            log_python_error();
+            break;
+        }
+        out += take;
+        offset += take;
+        size -= take;
+    }
+    PyGILState_Release(gil);
+#ifdef OPENSMASH_GAME_PLAYER
+    if (time_resource_reads) {
+        uint64_t end = rt_now_ns();
+        if (end - start >= 100000000)
+            opensmash_log("[ps5-perf] game-data read at %.3f s, %zu bytes in %.2f ms (%.2f ms waiting for Python)",
+                          end / 1e9, total, (end - start) / 1e6, (acquired - start) / 1e6);
+    }
+#endif
+    return ok;
+}
+
+static const char *run_mounted_player(PyObject *setup, const char **program) {
+    const char *action = "Could not open game resources. See launch.log";
+#ifdef OPENSMASH_GAME_PLAYER
+    PyObject *entry_check = Py_False;
+#else
+    PyObject *entry_check = Py_True;
+#endif
+    PyObject *session = PyObject_CallMethod(setup, "player_filesystem", "sO", "/app0", entry_check);
+    PyObject *fs = session ? PyObject_CallMethod(session, "__enter__", NULL) : NULL;
+    if (fs) {
+        PyObject *size = PyObject_GetAttrString(fs, "size");
+        PyObject *read = size ? PyObject_GetAttrString(fs, "read") : NULL;
+        uint64_t bytes = size ? PyLong_AsUnsignedLongLong(size) : 0;
+        if (!PyErr_Occurred() && read && PyCallable_Check(read) && ps5_mount_romfs(read, bytes, read_player_files)) {
+            *program = "Version 13.0.5 identified";
+            opensmash_log("Native player mounted %llu bytes from the player's backup and update", (unsigned long long)bytes);
+#ifdef OPENSMASH_GAME_PLAYER
+            refresh_mod_list();
+#endif
+            Py_BEGIN_ALLOW_THREADS
+#ifdef OPENSMASH_GAME_PLAYER
+            /* Release the setup application's VideoOut buffers before Vulkan
+             * creates the game's swapchain on the same display. */
+            close_screen();
+            ps5_prepare_nro = prepare_game_nro;
+            ps5_unlock_roster = unlock_game_roster;
+#ifndef SSU_PLAYER_DIR
+#define SSU_PLAYER_DIR "/data/opensmash/build/13.0.5/player"
+#endif
+            char *args[] = {"OpenSmash", SSU_PLAYER_DIR, "--status", "5",
+                            online_play ? "--online" : NULL, NULL};
+            int rc = opensmash_player_main(online_play ? 5 : 4, args);
+            opensmash_log("OpenSmash player returned %d", rc);
+            open_screen();
+            action = "Game stopped. See player.log";
+#else
+            action = opensmash_check_startup("/app0/startup-check.img");
+#endif
+            Py_END_ALLOW_THREADS
+            ps5_unmount_romfs();
+        }
+        log_python_error();
+        Py_XDECREF(read);
+        Py_XDECREF(size);
+        PyObject *closed = PyObject_CallMethod(session, "__exit__", "OOO", Py_None, Py_None, Py_None);
+        Py_XDECREF(closed);
+        Py_DECREF(fs);
+    }
+    log_python_error();
+    Py_XDECREF(session);
+    return action;
+}
+#endif
+
+static const char *progress_base, *progress_update;
+void opensmash_build_progress(const char *message) {
+    opensmash_log("PS5 build: %s", message);
+    if (!progress_base || !progress_update) return;
+    if (!strncmp(message, "Opening the verified update", 27))
+        show_boot(BOOT_UPDATE, "Checking the game update");
+    else if (!strncmp(message, "Checking supplied DLC", 21))
+        show_boot(BOOT_DLC, "Checking add-ons");
+    else if (!strcmp(message, "Checking your local game build"))
+        show_boot(BOOT_VERIFY, "Verifying local game files");
+    else
+        show_boot(BOOT_BUILD, message);
+}
+
+static void refresh(PyObject *setup, int pad) {
+#ifdef OPENSMASH_GAME_PLAYER
+    opensmash_services_pad(pad);
+    int account_user = -1;
+    sceUserServiceGetInitialUser(&account_user);
+    PyObject *services = PyImport_ImportModule("services");
+    PyObject *mode = services ? PyObject_CallMethod(services, "home", "i", account_user) : NULL;
+    int signed_in = mode && PyUnicode_Check(mode) && PyUnicode_CompareWithASCIIString(mode, "online") == 0;
+    online_play = signed_in || (mode && PyUnicode_Check(mode) && PyUnicode_CompareWithASCIIString(mode, "ready") == 0);
+    ps5_services_bind(game_service, signed_in);
+    if (!mode) log_python_error();
+    Py_XDECREF(mode);
+    Py_XDECREF(services);
+    opensmash_log("Launch selection: %s", signed_in ? "online" : online_play ? "offline until sign-in" : "local");
+#endif
+    PyObject *result = PyObject_CallMethod(setup, "inspect_inputs", "sO", "/app0", Py_False);
+    const char *base, *update, *program;
+    if (result && PyArg_ParseTuple(result, "sss", &base, &update, &program)) {
+        opensmash_log("Backup: %s | Update: %s | Main: %s", base, update, program);
+        opensmash_log("Setup frame scanout: %d", show_boot(BOOT_UPDATE, "Checking the game update"));
+        const char *action = pad >= 0 ? "Press X to rescan" : "Controller unavailable";
+#if defined(OPENSMASH_GAME_PLAYER) || defined(OPENSMASH_PRIVATE_STARTUP_CHECK)
+#ifdef SSU_CONSOLE_BUILD
+        extern void ssu_stop_compilers(void);
+        progress_base = base;
+        progress_update = update;
+        PyObject *linked = PyObject_CallMethod(setup, "console_player", "ss", base, update);
+        ssu_stop_compilers();
+        progress_base = progress_update = NULL;
+        int ready = 0;
+        if (!linked || !PyArg_ParseTuple(linked, "is", &ready, &action)) {
+            log_python_error();
+            action = "Local build interrupted. See launch.log";
+        }
+        if (ready) {
+#endif
+        show_boot(BOOT_PLAY, "Starting the game");
+        action = run_mounted_player(setup, &program);
+#ifdef SSU_CONSOLE_BUILD
+        }
+#endif
+#else
+        progress_base = base;
+        progress_update = update;
+        PyObject *translated = PyObject_CallMethod(setup, "build_from_backup", "ss", base, update);
+        progress_base = progress_update = NULL;
+        if (!translated || !PyArg_ParseTuple(translated, "ss", &program, &action)) {
+            log_python_error();
+            action = "Local build interrupted. See launch.log";
+        }
+#endif
+        struct ps5_heap_stats heap = {0};
+        ps5_heap_stats(&heap);
+        opensmash_log("Title heap peak %zu MiB, libc fallbacks %llu", heap.peak_bytes >> 20, heap.libc_fallbacks);
+        opensmash_log("Result frame scanout: %d", show_screen(base, update, program, action));
+#ifdef SSU_CONSOLE_BUILD
+        Py_XDECREF(linked);
+#endif
+#if !defined(OPENSMASH_GAME_PLAYER) && !defined(OPENSMASH_PRIVATE_STARTUP_CHECK)
+        Py_XDECREF(translated);
+#endif
+#ifdef OPENSMASH_PRIVATE_STARTUP_CHECK
+        static int gpu_checked;
+        if (!gpu_checked) {
+            char gpu[512];
+            gpu_checked = 1;
+            opensmash_log("Checking the OpenSmash Vulkan device");
+            int ready = vk_probe(NULL, gpu, sizeof gpu);
+            opensmash_log("OpenSmash Vulkan device check %d: %s", ready, gpu);
+        }
+#endif
+    } else {
+        log_python_error();
+        opensmash_log("Error frame scanout: %d", show_screen("Scan interrupted", "See launch.log for details", "Pending", "Check the backup folder, then reopen the app"));
+    }
+    Py_XDECREF(result);
+}
+
+int main(void) {
+    mkdir("/data/opensmash", 0755);
+    logfile = fopen("/data/opensmash/launch.log", "w");
+    if (!logfile) logfile = fopen("/app0/launch.log", "w");
+    opensmash_log("OpenSmash PS5 startup");
+#ifdef OPENSMASH_GAME_PLAYER
+    __wrap___stderrp = fopen("/data/opensmash/player.log", "w");
+    __wrap___stdoutp = fopen("/data/opensmash/player-stdout.log", "w");
+    if (!__wrap___stderrp || !__wrap___stdoutp) {
+        opensmash_log("Could not open player logs (errno %d)", errno);
+        return 1;
+    }
+    /* Several game and renderer threads log through these streams. On PS5 an
+     * unbuffered shader message can issue one disk write per character while
+     * the renderer lock is held. The periodic status and fatal paths flush. */
+    static char error_buffer[32768], output_buffer[8192];
+    setvbuf(__wrap___stderrp, error_buffer, _IOFBF, sizeof error_buffer);
+    setvbuf(__wrap___stdoutp, output_buffer, _IOLBF, sizeof output_buffer);
+    opensmash_log("Player streams ready");
+    const char *save_root = "/data/opensmash/build";
+    time_resource_reads = access("/data/opensmash/performance.enabled", R_OK) == 0;
+    const char *test_matches = "/data/opensmash/playtest/matches.txt";
+    if (access(test_matches, R_OK) == 0) {
+        save_root = "/data/opensmash/playtest";
+        if (setenv("SSBU_DEBUG_MATCH_LIST", test_matches, 1)) {
+            opensmash_log("Could not select the offline test matches (errno %d)", errno);
+            return 1;
+        }
+        opensmash_log("Offline roster test using %s and a separate save", test_matches);
+    }
+    if (setenv("SSBU_DATA_ROOT", save_root, 1)) {
+        opensmash_log("Could not set the save root to %s (errno %d)", save_root, errno);
+        return 1;
+    }
+    if (access("/data/opensmash/roster-report.enabled", R_OK) == 0)
+        setenv("SSBU_CSS_LOG", "1", 1);
+    if (access("/data/opensmash/input-trace.enabled", F_OK) == 0 &&
+        setenv("SSBU_LAT_TRACE", "/data/opensmash/input-trace.log", 1) != 0)
+        opensmash_log("Could not enable the input trace (errno %d)", errno);
+    if (chdir("/data/opensmash") != 0)
+        opensmash_log("Cannot set the player working directory (errno %d)", errno);
+#endif
+    int rc = open_screen();
+    opensmash_log("VideoOut registration: %d", rc);
+    if (rc < 0) { close_screen(); return 1; }
+    opensmash_log("First frame scanout: %d", show_boot(BOOT_FILES, "Checking game files"));
+    int user, pad = -1;
+#ifdef OPENSMASH_PRIVATE_STARTUP_CHECK
+    boot_open_gamepads();
+    if (sceUserServiceGetInitialUser(&user) >= 0) pad = scePadGetHandle(user, 0, 0);
+#else
+    sceUserServiceInitialize(NULL);
+    if (sceUserServiceGetInitialUser(&user) >= 0 && scePadInit() >= 0) pad = scePadOpen(user, 0, 0, NULL);
+#endif
+    rc = opensmash_cpu_check();
+    opensmash_log("Native translated test failed cases (zero means pass): %d; pad handle: %d", rc, pad);
+    PyObject *setup = NULL, *check = NULL;
+    if (rc == 0 && start_python() == 0) {
+        setup = PyImport_ImportModule("launch_setup");
+        if (setup) check = PyObject_CallMethod(setup, "translator_check", NULL);
+        if (!check) log_python_error();
+    }
+    if (check) {
+        opensmash_log("On-console OpenSmash ARM64 lifter completed");
+        refresh(setup, pad);
+    } else {
+        opensmash_log("Initialization error frame scanout: %d", show_screen("Pending", "Pending", "Setup could not start", "See the app's launch.log for details"));
+    }
+    uint32_t previous = 0;
+    for (;;) {
+        usleep(33000);
+        _Alignas(16) unsigned char sample[256] = {0};
+        uint32_t buttons = 0;
+        if (pad >= 0 && scePadReadState(pad, sample) >= 0) memcpy(&buttons, sample, sizeof(buttons));
+        if (check && ((buttons & ~previous) & 0x4000)) refresh(setup, pad);
+        previous = buttons;
+    }
+}

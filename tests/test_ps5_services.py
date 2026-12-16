@@ -1,0 +1,345 @@
+"""PS5 in-game services, without a console, game assets, or a network."""
+from contextlib import nullcontext
+import hashlib
+import importlib.util
+import io
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import zipfile
+
+PS5 = Path(__file__).resolve().parents[1] / "tools/ps5"
+sys.path[:0] = [str(PS5 / "launcher"), str(PS5), str(PS5.parent)]
+import service_mods as mods
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64"
+                     and shutil.which("clang"), "Linux x64 clang required for the pthread harness")
+class NativeServices(unittest.TestCase):
+    def test_local_skin_snapshots(self):
+        self.run_native("live_skins", "ps5liveskinstest")
+
+    def test_settings_worker_mods_and_login(self):
+        self.run_native("services", "ps5servicestest")
+
+    def test_shader_writes_do_not_hold_up_first_use(self):
+        self.run_native("shader_writer", "ps5shaderwritertest")
+
+    def run_native(self, module, test):
+        with tempfile.TemporaryDirectory() as out:
+            exe = Path(out) / test
+            subprocess.run(["clang", "-std=gnu11", "-fshort-wchar", "-ffunction-sections", "-fdata-sections",
+                            "-Iruntime/linux/include", "-Iruntime/macos/include", "-Iruntime", "-O1", "-pthread",
+                            f"runtime/ps5/{module}.c", "runtime/linux/win32.c", f"tools/dev/{test}.c",
+                            "-Wl,--gc-sections", "-o", exe], cwd=PS5.parents[1], check=True, timeout=90)
+            run = subprocess.run([exe], capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
+class PlayerServices(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(mods, "ROOT", str(self.root)))
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.native = Mock()
+        self.enterContext(patch.dict(sys.modules, {
+            "_opensmash_io": self.native,
+            "account_service_config": SimpleNamespace(KEY="fixture"),
+        }))
+        spec = importlib.util.spec_from_file_location("ps5_menu", PS5 / "launcher/services.py")
+        self.s = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.s)
+        self.s.read_private = Mock(return_value="")
+        self.s.get_ticket = Mock(return_value=("Test player", 2000000000))
+        self.s.signin = Mock(return_value="example")
+        self.thread = self.enterContext(patch("_thread.start_new_thread"))
+        self.book = {"installed": {"one": {"title": "Sample", "file": "effect.zip", "folders": ["000"]}},
+                     "enabled": [], "generation": ""}
+        mods.save(self.book)
+
+    def test_patches_change_without_spawning_or_enabling_a_mod(self):
+        with patch("subprocess.Popen", side_effect=AssertionError("desktop helper")):
+            self.assertEqual(mods.snapshot(), (-1, [("Sample", False, False)]))
+            for expected in (1, 0, -1):
+                self.assertTrue(self.s.in_game("patch", 1))
+                self.assertEqual(mods.snapshot(), (expected, [("Sample", False, False)]))
+            self.assertTrue(self.s.in_game("patch", -1))
+            self.assertEqual(mods.patches(mods.state()), 0)
+        self.native.choose.assert_not_called()
+
+    def test_disabled_installation_does_not_block_signed_in_play(self):
+        self.s.read_private.return_value = "saved"
+        self.assertEqual(self.s.home(4), "online")
+        self.assertTrue(self.s.in_game("online"))
+        self.s.get_ticket.assert_called_once_with("saved")
+        self.thread.assert_called_once()
+        self.native.choose.assert_not_called()
+        self.s.signin.assert_not_called()
+
+    def test_unsigned_boot_no_prompt_cancel_and_retry(self):
+        self.assertEqual(self.s.home(4), "ready")
+        self.native.choose.assert_not_called()
+        self.s.signin.assert_not_called()
+        self.s.signin.side_effect = ["", "new"]
+        self.assertFalse(self.s.in_game("online"))
+        self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "ready")
+        self.assertTrue(self.s.in_game("online"))
+        self.s.get_ticket.assert_called_once_with("new")
+        self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "online")
+
+    def test_expired_session_prompts_only_on_selection(self):
+        self.s.read_private.return_value = "old"
+        self.s.get_ticket.side_effect = [self.s.SessionExpired(), self.s.SessionExpired(), ("Test player", 2000000000)]
+        self.assertEqual(self.s.home(4), "ready")
+        self.s.signin.assert_not_called()
+        self.assertTrue(self.s.in_game("online"))
+        self.s.signin.assert_called_once()
+
+    def test_forced_patches_and_selected_mods_remain_local(self):
+        self.s.read_private.return_value = "saved"
+        mods.change_patches(1)
+        self.assertEqual(self.s.home(4), "local")
+        self.assertFalse(self.s.in_game("online"))
+        self.book.update(enabled=["one"], generation="set-123")
+        mods.save(self.book)
+        self.assertEqual(self.s.home(4), "local")
+        self.assertFalse(self.s.in_game("online"))
+        self.s.get_ticket.assert_not_called()
+        self.s.signin.assert_not_called()
+
+    def test_changes_keep_mounted_overlay_alive_until_relaunch(self):
+        self.book.update(enabled=["one"], generation="set-123")
+        mods.save(self.book)
+        folder = self.root / "set-123"
+        folder.mkdir()
+        (folder / "overlay.bin").write_bytes(b"test")
+        image = Mock()
+        with patch.object(mods, "ModImage", return_value=image), mods.mount(object()) as mounted, \
+                patch.dict(sys.modules, {"mods": Mock(), "launch_setup": Mock(), "nca": Mock()}):
+            self.assertIs(mounted, image)
+            self.assertEqual(mods.snapshot()[1], [("Sample", True, True)])
+            self.native.choose.side_effect = [(self.s.X, 1), (0, 0), (self.s.BACK, 0)]
+            self.assertTrue(self.s.in_game("toggle", 0))
+            self.assertEqual(mods.snapshot()[1], [("Sample", False, True)])
+            self.assertEqual((folder/"overlay.bin").read_bytes(), b"test")
+        image.close.assert_called_once()
+        with mods.mount(None):
+            self.assertEqual(mods.snapshot()[1], [("Sample", False, False)])
+            self.assertFalse(folder.exists())
+
+    def test_live_textures_rebase_and_clear_without_switching_the_mounted_image(self):
+        setup, overlay = Mock(), Mock()
+        setup.player_filesystem.return_value = nullcontext(object())
+        overlay.mod_files.return_value = [("fighter/luigi/model/body/c01/a.nutexb", "a")]
+        self.native.local_skins.return_value = True
+        self.book.update(enabled=["one"], generation="set-234")
+        os.environ["OPENSMASH_SESSION_MODE"] = "local"
+        with patch.dict(sys.modules, {"mods": overlay, "launch_setup": setup}), \
+                patch.object(mods, "_mounted", "set-123"), patch.object(mods, "_at_boot", ()), \
+                patch.object(mods, "_running", ()), patch.object(mods, "_textures", side_effect=[[b"a"], [b"b"]]):
+            self.assertTrue(mods._try_live(self.book, self.native))
+            self.native.local_skins.assert_called_once_with([(b"a", b"b")])
+            self.assertEqual(mods._mounted, "set-123")
+            self.book["enabled"] = []
+            self.assertTrue(mods._try_live(self.book, self.native))
+            self.native.local_skins.assert_called_with([])
+            self.book["enabled"] = ["one"]
+            overlay.mod_files.return_value.append(("fighter/luigi/model/body/c01/a.numdlb", "b"))
+            self.assertFalse(mods._try_live(self.book, self.native))
+            overlay.mod_files.return_value.pop()
+            self.book["installed"]["one"]["profile"] = "ice_ball_c01"
+            self.assertFalse(mods._try_live(self.book, self.native))
+            self.book["installed"]["one"].pop("profile")
+            os.environ["OPENSMASH_SESSION_MODE"] = "online"
+            self.assertFalse(mods._try_live(self.book, self.native))
+            self.assertEqual(self.native.local_skins.call_count, 2)
+
+    def test_failed_commit_preserves_original_book_and_removes_new_overlay(self):
+        overlay = Mock()
+        overlay._apply.return_value = {"files": 1}
+        setup = Mock()
+        setup.player_filesystem.return_value = nullcontext(SimpleNamespace(size=1))
+        with patch.dict(sys.modules, {"mods": overlay, "launch_setup": setup, "nca": Mock()}), \
+                patch.object(mods, "save", side_effect=OSError("full")), self.assertRaises(OSError):
+            mods.enable("one", True)
+        setup.player_filesystem.assert_called_once_with(with_mods=False)
+        self.assertEqual(mods.state(), self.book)
+        self.assertFalse(list(self.root.glob("set-*")))
+
+    def test_shop_and_settings_share_the_same_library(self):
+        self.s.public_json = Mock(return_value={"_aRecords": [], "_aMetadata": {"_nRecordCount": 0}})
+        self.native.mod_view.side_effect = [(0, 0, ""), (self.s.INSTALLED, 0, ""), (self.s.BACK, 0, "")]
+        self.assertTrue(self.s.in_game("mods"))
+        pages = self.native.mod_view.call_args_list
+        self.assertEqual(pages[1].args[0], self.s.CATALOG)
+        self.assertEqual(pages[2].args[0], self.s.LIBRARY)
+        self.assertEqual(pages[2].args[5], [(0,"Sample","","",1)])
+
+    def test_preview_hosts_and_formats(self):
+        root = "https://images.gamebanana.com/img/ss/mods"
+        pic = {"_sBaseUrl":root, "_sFile530":"530-90_img.jpg","_sFile":"orig.png"}
+        item = {"_aPreviewMedia":{"_aImages":[pic]}}
+        self.assertEqual(list(self.s._preview_urls(item)), [root+"/530-90_img.jpg",root+"/orig.png"])
+        for name in ("../test.jpg", "file.exe", "//host/x.jpg", "bad.png?x=3"):
+            pic["_sFile530"] = name
+            self.assertEqual(list(self.s._preview_urls(item)), [root+"/orig.png"])
+        pic["_sBaseUrl"] = "https://images.gamebanana.com.example.org/img/ss/mods"
+        self.assertEqual(list(self.s._preview_urls(item)), [])
+
+    def test_paging_search_and_return(self):
+        s = self.s
+        s._previews = Mock()
+        page = [{"_sName":str(i), "_idRow":i+100} for i in range(8)]
+        s.public_json = Mock(side_effect=[{"_aRecords":p, "_aMetadata":{"_nRecordCount":9}}
+                                         for p in [page, page[:1], []]])
+        self.native.mod_view.side_effect = [(0,0,""),(s.NEXT,3,""),(0,0,""),(s.PREV,0,""),
+                                            (s.SEARCH,5,""),(s.DONE,0,"ABC 1"),(0,0,""),
+                                            (s.BACK,0,""),(s.BACK,0,"")]
+        s.catalog()
+        calls = self.native.mod_view.call_args_list
+        self.assertEqual(len(calls[1].args[5]),8)
+        self.assertEqual(calls[3].args[2:4],(2,2))
+        self.assertEqual(calls[5].args[0],s.KEYBOARD)
+        self.assertEqual(s.public_json.call_count,3)
+        self.assertIn("contains,ABC%201",s.public_json.call_args.args[0])
+        self.assertEqual(calls[-1].args[1],"")
+
+    def archive(self, paths):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name in paths:
+                archive.writestr(name, b"test resource")
+        payload = buffer.getvalue()
+        digest = hashlib.md5(payload, usedforsecurity=False).digest()
+        def receive(url, path, limit):
+            self.assertEqual(limit, len(payload))
+            Path(path).write_bytes(payload)
+            return 200, "", len(payload), digest
+        self.native.download.side_effect = receive
+        return {"_idRow": 3, "_sFile": "skin.zip", "_sDownloadUrl": "https://gamebanana.com/test",
+                "_sMd5Checksum": digest.hex(), "_nFilesize": len(payload), "_sAvResult": "clean"}
+
+    def test_browser_install_appears_once_in_settings_and_starts_disabled(self):
+        post = {"_idRow": 2, "_sName": "Second costume"}
+        file = self.archive(["pack/fighter/sample/model/body/c01/test.nutexb", "pack/ui/replace/test.bntx"])
+        self.s.public_json = Mock(side_effect=[
+            {"_aRecords": [post], "_aMetadata": {"_nRecordCount": 1}},
+            {"_aGame": {"_idRow": 6498}, "_aFiles": [file]},
+            {"_aRecords": [post], "_aMetadata": {"_nRecordCount": 1}},
+        ])
+        self.s._previews = Mock()
+        selections = iter([(self.s.X, 0, ""), (self.s.X, 0, ""), (self.s.X, 0, ""),
+                           (self.s.BACK, 0, ""), (self.s.BACK, 0, "")])
+        self.native.mod_view.side_effect = lambda kind, *_: next(selections) if kind!=self.s.WAIT else (0,0,"")
+        self.assertTrue(self.s.in_game("browse"))
+        self.assertEqual(mods.snapshot(), (-1, [("Sample", False, False), ("Second costume", False, False)]))
+        key = mods.install(post, file)
+        self.native.download.assert_called_once()
+        self.assertEqual(len(mods.state()["installed"]), 2)
+        path = self.root / "files" / key / "000/fighter/sample/model/body/c01/test.nutexb"
+        self.assertEqual(path.read_bytes(), b"test resource")
+
+    def test_invalid_archive_leaves_no_partial_install_and_keeps_first_mod(self):
+        post = {"_idRow": 2, "_sName": "Bad archive"}
+        for bad in ("../escape", "pack/plugin.nro", "pack/../../escape", "PACK/UI/IMAGE.BNTX"):
+            with self.subTest(bad=bad):
+                file = self.archive(["pack/ui/image.bntx", bad])
+                with self.assertRaises(ValueError):
+                    mods.install(post, file)
+                self.assertEqual(mods.state(), self.book)
+                self.assertFalse(list(self.root.glob(".install-*")))
+                self.assertFalse(list((self.root / "files").iterdir()))
+
+
+    def costume_zip(self, paths):
+        return self.archive(paths)
+
+    def assert_no_new_install(self):
+        self.assertEqual(mods.state(), self.book)
+        self.assertFalse(list(self.root.glob(".install-*")))
+        files = self.root / "files"
+        self.assertFalse(files.exists() and any(files.iterdir()))
+
+    def installed_names(self, key):
+        base = self.root / "files" / key
+        return sorted(p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file())
+
+    def test_costume_only_accepts_existing_slot_and_skips_plugin_code(self):
+        post = {"_idRow": 2, "_sName": "Blue Metal Luigi"}
+        body = "pack/fighter/luigi/model/body/c01/model.numdlb"
+        file = self.costume_zip([
+            "pack/plugin.nro",
+            body,
+            "pack/fighter/luigi/script/body/c01/script.bin",
+            "pack/config_param.toml",
+            "pack/param/fighter/luigi/c01/param.bin",
+            "pack/ui/replace/chara/chara_2/chara_2_mario_00.bntx",
+            "pack/ui/replace/chara/chara_2/chara_2_luigi_01.bntx",
+        ])
+        seen = []
+
+        def confirm(labels):
+            seen.append(labels)
+            return True
+
+        key = mods.install(post, file, confirm_costume=confirm)
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0], list)
+        self.assertTrue(any("c01" in str(label).lower() for label in seen[0]))
+        entry = mods.state()["installed"][key]
+        self.assertIs(entry["costume_only"], True)
+        self.assertNotIn(key, mods.state()["enabled"])
+        kept = self.root / "files" / key / "000/fighter/luigi/model/body/c01/model.numdlb"
+        self.assertEqual(kept.read_bytes(), b"test resource")
+        names = self.installed_names(key)
+        self.assertFalse(any(name.lower().endswith(".nro") for name in names))
+        self.assertFalse(any("/script/" in name.lower() for name in names))
+        self.assertFalse(any(name.lower().endswith("config_param.toml") or "/param/" in name.lower() for name in names))
+        self.assertFalse(any("chara_2_mario_00.bntx" in name.lower() for name in names))
+        self.assertIn("000/fighter/luigi/model/body/c01/model.numdlb", names)
+
+    def test_costume_only_decline_returns_none_and_leaves_no_install(self):
+        post = {"_idRow": 2, "_sName": "Blue Metal Luigi"}
+        file = self.costume_zip([
+            "pack/plugin.nro",
+            "pack/fighter/luigi/model/body/c01/model.numdlb",
+        ])
+        seen = []
+
+        def confirm(labels):
+            seen.append(labels)
+            return False
+
+        self.assertIsNone(mods.install(post, file, confirm_costume=confirm))
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0], list)
+        self.assert_no_new_install()
+
+    def test_costume_only_rejects_plugin_only_extra_slot_traversal_dll_and_absent_callback(self):
+        post = {"_idRow": 2, "_sName": "Rejected costume"}
+        body = "pack/fighter/luigi/model/body/c01/model.numdlb"
+        cases = [
+            (["pack/plugin.nro"], True),
+            (["pack/plugin.nro", "pack/fighter/luigi/model/body/c08/model.numdlb"], True),
+            (["pack/plugin.nro", body, "pack/../../escape"], True),
+            (["pack/plugin.nro", body, "pack/helper.dll"], True),
+            (["pack/plugin.nro", body], False),
+        ]
+        for paths, with_callback in cases:
+            with self.subTest(paths=paths, callback=with_callback):
+                file = self.costume_zip(paths)
+                kwargs = {"confirm_costume": (lambda labels: True)} if with_callback else {}
+                with self.assertRaises(ValueError):
+                    mods.install(post, file, **kwargs)
+                self.assert_no_new_install()
+
+
+if __name__ == "__main__":
+    unittest.main()

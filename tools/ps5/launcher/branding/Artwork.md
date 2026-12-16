@@ -1,0 +1,11 @@
+# SmashStation Ultimate artwork
+
+Created with the built-in image generation tool for the PS5 port. The Home backdrop and square tile are the original outputs. The package uses a 3840 by 2160 BC7 DDS and a 512 by 512 PNG. No catalog pictures are packaged with the app.
+
+## Home prompt
+
+Design original premium console home-screen artwork in a wide 16:9 aspect ratio, edge to edge. A very simple, strong visual identity for a competitive fighting-game community app. The only lettering is exactly “SmashStation” on one line in bold white custom slanted geometric sans lettering with the two capital S's, and “ULTIMATE” in smaller, widely spaced gold capitals directly underneath. Group the lockup together, centered at about 69 percent across the width and halfway down. Leave the entire left 42 percent dark and open for the console's own menu. Backdrop is an elegant midnight-blue empty arena with a subtle floating angular platform at bottom right, a single red-orange light trail and a single electric blue trail rushing across the stage in opposite directions and meeting in a few gold sparks below the title. Restrained, cinematic, iconic simplicity and very high contrast. No people, no characters, no circle with cross, no emblems, no crests, no other words, no real product branding, no watermarks, no UI, no borders. Do not replicate any existing game's logo or lettering.
+
+## Tile prompt using the Home design
+
+Adapt my new app artwork into one edge-to-edge SQUARE 1:1 console app icon. Keep the same forward-slanting geometric white letters and warm gold ULTIMATE, and the midnight navy, red and blue color scheme. Make the title MUCH larger and centered, stacked tightly in three lines, exactly “Smash” above “Station” above “ULTIMATE”. Smash and Station are very bold white italic and equal in width, the warm gold line underneath is tracked out. This large three-line block is the entire subject and should fill nearly the whole square. It must read well at very small size. Only a vivid red streak and a bright blue streak impacting in a gold spark just below the title and deep midnight blue behind. Extensively simplify the platform and arena, fading them to dark. No additional letters or symbols. No edge frame, no rounded corners, no console UI, no extra logos, no characters.

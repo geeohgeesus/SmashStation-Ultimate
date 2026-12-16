@@ -1,0 +1,175 @@
+<p align="center">
+  <img src="tools/ps5/launcher/branding/icon0.png" width="144" alt="SmashStation Ultimate icon">
+</p>
+
+<h1 align="center">SmashStation Ultimate (SSU)</h1>
+
+<p align="center"><strong>V1.0.0</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
+
+SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Put your own game backup and 13.0.5 update in the app folder and open **SmashStation Ultimate** from Home. The PS5 builds the game, prepares the fighter roster and saves the result. After that, the same tile starts the game. The entire build runs on the console.
+
+<p align="center">
+  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/latest"><strong>Downloads</strong></a> ·
+  <a href="#install-and-play">Install and play</a> ·
+  <a href="#controls">Controls</a> ·
+  <a href="#debug-menu">Debug menu</a> ·
+  <a href="#online">Online</a> ·
+  <a href="#mods">Mods</a> ·
+  <a href="#performance-and-known-issues">Performance</a> ·
+  <a href="#report-a-bug">Report a bug</a> ·
+  <a href="#credits-and-license">Credits</a>
+</p>
+
+## What you need
+
+| Requirement | Details |
+| --- | --- |
+| Console | A PS5 that can launch folder-based homebrew. Test system — base PS5, firmware **13.60**. |
+| Required launcher | **ShadowMount** must be running to register the Home tile and mount the app. [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) |
+| Player | [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/latest/download/PPSA96505.zip) · [SHA256SUMS.txt](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/latest/download/SHA256SUMS.txt) |
+| Game | Your own extracted **`.xci`** game card backup and **one 13.0.5 update `.nsp`**. A 13.0.4 backup works with the separate 13.0.5 update. SSU targets 13.0.5 only. The update package must include its original `.cnmt.xml` metadata and program. SSU reads both inside the NSP. |
+| Encrypted files | Your own Switch’s **`prod.keys`** if the game, update or DLC is encrypted. Extracting a ZIP or 7z archive can still leave encrypted game files inside. |
+| Optional DLC | Your own extracted DLC packages, one `.nsp` per file. |
+| Online and mods | An internet connection for OpenSmash services and GameBanana downloads. Online play requires an OpenSmash account. |
+
+The download contains the PS5 app and build tools. You supply the game, update, DLC and any required keys. Keep these files private.
+
+## Install and play
+
+1. Start **ShadowMount**. Extract **`PPSA96505.zip`** once. The ZIP already contains the `PPSA96505` folder.
+2. Open that folder and find **`eboot.bin`**. Put your extracted `.xci`, 13.0.5 update `.nsp`, individual DLC `.nsp` files and any required `prod.keys` **right beside it**. Keep all the app files from the ZIP.
+3. Copy the whole **`PPSA96505`** folder to **`/data/homebrew/`** on the PS5. If the app is already there, copy only your own files into `/data/homebrew/PPSA96505/`.
+4. Open **SmashStation Ultimate** from Home. SSU checks the update, scans the supplied DLC and starts compiling automatically. Leave the app open through the final link and verification. The game starts automatically when the build passes.
+
+**Example folder layout** (game filenames can vary)
+
+```text
+/data/homebrew/PPSA96505/
+├── eboot.bin
+├── Smash Ultimate.xci
+├── Smash Ultimate Update 13.0.5.nsp
+├── Fighter Pack 01.nsp           (optional)
+├── Fighter Pack 02.nsp           (optional)
+├── prod.keys                     (required for encrypted files)
+└── …other files from the SSU ZIP
+```
+
+**Keep the backup, update, DLC and keys in place after setup.** SSU reads them again when it starts. It also scans an optional `dlc/` folder inside `PPSA96505`. Only use one copy of each file. Avoid a second nested `PPSA96505` folder.
+
+### First build
+
+Allow **about an hour** for the first build on a base PS5. Testing took roughly 54 minutes of active build time across several runs that resumed saved work. The time for an uninterrupted build with all the latest changes has yet to be measured. Later launches reuse the verified build.
+
+The PS5 compiles the main program, two SDK modules and 98 fighter and shared modules. **Game module 27 of 98** means the 27th module is starting. The function percentage tracks the current module and resets for the next one. SSU prepares several fighters in parallel and uses the next one that’s ready. A large shared module can take several minutes. Leave SSU open while it links, saves and verifies the game.
+
+<details>
+<summary>Resuming a build, updating SSU or fixing missing files</summary>
+
+- If setup stops, open the same tile with the same files. SSU rechecks completed batches and resumes compatible work. It stores the build in `/data/opensmash/console/13.0.5/`.
+- If the game or update is missing, check for an extra folder, an archive that still needs extracting or more than one 13.0.5 update. If setup asks for keys, check the exact filename `prod.keys`, including hidden extensions. Keep the metadata inside the original update package. Press **X** to rescan from setup or close and reopen the app.
+- To update SSU, close it and copy the new app files over the existing folder. Preserve your personal files and `/data/opensmash/`. Game saves live under `/data/opensmash/build/save/`.
+
+</details>
+
+## Controls
+
+| Where | DualSense | Action |
+| --- | --- | --- |
+| Setup | X | Rescan after correcting a missing file |
+| Game menus, settings and mods | D-pad or left stick | Move the selection |
+| Game menus, settings and mods | Circle / X | Select / go back with the default layout |
+| Settings | L1 / R1 | Change tabs |
+| Settings | D-pad left / right | Change a value |
+| Mod browser | Triangle / Square | Search / switch between GameBanana and Installed |
+| GameBanana | L1 / R1 | Previous / next page |
+
+## Debug menu
+
+All three shortcuts open the **same in-game Settings menu**. Click the touchpad down on the same controller. A swipe won’t open it.
+
+| Shortcut | Where it opens |
+| --- | --- |
+| Hold **L1** and click the **touchpad** | **Debug**, the quickest route to the fighter unlock |
+| Hold **R1** and click the **touchpad** | **Controllers**, for player assignments, button mapping, sticks and rumble |
+| Hold **Options + touchpad** together for about one second | **Settings**, on the current tab |
+
+Use **L1 / R1** to move between **Controllers**, **Online**, **Game**, **Lobby**, **Mods**, **Experimental** and **Debug**. The panel explains the selected option. A gold marker means the change takes effect on the next launch.
+
+**Unlock all base fighters** is optional. Once a save exists, open **Debug**, highlight the action and press **Circle**. It unlocks the base challengers and Mii fighter types on the active save. SSU backs up the existing roster before applying the change. DLC fighters still require their own packages. Leave this setting alone to unlock fighters by playing.
+
+## Online
+
+Choose **Online** on the game’s main menu. SSU uses the same OpenSmash account and lobby service as the PC release. An existing valid session goes straight through. If you’re signed out, the game opens the [OpenSmash account page](https://account.opensmashultimate.com/). Let the verification check finish before entering your details. Complete sign-in and return to the game.
+
+- **Battle Arenas** opens the arena list. A private PS5-to-PC 1v1 worked in testing. Each player needs a separate account.
+- **Local Wireless** also shows rooms through OpenSmash. The PS5 test confirmed room discovery.
+- **Settings → Online** has account controls, regional lobby information and sign-out. Sign-out takes effect on the next launch.
+
+**Switching back from mods** — Disable all local mods, set **ARCropolis code patches** to **Auto** or **Off**, then close the app from PS5 Home and reopen it. SSU keeps modded sessions local. OpenSmash runs these services independently of Nintendo Switch Online and PlayStation Network.
+
+## Mods
+
+The **Nintendo eShop shopping bag** on the game’s main menu opens the **GameBanana mod browser**. You can also open **Settings → Mods**. Both routes use the same library.
+
+1. Browse the picture grid or press **Triangle** to search. **L1 / R1** changes pages. Select a mod with **Circle** to preview it and choose a download.
+2. SSU checks the download, unpacks compatible files and adds the mod to **Installed**. New downloads start **off**.
+3. Press **Square** to open **Installed**, select the mod and choose **Enable for local play**. For a costume, select the fighter and color listed by the author. Slot `c00` is the first color, `c01` the second.
+4. Some matching texture swaps apply when the game next draws them. If SSU says **Next launch**, finish the match, close the app from Home and reopen it. To undo the change, choose **Disable** in the same library.
+
+**Installed** counts downloads. **On** counts mods selected for the next launch. **Running now** shows what the current game has loaded. Leave **ARCropolis code patches** on **Auto** for extra costume slots when playing with mods.
+
+SSU supports compatible ZIP and 7z resource mods, including costumes, portraits and effects. When a mixed package offers **Costume only**, that installs the compatible appearance without its custom code. Mods that require a Switch plugin, a new fighter runtime or a custom moveset may be unavailable or incomplete. Check each author’s slot and dependency notes.
+
+## Performance and known issues
+
+These results cover development builds on a base PS5 running firmware 13.60.
+
+| Area | PS5 testing |
+| --- | --- |
+| Local play | Two DualSense controllers worked together. Eight-fighter matches with CPU opponents also ran. |
+| Frame rate | The target is 60 fps. Large fights, interactive stages and first-time effects can cause dips and stutter. |
+| Loading | Large modules can appear idle during the build. Custom costumes and mod file checks can also pause the game briefly. |
+| Graphics | Some stages and effects can appear late. A costume-specific projectile tint can still show part of the original effect. |
+| Online | Sign-in, arena discovery, joining a room and a private match were tested. Service availability depends on OpenSmash. |
+| Mods | A successful download confirms the archive passed the installer checks. Individual costumes, effects and dependencies still vary by mod. |
+
+### Untested
+
+The hardware tests do not cover every mode, stage, character combination or DLC package. Eight physical controllers, every online matchmaking mode, other firmware versions and PS5 Pro have not been verified.
+
+## Report a bug
+
+[Open a bug report](https://github.com/geeohgeesus/SmashStation-Ultimate/issues/new?template=bug_report.yml). Include your SSU version, PS5 model and firmware, the last thing on screen and steps to reproduce it. For a mod issue, include the GameBanana page and selected file, fighter and color.
+
+**Copy the relevant log before reopening SSU.** Each launch replaces the previous logs. Use your PS5 file manager or FTP client to copy the log to a device where you can review it.
+
+| Problem | Log |
+| --- | --- |
+| Setup, build, DLC detection or launch | `/data/opensmash/launch.log` |
+| Game crash, freeze, rendering or in-game settings | `/data/opensmash/player.log` |
+
+Attach only the relevant, redacted excerpt. Remove player names, email addresses, file paths that identify you, network addresses, session details and keys. Never upload your game, DLC, `prod.keys`, save, account folder or compiled game files.
+
+## Credits and license
+
+**Huge thanks to [@Denkishi](https://github.com/Denkishi), [@SNO2207](https://github.com/SNO2207) and the entire [OpenSmash-Ultimate team](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/graphs/contributors).** Their work on [ssbu-recomp](https://github.com/Denkishi/ssbu-recomp) and WindowSmash made this port possible. SSU builds on [OpenSmash-Ultimate v0.6.0](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/tree/c08daec2ac1f08edd6c269a596e217b4b369a790), including its ARM64 translator, runtime, graphics and audio systems, controller settings, mod support and online services.
+
+**Special thanks to [GameBanana](https://gamebanana.com/games/6498), its team and the mod creators.** GameBanana hosts the catalog, previews and downloads that make the in-game browser possible. The creators do the work behind every costume, effect and other submission. Their credits appear in the browser, and their downloads remain on GameBanana.
+
+SSU adds the on-console compiler and resume path, PS5 display and audio integration, DualSense shortcuts, save-aware roster unlock, in-game account sign-in and the controller-driven GameBanana browser. The PS5 build also includes its own Home artwork, startup screen, settings layout and adjustments for loading custom costumes.
+
+| Contributors | What SSU uses |
+| --- | --- |
+| [@geeohgeesus](https://github.com/geeohgeesus) · [BRPS64](https://github.com/geeohgeesus/BRPS64) | PS5 port and integration. BRPS64 supplies the embedded Python toolchain, compiler support and game-library loader. Its display and audio work informed the PS5 output paths. |
+| [@exploitizm](https://github.com/exploitizm), [Pit Stop contributors](https://github.com/exploitizm/mkw-pit-stop/tree/e8981af888beb625ccd93f9aa3b579444aff2521/ps5build) and Adrià ([@adriadam10](https://github.com/adriadam10)) | The in-memory Clang and LLD bridge used to compile and link on PS5. [MIT notice](tools/ps5/launcher/PIT-STOP-LICENSE.txt) |
+| [@Cloudiny](https://github.com/Cloudiny) | Packaged the [PS5 build kit](https://github.com/Cloudiny/dkb-ps5-recomp/releases/tag/ps5-kit-v1) used for the toolchain and platform libraries. |
+| [@mihawk-99](https://github.com/mihawk-99), BlackBearReloaded and the Mesa contributors | [PS5 Vulkan](https://github.com/mihawk-99/PS5_Vulkan), [PS5 Mesa](https://github.com/mihawk-99/PS5_Mesa), native application startup and [controller support](tools/ps5/launcher/PS5-Controller-MIT.txt). |
+| John Törnblom and the [PS5 SDK](https://github.com/ps5-payload-dev/sdk) and [PacBrew](https://github.com/ps5-payload-dev/pacbrew-repo) contributors | The PS5 development environment and platform libraries behind the kit. |
+| VoidWhisper and [@drakmor](https://github.com/drakmor) | ShadowMount and [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) provide Home registration and folder mounting. |
+| [ARCropolis](https://github.com/Raytwo/ARCropolis) contributors and [@TRLLZR](https://github.com/TRLLZR) | The Smash mod ecosystem and conventions supported by OpenSmash. [OpenSmash Mod Manager](https://github.com/TRLLZR/OpenSmash-Mod-Manager) inspired features in the upstream mod tools. |
+
+Additional thanks to the [LLVM](https://llvm.org/), [CPython](https://github.com/python/cpython), [Khronos](https://github.com/KhronosGroup/glslang), [FFmpeg](https://ffmpeg.org/), [WebM](https://www.webmproject.org/), [Opus](https://opus-codec.org/), [7-Zip](https://www.7-zip.org/), [zlib](https://zlib.net/), [Zstandard](https://github.com/facebook/zstd), [stb](https://github.com/nothings/stb) and [Pillow](https://github.com/python-pillow/Pillow) contributors, the Anton authors and the teams behind the [open replacement fonts](third_party/fonts_open/README.md).
+
+[Build the PS5 app](docs/PS5.md) · [Full third-party notices](NOTICE.md) · [GPL-3.0-or-later](LICENSE)
+
+SmashStation Ultimate is an independent community port. *Super Smash Bros. Ultimate* and its characters belong to their respective owners. Nintendo, PlayStation, PS5 and DualSense are trademarks of their respective owners. SSU is unaffiliated with Nintendo and Sony Interactive Entertainment.

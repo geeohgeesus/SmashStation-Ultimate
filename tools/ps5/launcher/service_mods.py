@@ -1,0 +1,442 @@
+"""Publish verified, reversible data.arc overlays from the player's mod library."""
+from bisect import bisect_right
+from contextlib import contextmanager, ExitStack
+import json
+import os
+import re
+import shutil
+import stat
+import time
+
+ROOT = "/data/opensmash/marketplace"
+MIB = 1 << 20
+_mounted = ""
+_running = ()
+_at_boot = ()
+
+
+def state():
+    try:
+        with open(os.path.join(ROOT, "library.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"installed": {}, "enabled": [], "generation": ""}
+
+
+def save(book):
+    os.makedirs(ROOT, exist_ok=True)
+    path = os.path.join(ROOT, "library.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(book, f)
+    os.replace(path + ".tmp", path)
+
+
+def patches(book):
+    value = book.get("code_patches")
+    return int(value) if isinstance(value, bool) else -1
+
+
+def change_patches(direction):
+    """The desktop helper isn't present. Store this in the PS5 library."""
+    book = state()
+    choices = (-1, 1, 0)
+    value = choices[(choices.index(patches(book)) + direction) % len(choices)]
+    if value == -1:
+        book.pop("code_patches", None)
+    else:
+        book["code_patches"] = bool(value)
+    save(book)
+
+
+def display_title(entry):
+    if entry.get("costume_only"):
+        return "[Costume only] " + entry["title"]
+    return entry["title"]
+
+
+def snapshot():
+    book = state()
+    return (patches(book), [(display_title(entry), k in book["enabled"], k in _running)
+                            for k, entry in book["installed"].items()])
+
+
+def archive_path(name, *, inspect_plugins=False):
+    name = name.replace("\\", "/")
+    parts = name.rstrip("/").split("/")
+    if len(name) > 768 or any(c in name for c in "\0\r\n:") or any(s in ("", ".", "..") or len(s.encode()) > 255 for s in parts):
+        raise ValueError("Invalid mod archive path")
+    if parts[-1].lower().endswith((".nso", ".prx", ".elf", ".exe", ".dll", ".so", ".dylib")):
+        raise ValueError("This archive includes unsupported executable files.")
+    if not inspect_plugins and parts[-1].lower().endswith(".nro"):
+        raise ValueError("This mod requires a Switch plugin.")
+    return parts
+
+
+def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=None):
+    import zipfile
+    import _opensmash_io as native
+    import mod_compat
+    info_out = {}
+    with ExitStack() as stack:
+        if zipfile.is_zipfile(path):
+            archive = stack.enter_context(zipfile.ZipFile(path))
+            info = archive.infolist()
+            if len(info) > 16000 or any(stat.S_ISLNK(m.external_attr >> 16) for m in info):
+                raise ValueError("Unsupported mod archive layout")
+            members = [(m, m.filename, m.file_size) for m in info if not m.is_dir()]
+            def extract(m, target):
+                with archive.open(m) as source, open(target, "xb") as dest:
+                    shutil.copyfileobj(source, dest, 256 * 1024)
+        else:
+            with open(path, "rb") as f:
+                if f.read(6) != b"7z\xbc\xaf\x27\x1c":
+                    raise ValueError("Choose a ZIP or 7z file")
+            archive = native.mod_7z(path)
+            members = native.mod_members(archive)
+            def extract(m, target):
+                native.unpack_member(archive, m, target)
+        planned, names, total, plugins = [], set(), 0, 0
+        if len(members) > 16000:
+            raise ValueError("Too many files in this mod.")
+        for m, name, size in members:
+            parts = archive_path(name, inspect_plugins=True)
+            norm = "/".join(parts).casefold()
+            total += size
+            if norm in names or size < 0 or size > 384*MIB or total > 2*1024*MIB:
+                raise ValueError("Duplicate paths or mod archive exceeds the installation limit")
+            names.add(norm)
+            if norm.endswith(".nro"):
+                plugins += 1
+            else:
+                planned.append((m, parts))
+        if plugins:
+            profile = None
+            if confirm_profile is not None:
+                profile = mod_compat.PROFILES.get(native.file_sha256(path).hex())
+            if profile:
+                if not confirm_profile(profile):
+                    return None
+                info_out["profile"] = profile
+            else:
+                slots, planned = mod_compat.costumes(planned)
+                if not slots or confirm_costume is None:
+                    raise ValueError("This fighter or moveset needs a Switch plugin SSU cannot run yet.")
+                if not confirm_costume(slots):
+                    return None
+                info_out = {"costume_only": True, "slots": slots}
+        step = max(1, len(planned)//100)
+        for index, (m, parts) in enumerate(planned):
+            if progress and index % step == 0:
+                progress("Unpacking mod", index, len(planned))
+            target = os.path.join(folder, *parts)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            extract(m, target)
+        if progress:
+            progress("Checking resource folders")
+    return info_out
+
+
+def download(file, dest, progress=None):
+    from urllib.parse import urlsplit, urljoin
+    import _opensmash_io as native
+    url = file.get("_sDownloadUrl", "")
+    size = int(file.get("_nFilesize") or 0)
+    digest = str(file.get("_sMd5Checksum") or "").lower()
+    if file.get("_sAvResult") not in ("clean", None, ""):
+        raise ValueError("GameBanana flagged this file")
+    if size <= 0 or size > 1024*MIB or not re.fullmatch("[0-9a-f]{32}", digest):
+        raise ValueError("GameBanana did not provide a verifiable download")
+    for _ in range(6):
+        u = urlsplit(url)
+        if u.scheme != "https" or not (u.hostname == "gamebanana.com" or (u.hostname or "").endswith(".gamebanana.com")) or u.username or u.password or u.port not in (None, 443):
+            raise ValueError("This file is hosted outside GameBanana")
+        status, location, received, checksum = native.download(url, dest, size)
+        if status in (301, 302, 303, 307, 308):
+            url = urljoin(url, location)
+            continue
+        if status != 200:
+            raise OSError("Download returned HTTP %d" % status)
+        if progress:
+            progress("Verifying download")
+        if received != size or checksum.hex() != digest:
+            raise ValueError("Download did not match GameBanana's checksum")
+        return
+    raise ValueError("Too many download redirects")
+
+
+def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=None):
+    import mods
+    digest = str(file.get("_sMd5Checksum") or "").lower()
+    if not re.fullmatch("[0-9a-f]{32}", digest):
+        raise ValueError("Missing download checksum")
+    key = "%d-%d-%s" % (int(mod["_idRow"]), int(file["_idRow"]), digest)
+    book = state()
+    if key in book["installed"]:
+        return key
+    library = os.path.join(ROOT, "files")
+    os.makedirs(library, exist_ok=True)
+    tmp = os.path.join(ROOT, ".install-%d" % time.monotonic_ns())
+    os.mkdir(tmp)
+    try:
+        archive = os.path.join(tmp, "download")
+        download(file, archive, progress)
+        unpacked = os.path.join(tmp, "unpacked")
+        os.mkdir(unpacked)
+        info = unpack(archive, unpacked, confirm_costume, confirm_profile, progress)
+        if info is None:
+            return None
+        roots = set(mods.find_roots(unpacked))
+        for root, dirs, files in os.walk(unpacked):
+            dirs[:] = [d for d in dirs if d.lower() not in mods.ROOTS and not d.startswith(".")]
+            if "config_param.toml" in files:
+                roots.add(root)
+        roots = sorted(roots)
+        if not any(os.path.isfile(os.path.join(r, "config_param.toml")) or mods.mod_files(r) for r in roots):
+            raise ValueError("No compatible Smash resource folders in this file")
+        # Move nested packages first so a parent never contains a second copy.
+        pack = os.path.join(tmp, "pack")
+        os.mkdir(pack)
+        folders = []
+        for i, root in reversed(list(enumerate(roots))):
+            folder = "%03d" % i
+            os.rename(root, os.path.join(pack, folder))
+            folders.append(folder)
+        if progress:
+            progress("Saving to Installed")
+        final = os.path.join(library, key)
+        if not os.path.isdir(final):
+            os.rename(pack, final)
+        book["installed"][key] = {"title": mod["_sName"], "file": file["_sFile"], "folders": sorted(folders), **info}
+        book["installed"][key]["author"] = (mod.get("_aSubmitter") or {}).get("_sName") or ""
+        book["installed"][key]["category"] = (mod.get("_aRootCategory") or {}).get("_sName") or ""
+        save(book)
+        return key
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ModImage:
+    def __init__(self, base, folder):
+        import _thread
+        from nca import read_layers
+        import mods
+        self.base = base
+        self.size, self.entries = read_layers(os.path.join(folder, mods.MODDED_MAP))
+        self.offsets = [e[0] for e in self.entries]
+        if not self.offsets or self.offsets[0] != 0:
+            raise ValueError("Invalid mod resource map")
+        self.overlay = open(os.path.join(folder, "overlay.bin"), "rb")
+        self.lock = _thread.allocate_lock()
+
+    def close(self):
+        self.overlay.close()
+
+    def read(self, at, size):
+        if at < 0 or size < 0 or at + size > self.size:
+            raise ValueError("Read outside the mod resource map")
+        i = bisect_right(self.offsets, at) - 1
+        chunks = []
+        while size:
+            begin, source, offset = self.entries[i]
+            end = self.offsets[i+1] if i+1 < len(self.offsets) else self.size
+            n = min(size, end-at)
+            offset += at-begin
+            if source == 0:
+                data = self.base.read(offset, n)
+            elif source == 1:
+                with self.lock:
+                    self.overlay.seek(offset)
+                    data = self.overlay.read(n)
+            elif source == 0xffffffff:
+                data = bytes(n)
+            else:
+                raise ValueError("Unknown source in mod resource map")
+            if len(data) != n:
+                raise OSError("Incomplete mod resource")
+            chunks.append(data)
+            size -= n
+            at += n
+            i += 1
+        return b"".join(chunks)
+
+
+@contextmanager
+def mount(base):
+    global _mounted, _running, _at_boot
+    book = state()
+    generation = book["generation"]
+    for var in ("SSU_LOCAL_MOD_SET", "SSU_MOD_RULES"):
+        os.environ.pop(var, None)
+    if not _mounted and os.path.isdir(ROOT):
+        # The old process may have closed with its generation still mounted.
+        for name in os.listdir(ROOT):
+            if name != generation and re.fullmatch(r"set-[0-9]+", name):
+                shutil.rmtree(os.path.join(ROOT, name), ignore_errors=True)
+    if not book["enabled"] or os.environ.get("OPENSMASH_SESSION_MODE") in ("online", "ready"):
+        yield base
+        return
+    if not re.fullmatch(r"set-[0-9]+", generation):
+        raise ValueError("Invalid mod library generation")
+    rules = {book["installed"][key].get("profile", "") for key in book["enabled"]}
+    image = ModImage(base, os.path.join(ROOT, generation))
+    _mounted, _running = generation, tuple(book["enabled"])
+    _at_boot = _running
+    try:
+        # Only the currently mounted generation supplies runtime rules.
+        os.environ["SSU_LOCAL_MOD_SET"] = generation
+        if "ice_ball_c01" in rules:
+            os.environ["SSU_MOD_RULES"] = "ice_ball_c01"
+        yield image
+    finally:
+        os.environ.pop("SSU_MOD_RULES", None)
+        os.environ.pop("SSU_LOCAL_MOD_SET", None)
+        _mounted, _running = "", ()
+        _at_boot = ()
+        image.close()
+
+
+def _texture_paths(book):
+    """Only replace existing costume textures. A mixed pack stays atomic on restart."""
+    import mods
+    enabled = tuple(book["enabled"])
+    if [k for k in enabled if k in _at_boot] != [k for k in _at_boot if k in enabled]:
+        return None
+    paths = set()
+    for key in set(_at_boot) ^ set(enabled):
+        info = book["installed"][key]
+        if info.get("profile") or not info["folders"]:
+            return None
+        for sub in info["folders"]:
+            folder = os.path.join(ROOT, "files", key, sub)
+            if any(os.path.isfile(os.path.join(folder, name)) for name in ("config_param.toml", "config.json")):
+                return None
+            items = mods.mod_files(folder)
+            if not items:
+                return None
+            for path, _ in items:
+                if not re.fullmatch(r"fighter/[a-z0-9_]+/model/[\w/-]+/c0[0-7]/[\w.-]+\.nutexb", path):
+                    return None
+                paths.add(path)
+                if len(paths) > 96:
+                    return None
+    return sorted(paths)
+
+
+def _textures(base, generation, paths):
+    import arc
+    import struct
+    image = ModImage(base, os.path.join(ROOT, generation)) if generation else base
+    try:
+        off = arc.data_arc_offset(image)
+        directory = arc.Arc(lambda start, n: image.read(off + start, n))
+        sizes = [directory.locate(path) for path in paths]
+        if not all(sizes) or sum(row[2] for row in sizes) > 32*MIB:
+            return None
+        # A common model can own a single texture for multiple costumes.
+        # Never replace such a texture live. Count only the requested paths.
+        ids = {arc.hash40(path) for path in paths}
+        start, stride, count = directory.tab["paths"]
+        if stride != 32:
+            return None
+        records = memoryview(directory.t)[start:start + count*stride]
+        wanted = {v >> 40 for (v,) in struct.iter_unpack("<Q24x", records) if (v & ((1 << 40)-1)) in ids}
+        if len(wanted) != len(paths) or sum((v >> 40) in wanted for (v,) in struct.iter_unpack("<Q24x", records)) != len(paths):
+            return None
+        return [directory.get(path) for path in paths]
+    finally:
+        if image is not base:
+            image.close()
+
+
+def _try_live(book, native, progress=None):
+    global _running
+    if not _mounted or os.environ.get("OPENSMASH_SESSION_MODE") != "local":
+        return False
+    target = tuple(book["enabled"])
+    if target == _running:
+        return True
+    paths = _texture_paths(book)
+    if paths is None:
+        return False
+    pairs = []
+    if paths:
+        from launch_setup import player_filesystem
+        if progress:
+            progress("Checking costume textures for live play")
+        with player_filesystem(with_mods=False) as base:
+            before = _textures(base, _mounted, paths)
+            if not before:
+                return False
+            after = _textures(base, book["generation"], paths)
+            if not after:
+                return False
+        pairs = [(old, new) for old, new in zip(before, after) if old != new]
+        if not pairs:
+            return False
+    if native.local_skins(pairs) is not True:
+        return False
+    _running = target
+    return True
+
+
+def enable(key, turn_on, progress=None):
+    import mods
+    from launch_setup import player_filesystem
+    from nca import write_layers
+    import _opensmash_io as native
+    book = state()
+    previous = book["generation"]
+    enabled = [k for k in book["enabled"] if k != key]
+    if turn_on:
+        enabled.append(key)
+    generation = ""
+    if enabled:
+        generation = "set-%d" % time.monotonic_ns()
+        folder = os.path.join(ROOT, generation)
+        os.mkdir(folder)
+        try:
+            tree = mods.Tree(folder)
+            tree.mods = os.path.join(ROOT, "files")
+            tree.work = tree.modules = folder
+            tree.cfg = os.path.join(folder, "romfs.cfg")
+            names = [k + "/" + sub for k in enabled for sub in book["installed"][k]["folders"]]
+            if progress:
+                progress("Checking enabled mods")
+            roots = [os.path.join(tree.mods, name) for name in names]
+            params = 0
+            if any(os.path.isfile(os.path.join(p, "config_param.toml")) for p in roots):
+                import mod_params
+                params = mod_params.prepare(roots, os.path.join(folder, "paramconfig.json"), native.log)
+                if not params:
+                    raise ValueError("This pack has no usable parameter overrides. Check launch.log.")
+            if any(os.path.isfile(os.path.join(p, "ui", "param", "database", "ui_chara_db.prcxml")) for p in roots):
+                mods.prcxml_redirects(tree, names, native.log)
+            if progress:
+                progress("Opening game resources")
+            base_map = os.path.join(folder, "base.layers")
+            with player_filesystem(with_mods=False) as base:
+                write_layers(base_map, base.size, [(0, 0, 0)])
+                summary = mods._apply(tree, base, ["layered", base_map, "@backup"], {}, names,
+                                      native.log, lambda _: ModImage(base, folder), progress=progress)
+            if not summary["files"] and not params and not any(summary.get("merged", {}).values()):
+                raise ValueError("No resources in this mod apply to this game")
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+    if progress:
+        progress("Saving mod selection")
+    book.update(enabled=enabled, generation=generation)
+    try:
+        save(book)
+    except BaseException:
+        if generation:
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
+    if previous != _mounted and re.fullmatch(r"set-[0-9]+", previous):
+        shutil.rmtree(os.path.join(ROOT, previous), ignore_errors=True)
+    # Publication is optional. The durable selection has already succeeded.
+    try:
+        return _try_live(book, native, progress)
+    except (Exception, SystemExit) as exc:
+        native.log("Saved for next launch. Live texture check stopped (%s)." % type(exc).__name__)
+        return False

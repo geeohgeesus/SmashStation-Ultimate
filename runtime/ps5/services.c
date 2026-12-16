@@ -1,0 +1,235 @@
+/* In-game PS5 services. Only the worker waits for a choice. The renderer
+ * always gets a copy, never a pointer into CPython or a locked callback. */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include "services.h"
+
+static SRWLOCK lock = SRWLOCK_INIT;
+static Ps5Service run;
+static Ps5ModList mods = {.patches = -1};
+static Ps5ServiceView view;
+static char page[32];
+static int argument, answer, armed, last_buttons;
+static ULONGLONG repeat_at;
+static volatile LONG active, authenticated;
+enum { SERVICE_OTHER = 1, SERVICE_MOD_DIALOG = 2 };
+void menu_toast(const char *);
+
+void ps5_services_bind(Ps5Service fn, int signed_in) {
+    run = fn;
+    InterlockedExchange(&authenticated, signed_in);
+}
+
+int ps5_authenticated(void) { return __atomic_load_n(&authenticated, __ATOMIC_ACQUIRE) != 0; }
+int ps5_service_active(void) { return __atomic_load_n(&active, __ATOMIC_ACQUIRE) != 0; }
+int ps5_mod_dialog(void) { return __atomic_load_n(&active, __ATOMIC_ACQUIRE) == SERVICE_MOD_DIALOG; }
+
+/* Run only on the guest caller, never the renderer or the service worker.
+ * The existing keyboard path also presents the menu over the last game frame.
+ * If no frame exists yet, let the guest advance until there is one. */
+int ps5_mod_pump(int (*present_again)(void)) {
+    int frames = 0;
+    while (ps5_mod_dialog() && present_again()) {
+        ++frames;
+        Sleep(16);
+    }
+    return frames;
+}
+
+void ps5_publish_mods(const Ps5ModList *list) {
+    AcquireSRWLockExclusive(&lock);
+    mods = *list;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void ps5_read_mods(Ps5ModList *list) {
+    AcquireSRWLockShared(&lock);
+    *list = mods;
+    ReleaseSRWLockShared(&lock);
+}
+
+static void label(char *dst, size_t size, const char *text) {
+    size_t n = strlen(text);
+    if (n >= size) {
+        n = size - 1;
+        while (n && (text[n] & 0xc0) == 0x80) --n;
+    }
+    for (size_t i = 0; i < n; ++i) dst[i] = (unsigned char)text[i] < 32 ? ' ' : text[i];
+    dst[n] = 0;
+}
+
+static DWORD WINAPI service_thread(void *unused) {
+    (void)unused;
+    int ok = run(page, argument);
+    if (ok && (!strcmp(page, "online") || !strcmp(page, "account")))
+        InterlockedExchange(&authenticated, 1);
+    if (ok && !strcmp(page, "patch"))
+        menu_toast("Saved. Close and reopen SmashStation Ultimate from PS5 Home to apply.");
+    fprintf(stderr, "[ps5] service %s %s\n", page, ok ? "complete" : "cancelled or unavailable");
+    InterlockedExchange(&active, 0);
+    return 0;
+}
+
+int ps5_service_open(const char *name, int index) {
+    if (!run) return 0;
+    AcquireSRWLockExclusive(&lock);
+    if (ps5_service_active()) {
+        ReleaseSRWLockExclusive(&lock);
+        return 0;
+    }
+    label(page, sizeof page, name);
+    argument = index;
+    memset(&view, 0, sizeof view);
+    label(view.title, sizeof view.title, "SmashStation Ultimate");
+    label(view.hint, sizeof view.hint, "Opening...");
+    int modal = !strcmp(page, "mods") || !strcmp(page, "browse") ||
+                !strcmp(page, "library") || !strcmp(page, "toggle");
+    InterlockedExchange(&active, modal ? SERVICE_MOD_DIALOG : SERVICE_OTHER);
+    ReleaseSRWLockExclusive(&lock);
+    fprintf(stderr, "[ps5] opening service %s\n", name);
+    HANDLE t = CreateThread(NULL, 4u << 20, service_thread, NULL, 0, NULL);
+    if (!t) {
+        InterlockedExchange(&active, 0);
+        menu_toast("Could not start the PS5 service.");
+        return 0;
+    }
+    CloseHandle(t);
+    return 1;
+}
+
+void ps5_mod_progress(size_t done, size_t total) {
+    AcquireSRWLockExclusive(&lock);
+    if (view.kind == MOD_WAIT) {
+        view.completed = done;
+        view.total = total;
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+int ps5_service_view(Ps5ServiceView *out) {
+    if (!ps5_service_active()) return 0;
+    AcquireSRWLockShared(&lock);
+    *out = view;
+    ReleaseSRWLockShared(&lock);
+    return 1;
+}
+
+/* Keep navigation local to the render loop, including repeat and text editing.
+ * The worker only wakes for a page, a selection, or a completed query. */
+static void mod_input(int press) {
+    if (press & PS5_BACK) { answer = PS5_BACK; return; }
+    int keys = view.kind == MOD_KEYBOARD;
+    int grid = view.kind == MOD_CATALOG || view.kind == MOD_LIBRARY;
+    int cols = keys ? MOD_KEY_COLS : grid ? MOD_COLUMNS : 1;
+    int n = view.count, i = view.index;
+    if (keys) {
+        size_t len = strlen(view.query);
+        if (press & PS5_DONE) { answer = PS5_DONE; return; }
+        if (press & PS5_LIBRARY) {
+            if (len) view.query[len-1] = 0;
+            return;
+        }
+        if (press & PS5_PREV) { view.query[0] = 0; return; }
+        if (press & (PS5_ACCEPT | PS5_SEARCH)) {
+            if (len < sizeof view.query - 1) {
+                view.query[len] = (press & PS5_SEARCH) ? ' ' : MOD_KEYS[i];
+                view.query[len+1] = 0;
+            }
+            return;
+        }
+    } else {
+        if (grid && (press & PS5_LIBRARY)) { answer = PS5_LIBRARY; return; }
+        if (grid && (press & PS5_SEARCH)) { answer = PS5_SEARCH; return; }
+        if ((press & PS5_PREV) && view.page > 1) { answer = PS5_PREV; return; }
+        if ((press & PS5_NEXT) && view.page < view.pages) { answer = PS5_NEXT; return; }
+        if ((press & PS5_ACCEPT) && (n || (grid && view.hint[0]))) { answer = PS5_ACCEPT; return; }
+    }
+    if (!n) return;
+    if (press & PS5_UP) i = i >= cols ? i-cols : i + (n-1-i)/cols*cols;
+    else if (press & PS5_DOWN) {
+        if (i+cols < n) i += cols;
+        else if ((i/cols+1)*cols < n) i = n-1;
+        else i %= cols;
+    } else if (press & PS5_RIGHT) {
+        if (grid && i+1 == n && view.page < view.pages) answer = PS5_NEXT;
+        else i = (i+1) % n;
+    } else if (press & PS5_LEFT) {
+        if (grid && !i && view.page > 1) answer = PS5_PREV;
+        else i = (i+n-1) % n;
+    }
+    view.index = i;
+}
+
+void ps5_service_input(int buttons) {
+    AcquireSRWLockExclusive(&lock);
+    int pressed = buttons & ~last_buttons;
+    if (view.kind && view.kind != MOD_WAIT) {
+        ULONGLONG now = GetTickCount64();
+        int repeat = buttons & (PS5_UP | PS5_DOWN | PS5_LEFT | PS5_RIGHT |
+                                (view.kind == MOD_KEYBOARD ? PS5_LIBRARY : 0));
+        if (!buttons || buttons != last_buttons) repeat_at = now + 320;
+        else if (repeat && now >= repeat_at) {
+            pressed |= repeat;
+            repeat_at = now + 96;
+        }
+    }
+    last_buttons = buttons;
+    if (!buttons) armed = 1;
+    if (view.kind) {
+        if (armed && view.kind != MOD_WAIT && !answer && pressed) mod_input(pressed);
+    } else if (armed && view.count && !answer) {
+        if (pressed & (PS5_UP | PS5_DOWN))
+            view.index = (view.index + ((pressed & PS5_UP) ? view.count - 1 : 1)) % view.count;
+        else if (pressed & PS5_BACK) answer = PS5_BACK;
+        else if (pressed & PS5_ACCEPT) answer = PS5_ACCEPT;
+        else if (pressed & PS5_LEFT) answer = PS5_LEFT;
+        else if (pressed & PS5_RIGHT) answer = PS5_RIGHT;
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+int ps5_mod_choose(Ps5ServiceView *screen) {
+    if (!ps5_service_active()) return PS5_BACK;
+    AcquireSRWLockExclusive(&lock);
+    view = *screen;
+    if (view.kind == MOD_KEYBOARD) view.count = sizeof MOD_KEYS - 1;
+    if (view.kind == MOD_LIBRARY || view.kind == MOD_CATALOG) view.count = view.card_count;
+    if (view.index < 0 || view.index >= view.count) view.index = 0;
+    answer = armed = last_buttons = 0;
+    ReleaseSRWLockExclusive(&lock);
+    if (screen->kind == MOD_WAIT) return 0;
+    for (;;) {
+        Sleep(8);
+        AcquireSRWLockShared(&lock);
+        int result = answer;
+        if (result) {
+            screen->index = view.index;
+            memcpy(screen->query, view.query, sizeof view.query);
+        }
+        ReleaseSRWLockShared(&lock);
+        if (result) return result;
+    }
+}
+
+int ps5_service_choose(const char *heading, const char **rows, int count, const char *hint, int *index) {
+    if (count < 0 || count > PS5_SERVICE_ROWS || !ps5_service_active()) return PS5_BACK;
+    AcquireSRWLockExclusive(&lock);
+    view.kind = 0;
+    label(view.title, sizeof view.title, heading);
+    label(view.hint, sizeof view.hint, hint);
+    for (int i = 0; i < count; ++i) label(view.rows[i], sizeof view.rows[i], rows[i]);
+    view.count = count;
+    view.index = *index >= 0 && *index < count ? *index : 0;
+    answer = armed = last_buttons = 0;
+    ReleaseSRWLockExclusive(&lock);
+    if (!count) return 0;
+    for (;;) {
+        Sleep(16);
+        AcquireSRWLockShared(&lock);
+        int result = answer;
+        *index = view.index;
+        ReleaseSRWLockShared(&lock);
+        if (result) return result;
+    }
+}

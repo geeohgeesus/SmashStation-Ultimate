@@ -1,0 +1,62 @@
+name: Bug report
+description: Report an SSU build, launch or gameplay problem on PS5.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** Never attach game files, DLC, keys, saves, account files, a complete app folder or a memory dump.
+        If you still have the error on screen, copy the relevant log **before opening SSU again**. The next launch replaces it.
+  - type: input
+    id: version
+    attributes:
+      label: SSU release
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: PS5 model, firmware and ShadowMount version
+      placeholder: "Base PS5, 13.60, ShadowMountPlus version if known"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it happen?
+      options:
+        - Setup or backup detection
+        - First build or resume
+        - Returning to a completed build
+        - Game crash or freeze
+        - Graphics, audio or performance
+        - Controllers or settings
+        - Online or sign-in
+        - GameBanana or installed mods
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can someone reproduce it?
+      description: Include the last screen or module, any error code, and what happened next. For a match, include fighters, stage and player count.
+      placeholder: |
+        1. Open SSU from Home.
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: content
+    attributes:
+      label: Game and mod details
+      description: List the game update version, whether DLC or mods were enabled, and any GameBanana links, filenames and costume slots that matter. Leave out paths and account details.
+  - type: textarea
+    id: log
+    attributes:
+      label: Relevant log lines (optional)
+      description: |
+        Check /data/opensmash/launch.log for setup and builds or /data/opensmash/player.log for gameplay.
+        Paste only the lines around the error. Remove usernames, emails, network addresses, personal paths, session details and keys.
+      render: text

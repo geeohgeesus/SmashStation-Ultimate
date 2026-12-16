@@ -1,0 +1,4988 @@
+/* The settings menu (gpu_menu.h): display.ini, controllers.ini and the online_*.txt files,
+ * changed from inside the game. Every change is saved at once (hle_settings.c keeps the files'
+ * comments); the ones the game can take while running take effect at once, the others at its
+ * next start, which the menu can do (Game > Restart).
+ *
+ * It runs on the vsync thread, inside the renderer's present: menu_frame reads the pads (their
+ * console buttons, as the game would get them) and the keys the window queued, menu_draw
+ * draws it over the picture with the overlay's quads. Pages: Display, Controllers (with a page
+ * of a pad's buttons), Online, Game, Lobby (the online lobby's room browser and matchmaking, in
+ * netplay version 3: net.h).
+ *
+ * The pages are tabs across the top, switched with L / R (Q / E, Page Up / Page Down, Tab); a page's
+ * rows are a list under them, scrolled when they don't fit, and under the list Restart game and Quit
+ * game, which the cursor reaches past a page's last row (or above its first).
+ *
+ * Tests: SSBU_MENU_AT=<seconds> opens it then; SSBU_MENU_KEYS="<seconds>:<key>,..." presses
+ * UP DOWN LEFT RIGHT ENTER ESC TAB BKSP DEL, the pad's A B Y L R PLUS, SHOT (a screenshot with
+ * the menu), or types =<text>; SSBU_MENU_OSK="<seconds>:<title>" opens the software keyboard
+ * then as the game would (what is typed is logged, nobody waits for it). */
+#define _CRT_SECURE_NO_WARNINGS
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "host.h"
+#include "config_folder.h"
+#include "display.h"
+#include "gpu_menu.h"
+#include "gpu_news.h"
+#include "audio.h"
+#include "gpu_overlay.h"
+#include "gpu_renderer.h"
+#include "language.h"
+#include "ui_locale.h"
+#include "ui_utf8.h"
+#include "mod_switch.h"
+#include "net.h"
+#include "pad.h"
+#include "padusb.h"
+#include "settings.h"
+#include "sim_version.h"
+#ifdef __PROSPERO__
+#include "ps5/roster.h"
+#include "ps5/services.h"
+#include "ps5/settings_view.h"
+#else
+static int ps5_service_active(void) { return 0; }
+#endif
+
+int gfx_window_focused(void);
+void gfx_closing(void); /* (gpu_d3d11.c) the game is about to end */
+#ifdef _WIN32
+int gfx_adapter_names(char names[][64], int max); /* (gpu_d3d11.c) the graphics cards, fastest first */
+#endif
+
+
+static volatile int open_, releasing;
+static volatile int news_open_;   /* the news window (below) */
+int menu_is_open(void) { return open_ || news_open_ || ps5_service_active(); }
+int menu_blocks_input(void) { return menu_is_open() || releasing; }
+
+/* ---- messages ------------------------------------------------------------------------- */
+static SRWLOCK toast_lock = SRWLOCK_INIT;
+static char toast[480];
+static ULONGLONG toast_until; /* 1: not shown yet (its time starts at the first draw) */
+static ULONGLONG toast_ms;
+
+static void toast_for(const char *text, unsigned ms)
+{
+    AcquireSRWLockExclusive(&toast_lock);
+    snprintf(toast, sizeof toast, "%s", text);
+    toast_until = 1;
+    toast_ms = ms;
+    ReleaseSRWLockExclusive(&toast_lock);
+}
+
+void menu_toast(const char *text) { toast_for(text, 4000); }
+void menu_toast_for(const char *text, unsigned ms) { toast_for(text, ms); }   /* (a longer message: hle_rb_core.c quit_watch) */
+
+static void copy_room_code(void)
+{
+    char code[12];
+    int kind = net_share_code(code);
+    if (!kind)
+        toast_for("No room code yet", 4000);
+    else if (!display_clipboard_copy(code))
+#ifdef _WIN32
+        toast_for("Could not copy the room code: it is in netplay_address.txt", 8000);
+#else
+        toast_for("Your room code is in netplay_address.txt", 8000);   /* (no clipboard here) */
+#endif
+    else if (kind == 2)
+        toast_for("Room code copied. Only people on this network can join.", 10000);
+    else
+        toast_for("Room code copied", 6000);
+}
+
+/* The launcher's Host / Join: its notices, looked for a few times a second (menu_visible, every present). */
+static void private_play_notices(void)
+{
+    static ULONGLONG next, said;
+    static int copied, connected;
+    ULONGLONG now = GetTickCount64();
+    if (now < next)
+        return;
+    next = now + 250;
+    int kind = net_private_play();
+    if (!kind)
+        return;
+    char why[480];
+    int state = net_join_state(why, sizeof why);
+    if (kind == 1)
+    {
+        char code[12];
+        if (!copied && net_share_code(code))
+        {
+            copied = 1;
+            copy_room_code();
+        }
+        else if (state == NET_JOIN_REFUSED && (!said || now - said >= 30000))
+        { /* (the port in use: another game hosts already) */
+            said = now;
+            toast_for(why, 10000);
+        }
+        return;
+    }
+    if (state == NET_JOIN_JOINED)
+    {
+        if (!connected)
+        {
+            connected = 1;
+            toast_for("Connected to host", 4000);
+        }
+        said = 0;
+    }
+    else if ((state == NET_JOIN_REFUSED || state == NET_JOIN_UNREACHABLE) && (!said || now - said >= 30000))
+    {
+        said = now;
+        if (state == NET_JOIN_UNREACHABLE)
+            toast_for("Can't reach the host, still trying", 6000);
+        else
+        {
+            char t[480];
+            snprintf(t, sizeof t, "%s\n%s", ui_text("The host refused the connection:"), why);
+            toast_for(t, 10000);
+        }
+    }
+}
+
+int menu_visible(void)
+{
+    private_play_notices();
+    return menu_is_open() || (toast_until && (toast_until == 1 || GetTickCount64() < toast_until)); }
+
+/* ---- keys from the window's thread ---------------------------------------------------- */
+static volatile LONG q[64], q_head, q_tail;
+
+static void push(LONG v)
+{
+    LONG h = q_head;
+    if (h - q_tail >= 64)
+        return;
+    q[h & 63] = v;
+    InterlockedExchange(&q_head, h + 1);
+}
+
+void menu_key(int key) { push(key); }
+void menu_char(unsigned ch)
+{
+    if (ch >= 32 && ch < 127)
+        push((LONG)(0x10000 | ch));
+}
+
+/* The pointer's place in the picture (bars and scaling left out): x << 16 | y, each 0..65534 of the
+ * picture's width and height; -1 outside it. Only a real move counts: a window can repeat its last. */
+static volatile LONG mouse_at = -1, mouse_moved;
+
+void menu_mouse_move(int x, int y, int w, int h) {
+    if (!(open_ || news_open_) || w <= 0 || h <= 0) return;
+    unsigned fx, fy, fw, fh;
+    display_fit((unsigned)w, (unsigned)h, &fx, &fy, &fw, &fh);
+    x -= (int)fx;
+    y -= (int)fy;
+    LONG at = -1;
+    if (x >= 0 && y >= 0 && x < (int)fw && y < (int)fh)
+        at = (LONG)((u32)((u64)(unsigned)x * 65534 / fw) << 16 | (u32)((u64)(unsigned)y * 65534 / fh));
+    if (at != mouse_at) { InterlockedExchange(&mouse_at, at); InterlockedExchange(&mouse_moved, 1); }
+}
+
+/* ---- what can be pressed ---------------------------------------------------------------- */
+enum
+{ /* (from keys, pads or the test script) */
+    EV_UP = 1,
+    EV_DOWN,
+    EV_LEFT,
+    EV_RIGHT,
+    EV_ENTER,
+    EV_A,
+    EV_BKSP,
+    EV_B,
+    EV_DEL,
+    EV_NEXT,
+    EV_PREV,
+    EV_DONE,
+    EV_ESC,
+    EV_CHAR
+};
+
+/* ---- the rows of a page ------------------------------------------------------------------ */
+enum
+{
+#ifndef __PROSPERO__
+    P_DISPLAY,
+#endif
+    P_PADS,
+    P_ONLINE,
+    P_GAME,
+    P_LOBBY,
+    P_MODS,
+    P_EXP,
+#ifdef __PROSPERO__
+    P_DEBUG,
+#endif
+    P_REMAP,
+    P_KEYS,
+    P_STICKS,
+    P_RUMBLE,
+    P_INPUTS,
+    P_CUSTOM,
+    P_ASSIGN,
+    P_CTRLS,
+    PAGES = P_REMAP
+}; /* (the pad's buttons, the keyboard's keys, the pad's sticks: no key of their own) */
+#define SUB_PAGE(p) ((p) == P_REMAP || (p) == P_KEYS || (p) == P_STICKS || (p) == P_RUMBLE || (p) == P_INPUTS || (p) == P_CUSTOM || (p) == P_ASSIGN || (p) == P_CTRLS) /* (a page of the Controllers page's) */
+/* Where B / Backspace and the Back rows go from a page of the Controllers page's: Buttons, Sticks and Rumble are inside Customize controller. */
+#define PARENT_PAGE(p) ((p) == P_REMAP || (p) == P_STICKS || (p) == P_RUMBLE || (p) == P_INPUTS ? P_CUSTOM : (p) == P_CUSTOM ? P_CTRLS : P_PADS)
+static const char *const PAGE_NAMES[PAGES] = {
+#ifndef __PROSPERO__
+    "Display",
+#endif
+    "Controllers", "Online", "Game", "Lobby", "Mods", "Experimental",
+#ifdef __PROSPERO__
+    "Debug",
+#endif
+};
+enum { K_INFO, K_CHOICE, K_ACTION, K_TEXT };
+enum { W_NONE, W_NOW, W_RESTART };
+enum {
+    R_NONE, R_WINDOW, R_PACING, R_LATENCY, R_CURSOR, R_OVERLAY, R_SIZE, R_SCALE, R_ASPECT, R_VIEW, R_TIMER, R_GPU,
+    R_PAD_LAYOUT, R_PAD_DEADZONE, R_PAD_RUMBLE, R_PAD_TRIGGER, R_PAD_DPAD, R_PAD_STICKTAUNT, R_PAD_REMAP, R_PAD_TEST, R_PAD_RESET,
+    R_PAD_STICKS, R_PAD_RECAL, R_STICKS_BACK, R_PAD_RUMBLEPAGE, R_PAD_INPUTS, R_RUMBLE_BACK, R_INPUTS_BACK, R_CUSTOM_BACK,
+    R_RUMBLE, R_GC_SWITCH, R_KEYBOARD, R_BACKGROUND, R_PADS_FILE,
+    R_NET_STATUS, R_NET_COPY_CODE, R_NET_MODE, R_NET_CODE, R_NET_SERVER, R_NET_NAME, R_NET_DIRECT, R_NET_PROTOCOL,
+    R_LOBBY, R_MATCH_FIND, R_MATCH_CANCEL, R_ROOMS,
+    R_UI_LANGUAGE, R_LANGUAGE, R_VOLUME, R_UW_ONLINE, R_OPEN_LOGS, R_RESTART, R_QUIT, R_REMAP_BACK, R_MODS_STATE, R_MOD_CODE, R_MODS_OFF, R_LAN_ROOMS,
+    R_KEYS, R_KEYS_BACK, R_KEYS_RESET, R_RENDERER, R_ROOMS_PREV, R_ROOMS_NEXT, R_ROOMS_GAME_PAGE, R_RUNAHEAD, R_NET_ROLLBACK, R_NET_DELAY, R_NET_REGION,
+    R_FRAMERATE, R_MOTION,
+    R_PADSEL_FIRST = 300, /* + the controller's place (PAD_SLOTS at most): opens its settings */
+    R_REMAP_FIRST = 100,  /* + console button */
+    R_MOD_FIRST = 200,    /* + the mod's place in mods.json (MENU_MODS at most) */
+    R_KEY_FIRST = 400,    /* + the keyboard binding (PAD_KEYS) */
+    R_OSK = 500,          /* the game's own text box (menu_osk_run) */
+    /* (after the ranges above) */
+    R_ASSIGN, R_ASSIGN_BACK, R_ASSIGN_WAIT, R_REMAP_RESET, R_STICKS_RESET, R_RUMBLE_RESET, R_CTRLS, R_CTRLS_BACK,
+    R_UNLOCK_BASE, R_PS5_BROWSE, R_PS5_LIBRARY, R_PS5_ACCOUNT,
+    R_ROOM_FIRST = 600    /* + the room's place on the page of rooms shown (ROOM_PAGE at most); the plain ids before R_REMAP_FIRST (100) stay under it */
+};
+_Static_assert(R_MOTION < R_REMAP_FIRST, "the plain row ids must stay under R_REMAP_FIRST");
+#define IS_KEY(id) ((id) >= R_KEY_FIRST && (id) < R_KEY_FIRST + PAD_KEYS)
+#define IS_REMAP(id) ((id) >= R_REMAP_FIRST && (id) < R_REMAP_FIRST + 16)
+
+typedef struct Row
+{
+    int id, kind, when;
+    char label[144], value[336], note[192];
+    const char *help;
+    int warn;
+} Row;
+enum
+{
+    MENU_ROWS = 180,
+    MENU_MODS = 150
+}; /* (the Mods page: a row a mod, MENU_MODS at most) */
+static Row rows[MENU_ROWS];
+static int nrows;
+#define R_ADVANCED (-9) /* the Display page's switch: the rows few people touch, shown or not */
+static int show_advanced;
+#define R_HEADER (-8) /* a slim row naming a section of the page (a line beside its name); not a row to choose */
+#define R_SPACER (-7) /* an empty row between the rows that can be chosen and those that cannot (a line across it) */
+
+static Row *add(int id, int kind, int when, const char *label, const char *help)
+{
+#ifdef __PROSPERO__
+    if (id == R_RESTART) {
+        label = "How to apply changes";
+        help = "Close the game and reopen it from PS5 Home. Finish your match first.";
+    }
+#endif
+    Row *r = &rows[nrows < MENU_ROWS - 1 ? nrows++ : MENU_ROWS - 1];
+    memset(r, 0, sizeof *r);
+    r->id = id;
+    r->kind = kind;
+    r->when = when;
+    r->help = ui_text(help);
+    snprintf(r->label, sizeof r->label, "%s", id >= R_MOD_FIRST && id < R_KEY_FIRST ? label : ui_text(label));
+    return r;
+}
+
+/* ---- state ---------------------------------------------------------------------------- */
+static int page, sel[P_CTRLS + 1], top[P_CTRLS + 1];
+static int pad_slot = -1;           /* the pad the Controllers page sets up */
+static int confirm;                 /* a row asking yes or no */
+static int foot, foot_page;         /* the cursor on Restart game (1) or Quit game (2), under foot_page's rows */
+static int editing, grid_r, grid_c; /* a text row being typed */
+static char edit_buf[1024];
+static int capture_button = -1; /* the console button a new control is wanted for */
+static u32 capture_held;
+static ULONGLONG capture_until;
+static int capture_key = -1;     /* the keyboard binding a new key is wanted for */
+static int capture_key_held = 1; /* (keys still held from before: they must go first) */
+static ULONGLONG capture_quiet;  /* until then the window's queued keys are passed over (the key just bound) */
+static int restart_pending;
+static int *overlay_on;           /* the frame-rate overlay's switch (gpu_d3d11.c) */
+/* Switch player: the controllers claimed so far, in player order */
+static int assign_n = 1, assign_dirty, assign_wait;
+static char assign_guid[PAD_SLOTS][100]; /* (each claimed pad's own unit) */
+static char assign_name[PAD_SLOTS][96];
+static int assign_free(const PadInfo *p); /* (below) */
+static int assign_has(const char *guid)
+{
+    for (int k = 0; k < assign_n - 1; k++)
+        if (!strcmp(assign_guid[k], guid))
+            return 1;
+    return 0;
+}
+/* an XInput pad is always the player its XInput index names: the page does not offer it */
+static int assign_free(const PadInfo *p) { return p->connected && !p->xinput && !assign_has(p->unit); }
+#define GC_TRIGGER_DEFAULT 31 /* the game counts a GameCube controller's L / R as pressed past 0x27FF: about 31% */
+static int pad_is_gc(const PadInfo *p) { return p->gc || p->usb_port >= 0; }
+static int trigger_default(const PadInfo *p) { return pad_is_gc(p) ? GC_TRIGGER_DEFAULT : 25; }
+static char pins[PAD_SLOTS][128]; /* controllers.ini's [players], read at the menu's opening and changes */
+static int rumble_slot = -1;
+static ULONGLONG rumble_stop;
+static char version[64], source_version[64], launcher_version[64];   /* (the Info page: the game's, the recomp sources', the launcher's) */
+static char gpus[8][64];
+static int ngpus;
+static int wheel_free_sel = -1, wheel_free_page = -1; /* the wheel moved the view off the cursor: the row it left, so drawing does not pull the view back */
+static int rows_page = -1; /* the page the rows[] are of (the cursor of that page counts the empty rows in them) */
+static int built_page = -1; /* the page build() made last (-1: none since the menu opened) */
+/* The game's software keyboard (nn::swkbd, hle_applet.c) typed on the text grid: asked from the game's
+ * thread (menu_osk_run), opened and answered here. 0 none, 1 asked, 2 open, 3 done, 4 cancelled. */
+static volatile LONG osk_state;
+static char osk_title[160], osk_text[1024];
+static int osk_max = 32, osk_min, osk_scripted; /* (osk_scripted: SSBU_MENU_OSK's, nobody waits for it) */
+
+static struct { int mode; char custom[128], code[40], name[40], host_room[40]; int direct, protocol, rollback; } net;
+enum { NET_PUBLIC, NET_PRIVATE, NET_CUSTOM, NET_OFFLINE, NET_LAN, NET_HOST, NET_MODE_COUNT };
+/* (the first choice is the official lobby: relay only, one server a region - net_region.c. OpenSmash 0.5.0: Epic Online
+ * Services are gone, and an "eos" line in online_server.txt reads as the official lobby, net_relay.c) */
+static const char *const NET_MODES[NET_MODE_COUNT] = {"official lobby (relay only, EU / NA East / SA)", "private lobby (a code)", "your own server", "offline",
+                                                      "this network (LAN)", "host a room (this PC)"};
+
+static void net_load(void)
+{
+    char line[256] = "", host[128] = "", code[40] = "";
+    settings_line_read(config_path(CONFIG_ONLINE_SERVER), line, sizeof line);
+    sscanf(line, "%127s %39s", host, code);
+    memset(&net, 0, sizeof net);
+    snprintf(net.code, sizeof net.code, "%s", code);
+    if (!host[0] || !_stricmp(host, "off"))
+        net.mode = NET_OFFLINE;
+    else if (!_stricmp(host, "lan"))
+        net.mode = NET_LAN; /* (net_relay.c's LAN discovery) */
+    else if (!_stricmp(host, "host"))
+    {
+        net.mode = NET_HOST;
+        snprintf(net.host_room, sizeof net.host_room, "%s", code); /* (a room name written by hand: kept) */
+        net.code[0] = 0;
+    }
+    else if (net_means_official_lobby(host)) /* ("auto", the official lobby's name, an older public lobby's, "eos": net_relay.c) */
+        net.mode = code[0] ? NET_PRIVATE : NET_PUBLIC; /* (the official lobby; which region's: net_region.c) */
+    else
+    {
+        net.mode = NET_CUSTOM;
+        snprintf(net.custom, sizeof net.custom, "%s", host);
+    }
+    settings_line_read(config_path(CONFIG_ONLINE_NAME), net.name, sizeof net.name);
+    char direct[16] = "";
+    net.direct = !(settings_line_read(config_path(CONFIG_ONLINE_DIRECT), direct, sizeof direct) && !_strnicmp(direct, "off", 3));
+    char rollback[16] = "";   /* (net_relay.c's net_rollback_default reads it the same way) */
+    net.rollback = !(settings_line_read(config_path(CONFIG_ONLINE_ROLLBACK), rollback, sizeof rollback) && !_strnicmp(rollback, "off", 3));   /* (on by default: net_relay.c) */
+    char protocol[16] = "";   /* (net_relay.c reads it the same way) */
+    int v = settings_line_read(config_path(CONFIG_ONLINE_PROTOCOL), protocol, sizeof protocol) ? atoi(protocol) : 0;
+    net.protocol = v == NET_PROTOCOL || v == NET_PROTOCOL_V3 ? v : NET_PROTOCOL_DEFAULT;
+}
+
+static void net_save_server(void)
+{
+    char line[256];
+    if (net.mode == NET_OFFLINE)
+        snprintf(line, sizeof line, "off");
+    else if (net.mode == NET_LAN)
+        snprintf(line, sizeof line, "lan");
+    else if (net.mode == NET_HOST)
+        snprintf(line, sizeof line, "host%s%s", net.host_room[0] ? " " : "", net.host_room); /* (not the private lobby's code) */
+    else if (net.mode == NET_PUBLIC)
+        snprintf(line, sizeof line, "auto");
+    else if (net.mode == NET_PRIVATE)
+    {
+        if (!net.code[0])
+            snprintf(net.code, sizeof net.code, "friends");
+        snprintf(line, sizeof line, "auto %s", net.code);   /* (v0.5.0: "auto" is the official lobby, net_relay.c) */
+    }
+    else
+        snprintf(line, sizeof line, "%s%s%s", net.custom[0] ? net.custom : "127.0.0.1:39420", net.code[0] ? " " : "", net.code);
+    settings_line_write(config_path(CONFIG_ONLINE_SERVER), line);
+}
+
+/* the first line of <the port's folder>/<rel>, or "" */
+static void first_line(const char *rel, char *out, size_t size)
+{
+    char path[600];
+    snprintf(path, sizeof path, "%s/../../%s", rt_data_dir ? rt_data_dir : ".", rel);
+    out[0] = 0;
+    FILE *f = fopen(path, "r");
+    if (f)
+    {
+        if (fgets(out, (int)size, f))
+            out[strcspn(out, "\r\n")] = 0;
+        fclose(f);
+    }
+}
+
+static int hex40(const char *t)
+{
+    int n = 0;
+    while (n < 40 && ((t[n] >= '0' && t[n] <= '9') || (t[n] >= 'a' && t[n] <= 'f') || (t[n] >= 'A' && t[n] <= 'F'))) n++;
+    return n == 40;
+}
+
+static void load_version(void)
+{
+    first_line("version.txt", version, sizeof version);
+    /* the recomp's sources: tools/source_version.txt "<commit> <date>" (a release ZIP and the updater write it); in a git
+     * checkout (still "$Format..."), .git/HEAD's commit, or its branch's */
+    char line[128];
+    first_line("tools/source_version.txt", line, sizeof line);
+    source_version[0] = 0;
+    if (hex40(line))
+        snprintf(source_version, sizeof source_version, "%.7s%s", line, line[40] == ' ' ? line + 40 : "");
+    else
+    {
+        first_line(".git/HEAD", line, sizeof line);
+        if (hex40(line))
+            snprintf(source_version, sizeof source_version, "%.7s (git)", line);
+        else if (!strncmp(line, "ref: refs/heads/", 16))
+        {
+            char ref[160], sha[64];
+            snprintf(ref, sizeof ref, ".git/%s", line + 5);
+            first_line(ref, sha, sizeof sha);
+            if (hex40(sha))
+                snprintf(source_version, sizeof source_version, "%.7s (git, %.40s)", sha, line + 16);
+            else
+                snprintf(source_version, sizeof source_version, "git, %.40s", line + 16);
+        }
+    }
+    const char *lv = getenv("OPENSMASH_LAUNCHER_VERSION");   /* (the launchers set it at Play: OpenSmash.Core.VersionInfo.EnvName) */
+    snprintf(launcher_version, sizeof launcher_version, "%s", lv && *lv ? lv : "");
+}
+
+static void load_pins(void);
+
+static void open_menu(void)
+{
+    if (open_)
+        return;
+    net_load();
+    load_pins();
+    load_version();
+#ifdef _WIN32
+    ngpus = gfx_adapter_names(gpus, 8);
+#endif
+    confirm = editing = 0;
+    capture_button = capture_key = -1;
+    if (SUB_PAGE(page))
+        page = P_PADS;
+    open_ = 1;
+    fprintf(stderr, "[menu] open\n");
+}
+
+static void close_menu(void)
+{
+    if (!open_)
+        return;
+    if (osk_state == 2)
+        InterlockedExchange(&osk_state, 4); /* (the game's text box closed with the menu: cancelled) */
+    confirm = editing = 0;
+    capture_button = capture_key = -1;
+    releasing = 1; /* (the game gets input back once nothing is held) */
+    open_ = 0;
+    built_page = -1; /* (the Lobby page lists the rooms again when it shows next) */
+    fprintf(stderr, "[menu] closed\n");
+}
+
+/* ---- saving --------------------------------------------------------------------------- */
+static void changed(int when)
+{
+    if (when == W_RESTART && !restart_pending)
+    {
+        restart_pending = 1;
+        menu_toast("Saved: takes effect when the game starts again (Game > Restart)");
+    }
+}
+
+static void set_display(const char *key, const char *value) { settings_ini_set(display_ini_path(), NULL, key, value); }
+
+/* The [device ...] a pad's settings go in: the most exact one it takes them from now, else its GUID's (that model of pad
+ * on any port: a name such as "XInput Controller #1" changes with the port, issue #320; the launcher writes the same). */
+static void pad_section(const PadInfo *p, char *out, int size) {
+    snprintf(out, (size_t)size, "device %s", p->section[0] ? p->section : p->guid[0] ? p->guid : p->name);
+}
+
+static void set_pad(const PadInfo *p, const char *key, const char *value)
+{
+    char section[128];
+    pad_section(p, section, sizeof section);
+    settings_ini_set(pad_ini_path(), section, key, value);
+    pad_reload();
+}
+
+static void load_pins(void)
+{
+    for (int k = 1; k <= PAD_SLOTS; k++)
+    {
+        char key[4];
+        snprintf(key, sizeof key, "%d", k);
+        if (!settings_ini_get(pad_ini_path(), "players", key, pins[k - 1], sizeof pins[k - 1]))
+            pins[k - 1][0] = 0;
+    }
+}
+
+/* ---- the pages -------------------------------------------------------------------------- */
+static PadInfo pads[PAD_SLOTS];
+static int npads_connected;
+
+static const char *on_off(int v) { return ui_text(v ? "on" : "off"); }
+
+static void note_env(Row *r, const char *var)
+{
+    const char *v = getenv(var);
+    if (v && *v)
+        snprintf(r->note, sizeof r->note, "%s set", var);
+}
+
+#ifdef __APPLE__   /* (elsewhere a height, the width from the picture shape: change(), R_SIZE) */
+static const int SIZES[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+#endif
+static const int REMAP_ORDER[16] = {0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 4, 5, 13, 15, 12, 14}; /* A B X Y L R ZL ZR + - sticks, d-pad */
+
+/* ---- the Lobby page: the online lobby's rooms and matchmaking (net.h, netplay version 3) ----
+ * Joining stays the game's own: a room this game can join is in Local Wireless > Rooms List, and
+ * matchmaking's host creates a room there, which comes first in the other player's list. The page
+ * says what to do, and asks the lobby for the rooms again each time it shows (and on A). */
+enum
+{
+    LOBBY_ROOMS = 512,
+    ROOM_PAGE = 30,
+    GAME_LIST = 24
+}; /* (GAME_LIST: the game's Rooms List, hle_net.c) */
+static NetRoom lobby_rooms[LOBBY_ROOMS];
+static int nlobby_rooms, rooms_state, room_view, game_pages = 1; /* room_view: the first room of the page shown; game_pages: of the game's list */
+#define ROOM_AT(id) (&lobby_rooms[room_view + (id) - R_ROOM_FIRST])
+#define IS_ROOM(id) ((id) >= R_ROOM_FIRST && (id) < R_ROOM_FIRST + ROOM_PAGE && room_view + (id) - R_ROOM_FIRST < nlobby_rooms)
+static NetMatch match;
+static ULONGLONG match_started;                         /* when the menu's search started (the time it shows) */
+static int match_followed, match_said, match_said_open; /* that search, followed while the menu is closed too */
+static char helps[MENU_ROWS][2700];                      /* help made for a row (help_set) */
+
+static void help_set(Row *r, const char *fmt, ...)
+{
+    char *h = helps[r - rows];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(h, sizeof helps[0], ui_text(fmt), a);
+    va_end(a);
+    r->help = h;
+}
+
+static const char *who(const char *name) { return name[0] ? name : "the other player"; }
+
+/* This game looks for its private room on the local network (Play online in > this network: net.h's LAN discovery). */
+static int net_on_lan(void)
+{
+    int st = net_lan(NULL, NULL);
+    return st == NET_LAN_LOOKING || st == NET_LAN_NONE || st == NET_LAN_FOUND;
+}
+
+/* The LAN discovery's row: the rooms heard on this network (LAN mode), or whether this game's own
+ * private room is announced there (hosting). */
+static void lan_row(int looking)
+{ /* (looking: LAN mode; else hosting) */
+    int ours = 0, others = 0, lan = net_lan(&ours, &others);
+    Row *r = add(R_LAN_ROOMS, K_ACTION, W_NONE, looking ? "Rooms on this network" : "On this network", NULL);
+    if (looking)
+    {
+        snprintf(r->value, sizeof r->value, "%d", ours);
+        if (others)
+            snprintf(r->value + strlen(r->value), sizeof r->value - strlen(r->value), ui_text(" (and %d of another version)"), others);
+        help_set(r, "Private rooms hosted on this network by games of your version, heard now. The game joins the first one by itself "
+                    "(Online > Now says which), and the next one if that host leaves.%s",
+                 others ? "\nThe others are of another game or OpenSmash version, or of another room code: they can't be joined." : "");
+    }
+    else if (lan == NET_LAN_ANNOUNCING)
+    {
+        snprintf(r->value, sizeof r->value, "announced");
+        r->help = "Games on this network set to Play online in > this network find your room by themselves, no address or code needed.";
+    }
+    else
+    {
+        snprintf(r->value, sizeof r->value, "not announced");
+        r->help = "Your room isn't announced on this network, as Direct connections are off (or SSBU_NET_LAN=0): players here join "
+                  "with the room code or your address.";
+    }
+}
+
+static const char *const PROTOCOL_HELP = "3: the online lobby's room browser and matchmaking (the Lobby page), being tried out. A "
+                                         "lobby or private room of version 2 still works: the game joins it in 2. 2: as before.";
+
+static void add_protocol_row(void)
+{
+    Row *r = add(R_NET_PROTOCOL, K_CHOICE, W_RESTART, "Netplay version", PROTOCOL_HELP);
+    snprintf(r->value, sizeof r->value, "%s", net.protocol == NET_PROTOCOL_V3 ? "3 (being tried out)" : "2");
+    if (net_on_lan())
+        snprintf(r->note, sizeof r->note, "this network: 2");
+    else if (net_configured() && !net_relay_address())
+        snprintf(r->note, sizeof r->note, "hosting: 2");
+    note_env(r, "SSBU_NET_PROTOCOL");
+}
+
+enum
+{
+    LB_OFFLINE,
+    LB_HOSTING,
+    LB_NEEDS_V3,
+    LB_CONNECTING,
+    LB_PRIVATE,
+    LB_V2_LOBBY,
+    LB_NONE,
+    LB_ON,
+    LB_LAN
+};
+static int lobby_state(void)
+{
+    if (!net_configured())
+        return LB_OFFLINE;
+    if (net_on_lan())
+        return LB_LAN;
+    if (!net_relay_address())
+        return LB_HOSTING;
+    if (net_protocol_wanted() != NET_PROTOCOL_V3)
+        return LB_NEEDS_V3;
+    if (!net_local_ip())
+        return LB_CONNECTING;
+    if (!net_lobby())
+        return LB_PRIVATE;
+    if (net_protocol_spoken() != NET_PROTOCOL_V3)
+        return LB_V2_LOBBY;
+    if (rooms_state == NET_ROOMS_OFF && match.state == NET_MATCH_OFF)
+        return LB_NONE;
+    return LB_ON;
+}
+
+static void match_rows(void)
+{
+    const NetMatch *m = &match;
+    const char *other = who(m->peer_name);
+    ULONGLONG now = GetTickCount64();
+    int waited = match_started && now >= match_started ? (int)((now - match_started) / 1000) : m->waited_s;
+    Row *r = add(R_MATCH_FIND, K_ACTION, W_NONE, "Find a match", NULL);
+    switch (m->state)
+    {
+    case NET_MATCH_ASKING:
+    case NET_MATCH_SEARCHING:
+        if (m->state == NET_MATCH_ASKING)
+            snprintf(r->value, sizeof r->value, "asking the lobby...");
+        else
+            snprintf(r->value, sizeof r->value, "searching... %d:%02d", waited / 60, waited % 60);
+        help_set(r, "Searching for another player of your game, OpenSmash and mods, with your lobby code. You can close this menu "
+                    "and play meanwhile: a message says when a match is found.");
+        break;
+    case NET_MATCH_MATCHED:
+        if (m->role == NET_MATCH_HOST)
+        {
+            snprintf(r->value, sizeof r->value, "with %.32s: you host", other);
+            help_set(r, "You host: close this menu, then Local Wireless > Create a Room (or keep yours open). %s finds it first in "
+                        "their Rooms List.",
+                     other);
+        }
+        else if (m->room_open)
+        {
+            snprintf(r->value, sizeof r->value, "with %.32s: their room is open", other);
+            help_set(r, "%s hosts, and their room is open: close this menu, then Local Wireless > Rooms List. Their room comes first.", other);
+        }
+        else
+        {
+            snprintf(r->value, sizeof r->value, "with %.32s: they host", other);
+            help_set(r, "%s hosts: once their room is open, it comes first in Local Wireless > Rooms List. A message says when.", other);
+        }
+        break;
+    case NET_MATCH_TIMEOUT:
+        snprintf(r->value, sizeof r->value, "no opponent found in time");
+        help_set(r, "Nobody of your game, OpenSmash, mods and lobby code searched in time. A: search again.");
+        break;
+    case NET_MATCH_LEFT:
+        snprintf(r->value, sizeof r->value, "%.32s cancelled or left", other);
+        help_set(r, "%s cancelled or left the match. A: search again.", other);
+        break;
+    case NET_MATCH_TOGETHER:
+        snprintf(r->value, sizeof r->value, "in one room with %.32s", other);
+        help_set(r, "You and %s are in one room: the match is made. A: search again.", other);
+        break;
+    case NET_MATCH_EXPIRED:
+        snprintf(r->value, sizeof r->value, "expired: not in one room in time");
+        help_set(r, "You and %s weren't in one room in time. A: search again.", other);
+        break;
+    default:
+        snprintf(r->value, sizeof r->value, "not searching");
+        help_set(r, "Pairs you with another player of your game, OpenSmash and mods, with your lobby code, and says who hosts. A: "
+                    "search. You can close this menu meanwhile: a message says when a match is found.");
+    }
+    if (m->state == NET_MATCH_ASKING || m->state == NET_MATCH_SEARCHING || m->state == NET_MATCH_MATCHED)
+    {
+        r = add(R_MATCH_CANCEL, K_ACTION, W_NONE, m->state == NET_MATCH_MATCHED ? "Leave the match" : "Stop searching", NULL);
+        if (m->state == NET_MATCH_MATCHED)
+            help_set(r, "Ends the match: %s is told.", other);
+        else
+            help_set(r, "Stops the search.");
+    }
+}
+
+/* ---- the Mods page: every mod's switch (mods/mods.json, mod_switch.h) -------------------- */
+#ifdef __PROSPERO__
+static void mods_rows(int fresh)
+{
+    (void)fresh;
+    Ps5ModList list;
+    ps5_read_mods(&list);
+    Row *r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods", "Local resource mods on this PS5.");
+    snprintf(r->value, sizeof r->value, "%d installed, %d on, %d running now", list.installed, list.enabled, list.running);
+    r = add(R_PS5_BROWSE, K_ACTION, W_NOW, "Browse GameBanana",
+            "Find and download compatible resource mods. New downloads start switched off.");
+    if (list.installed > PS5_MOD_PREVIEW)
+        add(R_PS5_LIBRARY, K_ACTION, W_NOW, "All installed mods", "Manage the complete library on this PS5.");
+    for (int i = 0; i < list.installed && i < PS5_MOD_PREVIEW; ++i) {
+        r = add(R_MOD_FIRST + i, K_CHOICE, list.mods[i].enabled == list.mods[i].running ? W_NOW : W_RESTART, "", NULL);
+        snprintf(r->label, sizeof r->label, "%.44s", list.mods[i].title);
+        snprintf(r->value, sizeof r->value, "%s", list.mods[i].enabled ? "On" : "Off");
+        if (list.mods[i].enabled != list.mods[i].running)
+            snprintf(r->note, sizeof r->note, "%s", list.mods[i].running ? "Running" : "Next launch");
+        help_set(r, "%s\nCompatible local textures update live. A pending change applies when you reopen SSU.", list.mods[i].title);
+    }
+    r = add(R_MOD_CODE, K_CHOICE, W_RESTART, MOD_SWITCH_CODE_TITLE,
+            "Auto enables extra costume slots while mods run. On forces local play. Select Auto or Off and disable mods to go online.");
+    snprintf(r->value, sizeof r->value, "%s", list.patches < 0 ? "Auto" : list.patches ? "On" : "Off");
+    snprintf(r->note, sizeof r->note, "Now %s", rt_code_patches_on() ? "on" : "off");
+}
+#else
+static ModSwitch menu_mods[MENU_MODS];
+static int nmenu_mods = -1, menu_mods_code = -1; /* (-1: read again when the page shows) */
+
+static void mods_rows(int fresh)
+{
+    if (fresh || nmenu_mods < 0)
+        nmenu_mods = mods_switch_list(menu_mods, MENU_MODS, &menu_mods_code);
+    if (nmenu_mods < 0)
+        nmenu_mods = 0;
+    int on = 0, running = mods_running_count();
+    for (int i = 0; i < nmenu_mods; i++)
+        on += menu_mods[i].on;
+    char msg[200];
+    int st = mods_switch_state(msg, sizeof msg);
+    Row *r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods",
+                 "Every mod's switch: the same as the launcher's and the Mods app's (mods/mods.json). A change counts when the game "
+                 "starts again (Restart now), which applies the mods first. Online, players meet when they run the same mods.");
+    if (st == MODS_SWITCH_WORKING || st == MODS_SWITCH_FAILED)
+        snprintf(r->value, sizeof r->value, "%s", msg);
+    else
+        snprintf(r->value, sizeof r->value, ui_text("%d installed, %d on; %d running now"), nmenu_mods, on, running);
+    int code = mod_switch_code_patches(menu_mods_code, running);
+    r = add(R_MOD_CODE, K_CHOICE, W_RESTART, MOD_SWITCH_CODE_TITLE,
+            "ARCropolis' fixes to the game's code for costume slots a mod adds (c08 and up). Off: the game's own code, as with no "
+            "mod. Auto: on while a mod runs. Players online need the same.");
+    snprintf(r->value, sizeof r->value, "%s%s", code ? "on" : "off", menu_mods_code < 0 ? " (auto)" : "");
+    if (rt_code_patches_on() != code)
+        snprintf(r->note, sizeof r->note, "now %s", rt_code_patches_on() ? "on" : "off");
+    if (on)
+        add(R_MODS_OFF, K_ACTION, W_RESTART, "Turn every mod off", "Every mod off, for the game as it is (online: the vanilla game's players).");
+    if (restart_pending)
+        add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+    for (int i = 0; i < nmenu_mods; i++)
+    {
+        const ModSwitch *m = &menu_mods[i];
+        r = add(R_MOD_FIRST + i, K_CHOICE, W_RESTART, "", NULL);
+        snprintf(r->label, sizeof r->label, "%.46s", m->title);
+        snprintf(r->value, sizeof r->value, "%s", m->on ? "on" : "off");
+        help_set(r, "%s\nFolder: mods/%s. A or Left/Right: on or off (counts when the game starts again).%s", m->title, m->name,
+                 mod_switch_name_ok(m->name) ? "" : "\nIts folder's name can't be passed on from here: use the launcher.");
+    }
+    if (nmenu_mods == MENU_MODS)
+        add(R_NONE, K_INFO, W_NONE, "More mods", "The first ones only: the launcher lists them all.");
+    else if (!nmenu_mods)
+        add(R_NONE, K_INFO, W_NONE, "No mod installed", "Mods are installed with the launcher (OpenSmash.exe) or the Mods app.");
+}
+
+/* A mod's (or the code patches') switch turned (dir: either way: it flips). */
+static void mod_flip(const Row *row)
+{
+    int ok;
+    if (row->id == R_MOD_CODE)
+    {
+        int code = mod_switch_code_patches(menu_mods_code, mods_running_count());
+        ok = mods_switch_set(MOD_SWITCH_CODE, !code);
+        if (ok)
+            menu_mods_code = !code;
+    }
+    else
+    {
+        ModSwitch *m = &menu_mods[row->id - R_MOD_FIRST];
+        ok = mods_switch_set(m->name, !m->on);
+        if (ok)
+            m->on = !m->on;
+    }
+    if (!ok)
+    {
+        menu_toast(mods_switch_state(NULL, 0) == MODS_SWITCH_WORKING ? "Still changing the last one: a moment" : "Can't change it from here: use the launcher");
+        return;
+    }
+    changed(W_RESTART);
+}
+
+#endif
+
+/* Why a room can't be joined, in a few words (the help has the whole of it). */
+static const char *room_short(const NetRoom *x)
+{
+    if (x->why_kind == NET_WHY_BUILD)
+        return "another game version";
+    if (x->why_kind == NET_WHY_SIM)
+        return x->sim > SIM_VERSION ? "update your OpenSmash" : "their OpenSmash is older";
+    return "other mods";
+}
+
+static void room_rows(void)
+{
+    int can = 0;
+    for (int i = 0; i < nlobby_rooms; i++)
+        can += lobby_rooms[i].joinable && !lobby_rooms[i].mine;
+    Row *r = add(R_ROOMS, K_ACTION, W_NONE, "Rooms", "Every room of your lobby code, of any game version or mods. A: list them again. "
+                                                     "The ones you can join are in Local Wireless > Rooms List too.");
+    if (rooms_state == NET_ROOMS_ASKING)
+        snprintf(r->value, sizeof r->value, "asking the lobby...");
+    else if (rooms_state == NET_ROOMS_NO_ANSWER)
+        snprintf(r->value, sizeof r->value, ui_text("no answer from the lobby (A: ask again)"));
+    else if (!nlobby_rooms)
+        snprintf(r->value, sizeof r->value, "none");
+    else
+        snprintf(r->value, sizeof r->value, ui_text("%d, %d you can join"), nlobby_rooms, can);
+    if (room_view >= nlobby_rooms)
+        room_view = 0;
+    int end = room_view + ROOM_PAGE < nlobby_rooms ? room_view + ROOM_PAGE : nlobby_rooms;
+    if (room_view > 0)
+    {
+        r = add(R_ROOMS_PREV, K_ACTION, W_NONE, "Earlier rooms", "A: the rooms before these.");
+        snprintf(r->value, sizeof r->value, "%d-%d", room_view - ROOM_PAGE + 1 > 1 ? room_view - ROOM_PAGE + 1 : 1, room_view);
+    }
+    u32 picked = net_rooms_picked();
+    for (int i = room_view; i < end; i++)
+    {
+        const NetRoom *x = &lobby_rooms[i];
+        const char *host = x->name[0] ? x->name : "(no name)";
+        r = add(R_ROOM_FIRST + i - room_view, K_ACTION, W_NONE, "", NULL);
+        snprintf(r->label, sizeof r->label, "%.30s%s", host, x->mine ? " (you)" : "");
+        /* (the help, with the cursor on it: why not, then its game and mods against yours: net_relay.c room_details) */
+        if (!x->joinable)
+        {
+            snprintf(r->value, sizeof r->value, ui_text("can't join: %s"), room_short(x));
+            help_set(r, "%s%s\n%s", x->why, x->why_kind != NET_WHY_SIM ? "" : x->sim > SIM_VERSION ? "\nYours is the older one: update OpenSmash to join."
+                                                                                                   : "\nTheirs is the older one: the host needs to update.",
+                     x->details);
+            continue;
+        }
+        snprintf(r->value, sizeof r->value, ui_text("%d/%d players, %s%s"), x->players, x->most, x->open ? "open" : "full or closed",
+                 picked && x->host == picked && !x->mine ? " - picked: first in your Rooms List" : x->open && !x->mine ? " - A: join"
+                                                                                                                       : "");
+        if (x->mine)
+            help_set(r, "Your own room, %d of %d players: other players of your game find it in their Rooms List.\n%s", x->players, x->most,
+                     x->details);
+        else if (x->open)
+            help_set(r, "%s's room, %d of %d players. A: put it first in Local Wireless > Rooms List, then close this menu "
+                        "and pick it there.\n%s",
+                     host, x->players, x->most, x->details);
+        else
+            help_set(r, "%s's room is full or closed for now (%d of %d players). Once it opens, it is in Local Wireless > Rooms List.\n%s",
+                     host, x->players, x->most, x->details);
+    }
+    if (end < nlobby_rooms)
+    {
+        r = add(R_ROOMS_NEXT, K_ACTION, W_NONE, "More rooms", "A: the rooms after these.");
+        snprintf(r->value, sizeof r->value, "%d-%d of %d", end + 1, end + ROOM_PAGE < nlobby_rooms ? end + ROOM_PAGE : nlobby_rooms, nlobby_rooms);
+    }
+    int others = can - (picked != 0); /* (the game's Rooms List: the picked room, then a page of GAME_LIST of the others) */
+    if (others > GAME_LIST || net_rooms_page_get() > 0)
+    {
+        int pages = others > 0 ? (others + GAME_LIST - 1) / GAME_LIST : 1, pg = net_rooms_page_get() < pages ? net_rooms_page_get() : 0;
+        game_pages = pages;
+        r = add(R_ROOMS_GAME_PAGE, K_ACTION, W_NONE, "Game's Rooms List shows", "The game's own Rooms List (Local Wireless) holds 24 rooms: "
+                                                                                "A shows the next 24 of the ones you can join there (the room you picked always comes first).");
+        snprintf(r->value, sizeof r->value, ui_text("rooms %d-%d of %d (A: next)"), pg * GAME_LIST + 1, pg * GAME_LIST + GAME_LIST < others ? pg * GAME_LIST + GAME_LIST : others, others);
+    }
+}
+
+/* The Lobby page's rows (fresh: the page shows anew, so the rooms are asked for again). */
+/* The yuzu-compatible client (net_yuzu.c, SSBU_NET_BACKEND=yuzu): its backend is net_backend_candidate. */
+static int yuzu_client(void) { return net_backend && net_backend == net_backend_candidate; }
+
+static void build_lobby(int fresh)
+{
+    if (net_configured() && yuzu_client())
+    {
+        Row *r = add(R_LOBBY, K_INFO, W_NONE, "yuzu room",
+                     "Play in Local Wireless > Create a Room or Rooms List. OpenSmash lobby matchmaking and Quickplay are unavailable in this mode.");
+        snprintf(r->value, sizeof r->value, ui_text("Use Local Wireless"));
+        return;
+    }
+    nlobby_rooms = net_rooms_get(lobby_rooms, LOBBY_ROOMS, &rooms_state);
+    net_match_get(&match);
+    if (fresh && (rooms_state == NET_ROOMS_LISTED || rooms_state == NET_ROOMS_NO_ANSWER))
+        net_rooms_ask(); /* (asking: once is enough) */
+    int st = lobby_state();
+    Row *r = add(R_LOBBY, K_INFO, W_NONE, "Lobby", NULL);
+    switch (st)
+    {
+    case LB_OFFLINE:
+        snprintf(r->value, sizeof r->value, "offline");
+        r->help = "The online lobby's room browser and matchmaking. You're offline: choose a lobby in Online > Play online in, set "
+                  "Netplay version to 3 (below), then restart the game.";
+        break;
+    case LB_HOSTING:
+        snprintf(r->value, sizeof r->value, "hosting a private room");
+        r->help = "You host a private room: its players find your room in Local Wireless > Rooms List. The room browser and "
+                  "matchmaking are the online lobby's.";
+        break;
+    case LB_LAN:
+    {
+        int lan = net_lan(NULL, NULL);
+        if (lan == NET_LAN_FOUND && net_local_ip())
+            snprintf(r->value, sizeof r->value, "in a room on this network");
+        else if (lan == NET_LAN_FOUND)
+            snprintf(r->value, sizeof r->value, "joining a room on this network...");
+        else if (lan == NET_LAN_NONE)
+            snprintf(r->value, sizeof r->value, "no room on this network yet");
+        else
+            snprintf(r->value, sizeof r->value, "looking on this network...");
+        r->help = "Play online in > this network: the game joins a private room hosted on your local network by itself, and keeps "
+                  "looking until one starts. Its players find each other's rooms in Local Wireless > Rooms List. The room browser and "
+                  "matchmaking are the online lobby's.";
+        break;
+    }
+    case LB_NEEDS_V3:
+        snprintf(r->label, sizeof r->label, "Room browser");
+        snprintf(r->value, sizeof r->value, "off: set Netplay version to 3 below");
+        r->help = "The lobby's room browser and matchmaking are off, because they need Netplay version 3 (being tried out). To turn "
+                  "them on, set Netplay version to 3 (the row below, or on the Online page) and restart the game, or start it with "
+                  "SSBU_NET_PROTOCOL=3.";
+        break;
+    case LB_CONNECTING:
+        snprintf(r->value, sizeof r->value, "%s", net_unreachable() ? "no answer from the lobby" : "connecting...");
+        r->help = "Waiting for the lobby (Online > Now says more).";
+        break;
+    case LB_PRIVATE:
+        snprintf(r->value, sizeof r->value, ui_text("in a private room"));
+        r->help = "You're in a host player's private room: its players find each other's rooms in Local Wireless > Rooms List. The "
+                  "room browser and matchmaking are the online lobby's.";
+        break;
+    case LB_V2_LOBBY:
+        snprintf(r->value, sizeof r->value, ui_text("this lobby speaks version 2 only"));
+        r->help = "This lobby speaks netplay version 2 only, so it has no room browser or matchmaking. Its rooms are in Local "
+                  "Wireless > Rooms List, as before.";
+        break;
+    case LB_NONE:
+        snprintf(r->value, sizeof r->value, ui_text("no room browser in this lobby"));
+        r->help = "This lobby speaks netplay version 3, but without a room browser or matchmaking.";
+        break;
+    default:
+        if (match.players >= 0 && match.searching >= 0)
+            snprintf(r->value, sizeof r->value, ui_text(match.players == 1 ? "%d player, %d searching" : "%d players, %d searching"), match.players, match.searching);
+        else
+            snprintf(r->value, sizeof r->value, ui_text("version 3"));
+        r->help = "The players of your lobby code who can play with you (the same game, OpenSmash and mods), and how many of them "
+                  "are searching for a match.";
+    }
+    if (st == LB_ON)
+    {
+        if (match.state != NET_MATCH_OFF)
+            match_rows();
+        if (rooms_state != NET_ROOMS_OFF)
+            room_rows();
+    }
+    else if (st == LB_OFFLINE || st == LB_NEEDS_V3)
+        add_protocol_row();
+    else if (st == LB_LAN || st == LB_HOSTING)
+        lan_row(st == LB_LAN);
+    if (st != LB_OFFLINE && st != LB_NEEDS_V3)
+        add_protocol_row(); /* (always here, so a player who set version 3 can set 2 again from this page) */
+    if (restart_pending)
+        add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+}
+
+/* A search the menu started, followed while the menu is closed too: a message when it is matched,
+ * when the host's room opens, and when it ends. */
+static void match_follow(void)
+{
+    if (!match_followed)
+        return;
+    NetMatch m;
+    net_match_get(&m);
+    const char *other = who(m.peer_name);
+    char t[160] = "";
+    if (m.state != match_said)
+    {
+        switch (m.state)
+        {
+        case NET_MATCH_MATCHED:
+            if (m.role == NET_MATCH_HOST)
+                snprintf(t, sizeof t, ui_text("Matched with %.32s: you host (Local Wireless > Create a Room)"), other);
+            else if (m.room_open)
+                snprintf(t, sizeof t, ui_text("Matched with %.32s: their room is open (Local Wireless > Rooms List)"), other);
+            else
+                snprintf(t, sizeof t, ui_text("Matched with %.32s: they host (their room comes first in Rooms List)"), other);
+            break;
+        case NET_MATCH_TIMEOUT:
+            snprintf(t, sizeof t, ui_text("Matchmaking: no opponent found in time"));
+            break;
+        case NET_MATCH_LEFT:
+            snprintf(t, sizeof t, ui_text("Matchmaking: %.32s cancelled or left"), other);
+            break;
+        case NET_MATCH_TOGETHER:
+            snprintf(t, sizeof t, ui_text("Matchmaking: you and %.32s are in one room"), other);
+            break;
+        case NET_MATCH_EXPIRED:
+            snprintf(t, sizeof t, ui_text("Matchmaking: the match expired (not in one room in time)"));
+            break;
+        }
+        match_said = m.state;
+    }
+    else if (m.state == NET_MATCH_MATCHED && m.role == NET_MATCH_JOIN && m.room_open && !match_said_open)
+        snprintf(t, sizeof t, ui_text("%.32s's room is open (Local Wireless > Rooms List)"), other);
+    if (t[0])
+        menu_toast(t);
+    match_said_open = m.state == NET_MATCH_MATCHED && m.room_open;
+    if (m.state == NET_MATCH_IDLE || (m.state >= NET_MATCH_TIMEOUT && m.state <= NET_MATCH_EXPIRED))
+        match_followed = 0;
+}
+
+/* The per-controller rows (the ones that write this pad's [section] of controllers.ini) say which section: "[...]" in the note. */
+static void set_pad_notes(const PadInfo *pad)
+{
+    char section[128];
+    pad_section(pad, section, sizeof section);
+    for (int i = 0; i < nrows; i++)
+        if (rows[i].id >= R_PAD_LAYOUT && rows[i].id <= R_PAD_RESET && rows[i].id != R_PAD_TEST)
+            snprintf(rows[i].note, sizeof rows[i].note, "[%.40s]", section);
+}
+
+static void build(void)
+{
+    if (!ui_locale_initialized) ui_locale_load(display_ini_path());
+    /* (the Lobby page: the row under the cursor, by what it is, so the cursor stays on it when the
+     * rooms or the search change around it) */
+    int same = built_page == page, was = same && sel[page] < nrows ? rows[sel[page]].id : R_NONE;
+    u32 was_host = IS_ROOM(was) ? ROOM_AT(was)->host : 0;
+    built_page = page;
+    { /* the cursor's index without the empty rows build() adds under the page (at its end) between choosable and other rows:
+       * taken off the page the rows are of (the one built last), also when the page has changed or the menu was closed since */
+        int before = 0;
+        if (rows_page >= 0)
+        {
+            for (int k = 0; k < sel[rows_page] && k < nrows; k++)
+                before += rows[k].id == R_SPACER; /* (the Display page's headings are rows of its own, kept in the index) */
+            sel[rows_page] -= before;
+        }
+        rows_page = page;
+    }
+    if (!same)
+        wheel_free_page = -1; /* (a page shown again, or the menu opened again: the view follows the cursor) */
+    nrows = 0;
+    Row *r;
+#ifndef __PROSPERO__
+    DisplaySettings ds;
+    display_settings(&ds);
+#endif
+    PadInfo *pad = pad_slot >= 0 && pads[pad_slot].connected ? &pads[pad_slot] : NULL;
+    switch (page)
+    {
+#ifndef __PROSPERO__
+    case P_DISPLAY:
+#ifdef __APPLE__
+        r = add(R_WINDOW, K_CHOICE, W_NOW, "Window", "Windowed: a normal window. Borderless and full screen: macOS's full screen, in a space of its own. Option+Return switches too.");
+#else
+        r = add(R_WINDOW, K_CHOICE, W_NOW, "Window", "Windowed: a normal window. Borderless: covering the monitor. Full screen: borderless and always on top. F11 switches too.");
+#endif
+        snprintf(r->value, sizeof r->value, "%s", ds.mode == DISPLAY_BORDERLESS ? "borderless" : ds.mode == DISPLAY_FULLSCREEN ? "full screen"
+                                                                                                                               : "windowed");
+        note_env(r, "SSBU_WINDOW");
+        r = add(R_PACING, K_CHOICE, W_NOW, "Frame pacing",
+                "Clock: a steady 60 frames a second. VRR: for G-Sync / FreeSync monitors, smoothest with borderless (tears without VRR). Display: follow a 60/120/240 Hz monitor's own refresh.");
+        snprintf(r->value, sizeof r->value, "%s", ds.pacing == PACING_VRR ? "vrr" : ds.pacing == PACING_DISPLAY ? "display"
+                                                                                                                : "clock");
+        note_env(r, "SSBU_PACING");
+        r = add(R_FRAMERATE, K_CHOICE, W_NOW, "Frame rate",
+                "How many frames a second the game draws and reads the controllers: 60, 120 or 240. Its logic stays at 60, so it plays at "
+                "its normal speed (240 keeps Steve's NIL timing as at 60). Online matches run at 60. The PC must keep up: a missed frame is a slowdown.");
+        snprintf(r->value, sizeof r->value, "%d", display_frame_rate());
+        note_env(r, "SSBU_FRAME_RATE");
+        r = add(R_MOTION, K_CHOICE, W_NOW, "Motion between frames",
+                "With 120 or 240 frames a second: the pictures between two game frames show the characters and the camera moving "
+                "instead of standing still. The game and its timing are the same. Interpolate: smooth, as delayed as 60 frames a "
+                "second at most. Extrapolate: no delay, may overshoot a little when something turns at once. Off: as the game draws it.");
+        { int mo = display_motion(); snprintf(r->value, sizeof r->value, "%s", mo == 2 ? "extrapolate" : mo == 1 ? "interpolate" : "off"); }
+        note_env(r, "SSBU_MOTION");
+        r = add(R_LATENCY, K_CHOICE, W_NOW, "Frames queued ahead", "How many frames the graphics card may work ahead: 1 is the most responsive, 3 the smoothest on a busy PC. "
+                "Vulkan keeps 2 at least (with 1 the processor and the card wait for each other every frame).");
+        snprintf(r->value, sizeof r->value, "%d", ds.latency);
+#if 0   /* (run-ahead off for everyone, issue #250 and the owner 2026-11-10: hitches at GO! and in fights on mid-range PCs;
+         * only SSBU_RUNAHEAD turns it on now, for tests) */
+        { /* (run-ahead: hle_rb_core.c. Its savestates are set up when the game starts: a change from off takes a restart) */
+            int kernel_rb_switch(void);
+            int n = display_runahead();
+            r = add(R_RUNAHEAD, K_CHOICE, kernel_rb_switch() ? W_NOW : W_RESTART, "Run-ahead (experimental)",
+                    "Less input delay in fights: each frame is shown 1 or 2 frames ahead. 1 shows the real frame a frame sooner; "
+                    "2 also guesses one frame on the controls held now. Each frame ahead costs a frame of the game's work more: off on a slow PC.");
+            if (n)
+                snprintf(r->value, sizeof r->value, ui_text(n == 1 ? "%d frame" : "%d frames"), n);
+            else
+                snprintf(r->value, sizeof r->value, "off");
+            note_env(r, "SSBU_RUNAHEAD");
+        }
+#endif
+        r = add(R_CURSOR, K_CHOICE, W_NOW, "Hide the mouse pointer", "Hides the pointer over the game after 2 seconds without moving it.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(ds.hide_cursor));
+        r = add(R_OVERLAY, K_CHOICE, W_NOW, "Frame rate in the corner", "The frame rate and a graph of frame times (F1 shows or hides it while playing; F2 adds details).");
+        snprintf(r->value, sizeof r->value, "%s", on_off(overlay_on ? *overlay_on : ds.overlay));
+        note_env(r, "SSBU_OVERLAY");
+#ifdef __APPLE__
+        r = add(R_SIZE, K_CHOICE, W_RESTART, "Window size", "The size of the game's window when it is not full screen, in points (on a Retina display, a point is 2 x 2 pixels).");
+        snprintf(r->value, sizeof r->value, "%d x %d", ds.width, ds.height);
+#else
+        r = add(R_SIZE, ds.mode == DISPLAY_WINDOWED ? K_CHOICE : K_INFO, W_NOW, "Window size",
+                "The size of the game's window when it is not full screen, at 100% Windows scaling. The width follows the aspect ratio, "
+                "and sizes too big for your monitor are left out.");
+        snprintf(r->value, sizeof r->value, "%d x %d", (int)((float)ds.height * display_aspect() + 0.5f), ds.height);
+        if (ds.mode != DISPLAY_WINDOWED) snprintf(r->note, sizeof r->note, "windowed only");
+#endif
+        note_env(r, "SSBU_WINDOW_SIZE");
+#ifdef __APPLE__
+        int scale_when = W_RESTART;
+#else
+        int scale_when = W_NOW;   /* (Direct3D 11 and Vulkan take it at their next present) */
+#endif
+        r = add(R_SCALE, K_CHOICE, scale_when, "Render scale",
+                "How many times 1920x1080 the game draws at: sharper on a big screen, more work for the graphics card. Auto: as many pixels as the window has.");
+        if (ds.render_scale <= 0)
+            snprintf(r->value, sizeof r->value, "auto");
+        else
+            snprintf(r->value, sizeof r->value, "%gx", ds.render_scale);
+        note_env(r, "SSBU_RENDER_SCALE");
+        int original = !_stricmp(display_aspect_setting(), "16:9"), locked = display_shape_locked();
+        r = add(R_ASPECT, K_CHOICE, W_NOW, "Aspect ratio",
+                "16:9 (original) is the game as it was made. A wider aspect ratio shows more of the stage at the sides without stretching "
+                "anything, and fights play exactly as they do at 16:9. The damage meters stay in the middle; menus and panels move to the sides. 21:9 and 32:9 match your monitor "
+                "when it is close to that shape, and auto always matches your monitor. Online matches are played at 16:9. "
+                "Not on macOS yet.");
+        snprintf(r->value, sizeof r->value, "%s%s", display_aspect_setting(), original ? " (original)" : "");
+        if (locked && !original) snprintf(r->note, sizeof r->note, "not on macOS yet");
+        note_env(r, "SSBU_ASPECT");
+        r = add(R_VIEW, original || locked ? K_INFO : K_CHOICE, W_NOW, "Viewtype",
+                "wide: the game's own camera with the sides added (it can show past the stage). zoomed: the fight framed for the wider "
+                "picture, closer and kept on the stage. hybrid: wide, zoomed in just enough to keep the picture on the stage.");
+        {
+            int v = display_view();
+            snprintf(r->value, sizeof r->value, "%s", v == VIEW_WIDE ? "wide" : v == VIEW_ZOOMED ? "zoomed" : "hybrid");
+        }
+        if (original || locked) snprintf(r->note, sizeof r->note, "only wider than 16:9");
+        note_env(r, "SSBU_VIEW");
+        r = add(R_TIMER, K_CHOICE, W_NOW, "Timer position",
+                "Where the timer sits in a fight. Right is the game's own place, in the top-right corner of the picture. "
+                "Center and left move it along the top; hidden takes it away.");
+        {
+            static const char *const TIMERS[] = {"right", "center", "left", "hidden"};
+            snprintf(r->value, sizeof r->value, "%s", TIMERS[display_timer() & 3]);
+        }
+        note_env(r, "SSBU_TIMER");
+#ifdef _WIN32
+        r = add(R_GPU, K_CHOICE, W_RESTART, "Graphics card", "Auto picks the fastest card (on a laptop, the NVIDIA or AMD one). Pick another to use it instead.");
+        snprintf(r->value, sizeof r->value, "%s", ds.gpu);
+        note_env(r, "SSBU_GPU");
+#endif
+#ifndef __APPLE__
+        r = add(R_RENDERER, K_CHOICE, W_RESTART, "Renderer",
+#ifdef _WIN32
+                "auto: Vulkan on an AMD, NVIDIA or Intel card (no first-use stutter there), Direct3D 11 on any other. direct3d11 or vulkan: that one on any card."
+                " If Vulkan cannot start (its shaders come from ssbu_glslang.dll beside the game, which needs the Visual C++ runtime), or"
+                " stopped the game in its first seconds twice in a row, or lost the graphics device with this driver, Direct3D 11 draws and the log says why."
+#else
+                "DXVK: Direct3D 11 on Vulkan, the renderer the game is played and tested with. Vulkan: in development; until it can draw the game, "
+                "the game checks Vulkan at its start, says what it found in its log, and draws as before."
+#endif
+                );
+        snprintf(r->value, sizeof r->value, "%s", renderer_name(ds.renderer));
+#ifdef _WIN32
+        /* (auto says which one it picked: a player on an NVIDIA card read "auto" as Vulkan, 2026-11-10. Only while the
+         * setting is the one this start began with: display_renderer() is what the renderer was chosen from.) */
+        if (ds.renderer == RENDERER_DEFAULT && display_renderer() == RENDERER_DEFAULT)
+            snprintf(r->value, sizeof r->value, "auto (%s)", gfx_renderer() == RENDERER_VULKAN ? "Vulkan" : "Direct3D 11");
+#endif
+        note_env(r, "SSBU_RENDERER");
+#endif
+        break;
+#endif
+    case P_PADS:
+        if (!npads_connected)
+        {
+            r = add(R_NONE, K_INFO, W_NONE, "Controllers", "Plug in or pair a controller: it shows here as it connects. The keyboard works too (see below).");
+            snprintf(r->value, sizeof r->value, ui_text("none connected"));
+        }
+        else
+        {
+            r = add(R_CTRLS, K_ACTION, W_NONE, "Customize controllers...", "Each connected controller's buttons, sticks and rumble: one row a controller.");
+            snprintf(r->value, sizeof r->value, "%d connected", npads_connected);
+        }
+        if (npads_connected >= 2) /* (one controller has nothing to switch) */
+            add(R_ASSIGN, K_ACTION, W_NONE, "Switch player...", "Choose which controller is player 1, 2, 3 ...: press A on each, in order.");
+        r = add(R_KEYBOARD, K_CHOICE, W_NOW, "Keyboard plays as",
+                "The keyboard adds to this player. Its keys: Keyboard keys... (by default arrows move, Z X C V are A B X Y, A S are L R, Q W are ZL ZR, Enter is +, I J K L the right stick).");
+        if (pad_keyboard_slot() < 0)
+            snprintf(r->value, sizeof r->value, ui_text("nobody"));
+        else
+            snprintf(r->value, sizeof r->value, ui_text("player %d"), pad_keyboard_slot() + 1);
+        add(R_KEYS, K_ACTION, W_NONE, "Keyboard keys...", "Which key is each of the game's buttons and stick directions ([keyboard] in controllers.ini).");
+        r = add(R_BACKGROUND, K_CHOICE, W_NOW, "Pads when not focused", "On: controllers work while another window is in front. Off: only while the game's window is.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(pad_background()));
+        r = add(R_PADS_FILE, K_ACTION, W_NONE, "Open controllers.ini", "Everything else, by hand: settings per kind of pad, more remaps. Changes there count at the next start.");
+        snprintf(r->value, sizeof r->value, "%s", pad_ini_path());
+        break;
+    case P_CTRLS:
+        r = add(R_CTRLS_BACK, K_ACTION, W_NONE, "< Back", "Back to the controllers.");
+        snprintf(r->value, sizeof r->value, "Controllers");
+        for (int s = 0; s < PAD_SLOTS; s++) /* a row a connected controller; A / Enter opens its settings */
+        {
+            if (!pads[s].connected)
+                continue;
+            char label[24];
+            if (pads[s].slot >= 0)
+                snprintf(label, sizeof label, "Player %d", pads[s].slot + 1);
+            else
+                snprintf(label, sizeof label, "No player");
+            r = add(R_PADSEL_FIRST + s, K_ACTION, W_NONE, label, "This controller's buttons, sticks and rumble.");
+            snprintf(r->value, sizeof r->value, "%.80s", pads[s].name);
+        }
+        break;
+    case P_CUSTOM:
+    {
+        r = add(R_CUSTOM_BACK, K_ACTION, W_NONE, "< Back", "Back to the controllers.");
+        snprintf(r->value, sizeof r->value, "Controllers");
+        if (pad)
+        {
+            r = add(R_PAD_LAYOUT, K_CHOICE, W_NOW, "Face buttons",
+                    "By position: as on a Switch pad, the right button is A. By label: the letter printed on the pad (an Xbox pad's A is A; PlayStation pads stay by position).");
+            snprintf(r->value, sizeof r->value, "%s", pad->layout ? "by label" : "by position");
+            add(R_PAD_REMAP, K_ACTION, W_NOW, "Buttons...", "Which control on this pad is each of the game's buttons.");
+            add(R_PAD_STICKS, K_ACTION, W_NONE, "Sticks...", "Stick scaling and calibration, the dead zone and stick taunts.");
+            add(R_PAD_RUMBLEPAGE, K_ACTION, W_NONE, "Rumble...", "Rumble on or off, its strength for this controller, and a test.");
+            add(R_PAD_INPUTS, K_ACTION, W_NONE, "Test inputs...", "The sticks' and triggers' numbers live: what the game gets, what the pad reports, the adapter's centre, reach and speed. Moving a stick does not move the menu there.");
+            r = add(R_PAD_DPAD, K_CHOICE, W_NOW, "D-pad moves", "On: the D-pad drives the left stick (tap to walk, double-tap to dash) and no longer presses the taunt buttons. Off: the D-pad is the D-pad.");
+            snprintf(r->value, sizeof r->value, "%s", on_off(pad->dpad_moves));
+            r = add(R_PAD_TRIGGER, K_CHOICE, W_NOW, "Trigger press point",
+                    pad_is_gc(pad) ? "How far L / R are pulled before the game counts them as pressed. (1:1 w/ Switch) is the game's own press point."
+                                   : "How far a trigger is pulled before it counts as ZL / ZR. (default) marks the value the game starts with.");
+            snprintf(r->value, sizeof r->value, "%d%%%s", pad->trigger, pad->trigger != trigger_default(pad) ? "" : pad_is_gc(pad) ? " (1:1 w/ Switch)" : " (default)");
+            add(R_PAD_RESET, K_ACTION, W_NOW, "Reset controller to defaults", "Everything set for this controller on these pages (face buttons, buttons, dead zone, stick taunts, rumble strength, D-pad moves, trigger press point) goes back to the defaults. Asks first.");
+            set_pad_notes(pad);
+        }
+        break;
+    }
+    case P_ASSIGN:
+    {
+        r = add(R_ASSIGN_BACK, K_ACTION, W_NONE, "< Back", "Back to the controllers.");
+        snprintf(r->value, sizeof r->value, "Controllers");
+        for (int k = 1; k < assign_n; k++)
+        {
+            char label[24];
+            snprintf(label, sizeof label, "Player %d", k);
+            r = add(R_NONE, K_INFO, W_NONE, label, "This controller is this player.");
+            snprintf(r->value, sizeof r->value, "%.80s", assign_name[k - 1]);
+        }
+        int free_pad = 0;
+        for (int i = 0; i < PAD_SLOTS; i++)
+            free_pad |= assign_free(&pads[i]);
+        if (assign_n <= PAD_SLOTS && free_pad)
+        {
+            char label[40];
+            snprintf(label, sizeof label, "Press A for player %d", assign_n);
+            add(R_ASSIGN_WAIT, K_ACTION, W_NONE, label, "Press A on the controller that should be this player.");
+        }
+        break;
+    }
+    case P_REMAP:
+        r = add(R_REMAP_BACK, K_ACTION, W_NONE, "< Back", "Back to Customize controller.");
+        snprintf(r->value, sizeof r->value, "Customize controller");
+        for (int i = 0; pad && i < 16; i++)
+        {
+            int b = REMAP_ORDER[i];
+            char label[24];
+            snprintf(label, sizeof label, "%s", pad_button_name(b));
+            r = add(R_REMAP_FIRST + b, K_ACTION, W_NOW, label, "A or Enter: then press the control for this button. Y or Delete: its default again.");
+            snprintf(r->value, sizeof r->value, "%s", pad->map[b]);
+        }
+        if (pad)
+            add(R_REMAP_RESET, K_ACTION, W_NOW, "Reset buttons to defaults", "Every button of this controller back to its default control. Asks first.");
+        break;
+    case P_KEYS:
+        r = add(R_KEYS_BACK, K_ACTION, W_NONE, "< Back", "Back to the controllers' settings.");
+        snprintf(r->value, sizeof r->value, "Controllers");
+        for (int i = 0; i < PAD_KEYS; i++)
+        {
+            int b = i < 16 ? REMAP_ORDER[i] : i;
+            r = add(R_KEY_FIRST + b, K_ACTION, W_NOW, pad_key_label(b), "A or Enter: then press the key for this. Y or Delete: its default again.");
+            pad_key_names(b, r->value, sizeof r->value);
+        }
+        add(R_KEYS_RESET, K_ACTION, W_NOW, "Reset keys to defaults", "Every key back to its default: arrows, Z X C V, A S, Q W, Enter, Backspace, I J K L, Shift to walk. Asks first.");
+        break;
+    case P_STICKS:
+    {
+        r = add(R_STICKS_BACK, K_ACTION, W_NONE, "< Back", "Back to Customize controller.");
+        snprintf(r->value, sizeof r->value, "Customize controller");
+        PadUsbAxes ua;
+        int have_ua = pad && pad->usb_port >= 0 && padusb_axes(pad->usb_port, &ua);
+        if (have_ua || (pad && pad->pc_mode)) /* (a GameCube adapter: Windows' own reader, hle_padusb.c; or in PC mode, read by SDL) */
+        {
+            r = add(R_GC_SWITCH, K_CHOICE, W_NOW, "GameCube stick scaling",
+                    have_ua ? "1:1 Switch: the same numbers a Switch console uses for this adapter, no dead zone. OpenSmash original: the earlier scaling, with a dead zone and a reach that adjusts to your stick. Applies to all GameCube adapters."
+                            : "1:1 Switch: an estimate of the numbers a Switch console uses (this adapter in PC mode scales the sticks itself; the Wii U mode is exact), no dead zone. OpenSmash original: the earlier scaling, with a dead zone. Applies to all GameCube adapters.");
+            snprintf(r->value, sizeof r->value, "%s", pad_gc_switch() ? "1:1 Switch" : "OpenSmash original");
+            note_env(r, "SSBU_GC_SWITCH");
+            if (have_ua)
+                add(R_PAD_RECAL, K_ACTION, W_NOW, "Recalibrate sticks",
+                    "Measures the sticks' centre and reach again: let go of the sticks and triggers, then A or Enter. "
+                    "(They are measured as the controller is plugged in, too.)");
+        }
+        if (pad)
+        {
+            r = add(R_PAD_DEADZONE, K_CHOICE, W_NOW, "Stick dead zone", "How much of the sticks' travel around the centre is ignored: raise it if a worn stick drifts.");
+            snprintf(r->value, sizeof r->value, "%d%%", pad->deadzone);
+            if ((pad->usb_port >= 0 && pad_gc_switch() && pad->dz_default) || pad->pc_scaled)
+                snprintf(r->value, sizeof r->value, "none (1:1 Switch)"); /* (the default 10 stands aside there; another value counts) */
+            r = add(R_PAD_STICKTAUNT, K_CHOICE, W_NOW, "Stick taunts", "On: the left stick's four directions press the taunt buttons and the stick no longer moves (use with D-pad moves). Off: the stick is the stick.");
+            snprintf(r->value, sizeof r->value, "%s", on_off(pad->stick_taunts));
+            add(R_STICKS_RESET, K_ACTION, W_NOW, "Reset sticks to defaults", "The dead zone and stick taunts of this controller back to their defaults (and, for a GameCube adapter, the stick scaling). Asks first.");
+            set_pad_notes(pad);
+        }
+        break;
+    }
+    case P_RUMBLE:
+    {
+        r = add(R_RUMBLE_BACK, K_ACTION, W_NONE, "< Back", "Back to Customize controller.");
+        snprintf(r->value, sizeof r->value, "Customize controller");
+        r = add(R_RUMBLE, K_CHOICE, W_NOW, "Rumble", "On: controllers rumble, each as strong as its own strength below. Off: no controller rumbles.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(pad_rumble_on()));
+        if (pad)
+        {
+            r = add(R_PAD_RUMBLE, K_CHOICE, W_NOW, "Rumble strength", "The strength of the rumble on this controller; 0 is off.");
+            snprintf(r->value, sizeof r->value, "%d%%", pad->rumble);
+            add(R_PAD_TEST, K_ACTION, W_NONE, "Test rumble", "Rumbles this controller for half a second.");
+            set_pad_notes(pad);
+        }
+        add(R_RUMBLE_RESET, K_ACTION, W_NOW, "Reset rumble to defaults", "Rumble on, and this controller's strength back to its default. Asks first.");
+        break;
+    }
+    case P_INPUTS:
+    {
+        r = add(R_INPUTS_BACK, K_ACTION, W_NONE, "< Back", "Back to Customize controller.");
+        snprintf(r->value, sizeof r->value, "Customize controller");
+        PadUsbAxes ua;
+        int have_ua = pad && pad->usb_port >= 0 && padusb_axes(pad->usb_port, &ua);
+        if (pad && pad->slot >= 0)
+        {
+            PadState st;
+            pad_get((u32)pad->slot, &st);
+            static const char *const STICKS[2] = {"Left stick", "C stick"};
+            for (int k = 0; k < 2; k++)
+            {
+                i32 x = k ? st.rx : st.lx, y = k ? st.ry : st.ly;
+                int mag = (int)(hypot((double)x, (double)y) * 100 / 32767);
+                char label[32];
+                snprintf(label, sizeof label, "%s x / y", STICKS[k]);
+                r = add(R_NONE, K_INFO, W_NONE, label, "The stick as the game gets it (x / y, and how far it is pushed), after the calibration and the dead zone.");
+                snprintf(r->value, sizeof r->value, "%d / %d (%d%%)", x, y, mag > 100 ? 100 : mag);
+                int i = k * 2; /* (PadInfo's axis order: lx ly rx ry lt rt) */
+                snprintf(label, sizeof label, "%s x / y seen", STICKS[k]);
+                r = add(R_NONE, K_INFO, W_NONE, label,
+                        "The axes (x / y) as this pad reports them, and the least and most seen since it was plugged in (or the recalibration under Sticks).");
+                snprintf(r->value, sizeof r->value, "%d / %d (seen %d to %d / %d to %d)", pad->axis[i], pad->axis[i + 1], pad->axis_lo[i], pad->axis_hi[i],
+                         pad->axis_lo[i + 1], pad->axis_hi[i + 1]);
+            }
+            r = add(R_NONE, K_INFO, W_NONE, "L / R trigger",
+                    "The triggers (L / R) as this pad reports them, and the least and most seen since it was plugged in (or the recalibration under Sticks).");
+            snprintf(r->value, sizeof r->value, "%d / %d (seen %d to %d / %d to %d)", pad->axis[4], pad->axis[5], pad->axis_lo[4], pad->axis_hi[4],
+                     pad->axis_lo[5], pad->axis_hi[5]);
+            if (have_ua)
+            {
+                int hz = padusb_rate(pad->usb_port);
+                int adapter = !strncmp(pad->guid, "gcadapter", 9); /* (the Wii U adapter: 125 Hz is its full speed) */
+                int slow = adapter && hz > 0 && hz < 125;
+                r = add(R_NONE, K_INFO, W_NONE, "Adapter speed",
+                        slow ? "How many times a second the adapter reports: every report is a chance for an input, so less than 125 Hz "
+                               "is added delay. It can reach 125 Hz: plug it into a USB port on the machine itself (not a hub), "
+                               "and keep the switch on its Wii U side."
+                             : "How many times a second the adapter reports (in its Wii U mode, as read here): 125 Hz is its full speed.");
+                if (hz)
+                    snprintf(r->value, sizeof r->value, "%d Hz%s", hz, slow ? " (can be 125, plug it into a faster USB port)" : "");
+                else
+                    snprintf(r->value, sizeof r->value, ui_text("measuring..."));
+                r->warn = slow;
+                static const char *const AXES[2] = {"Adapter stick x / y", "Adapter C-stick x / y"};
+                for (int k = 0; k < 2; k++)
+                {
+                    int a = k * 2, b = a + 1;
+                    r = add(R_NONE, K_INFO, W_NONE, AXES[k],
+                            "The adapter's own numbers for x / y (0-255), the centre measured for each, and how far each way reads as fully pushed (x / y).");
+                    snprintf(r->value, sizeof r->value, "%d / %d (centre %d / %d, reach -%d..+%d / -%d..+%d)", ua.raw[a], ua.raw[b], ua.centre[a], ua.centre[b],
+                             ua.lo[a], ua.hi[a], ua.lo[b], ua.hi[b]);
+                }
+            }
+            else
+            {
+                add(R_NONE, K_INFO, W_NONE, "Its calibration",
+                    "This pad's own driver's: it measures the sticks as the pad is plugged in (replug it to measure them again).");
+            }
+        }
+        break;
+    }
+    case P_ONLINE:
+    {
+#ifdef __PROSPERO__
+        add(R_PS5_ACCOUNT, K_ACTION, W_NOW, ps5_authenticated() ? "OpenSmash account" : "Sign in to OpenSmash",
+            "Use the official OpenSmash account page. An active account also works from the game's Online tile.");
+#endif
+        const char *launcher = net_private_play() ? "Host / Join (this start)" : getenv("SSBU_NET_RELAY") && *getenv("SSBU_NET_RELAY") ? "SSBU_NET_RELAY set" : getenv("SSBU_NET_HOST") && *getenv("SSBU_NET_HOST") ? "hosting (launcher)"
+                                                                                                                                                                  : NULL;
+        r = add(R_NET_STATUS, K_INFO, W_NONE, "Now", "What the game is connected to.");
+        char status[512];
+        net_status(status, sizeof status);
+        char *nl = strchr(status, '\n');
+        if (nl)
+        {
+            *nl = 0;
+            help_set(r, "What the game is connected to.\n%s", nl + 1);
+        } /* (a refusal's what-differs, the room's players) */
+        snprintf(r->value, sizeof r->value, "%.110s", status[0] ? status : net_configured() ? "connecting..."
+                                                                                            : "offline");
+#ifdef _WIN32
+        char share[12];
+        if (net_share_code(share))
+            add(R_NET_COPY_CODE, K_ACTION, W_NONE, "Copy room code", "Copies your room's code again, to give to friends. It contains your internet address: share it only with people you trust.");
+#endif
+        if (yuzu_client())
+        {
+            r = add(R_NET_MODE, K_INFO, W_NONE, "Connection", "Change the room server and nickname in the launcher: Settings > Yuzu room.");
+            snprintf(r->value, sizeof r->value, ui_text("yuzu compatible (client)"));
+            r = add(R_NET_NAME, K_INFO, W_NONE, "Your name", "The nickname used to join this existing room server.");
+            snprintf(r->value, sizeof r->value, "%s", net_player_name());
+            r = add(R_NET_PROTOCOL, K_INFO, W_NONE, "Room protocol", "Game traffic uses the room server. OpenSmash P2P, matchmaking and rollback are unavailable.");
+            snprintf(r->value, sizeof r->value, ui_text("yuzu version 1"));
+            break;
+        }
+        r = add(R_NET_MODE, K_CHOICE, W_RESTART, "Play online in",
+                "Official lobby: everyone's rooms on your region's server (EU / NA East / SA); every match is relayed, so no player's address reaches another. "
+                "Private: only players with the same code. Your own server: host:port. "
+                "Offline: no netplay. This network: a private room hosted on your local network, found by itself.");
+        snprintf(r->value, sizeof r->value, "%s", ui_text(NET_MODES[net.mode]));
+        if (net.mode == NET_HOST)
+            r->help = ui_text("Host a room: this PC runs the room while the game is open, and friends can see your IP address. Once the game "
+                              "runs as host, netplay_address.txt says what to give friends. The room code also shows at the top (Now) "
+                              "when an outside address for friends is found.");
+        if (net.mode == NET_PRIVATE || net.mode == NET_CUSTOM || net.mode == NET_HOST)
+        {
+            if (net.mode == NET_HOST)
+            {
+                r = add(R_NET_CODE, K_TEXT, W_RESTART, "Room name", "Your room's name (letters and digits, no spaces). Friends who join with the room "
+                        "code must set the same name as their lobby code, unless it is smash.");
+                snprintf(r->value, sizeof r->value, "%s", net.host_room[0] ? net.host_room : "smash");
+            }
+            else
+            {
+                r = add(R_NET_CODE, K_TEXT, W_RESTART, "Lobby code", "Players with the same code see each other's rooms (letters and digits, no spaces).");
+                snprintf(r->value, sizeof r->value, "%s", net.code[0] ? net.code : (net.mode == NET_PRIVATE ? "friends" : "(none)"));
+            }
+        }
+        if (net.mode == NET_CUSTOM)
+        {
+            r = add(R_NET_SERVER, K_TEXT, W_RESTART, "Server", "The lobby server's address and port, e.g. 192.168.1.20:39420.");
+            snprintf(r->value, sizeof r->value, "%s", net.custom[0] ? net.custom : "(none)");
+        }
+        if (net.mode == NET_PUBLIC || net.mode == NET_PRIVATE)
+        { /* (the official lobbies, one a region: net_region.c; config/server_region.txt, the launcher's too) */
+            int other = 0, region = net_region_setting(&other), ms = -1, pick = other || region >= 0 ? -1 : net_region_auto(&ms);
+            r = add(R_NET_REGION, other ? K_INFO : K_CHOICE, other ? W_NONE : W_RESTART, "Server region",
+                    other ? "This install names its own official server (config/official_lobby.txt or SSBU_OFFICIAL_LOBBY): no regions."
+                          : "The official server you play on. Auto: the closest one (the lowest ping). Players on another region are not listed.");
+            if (other)
+                snprintf(r->value, sizeof r->value, "%.60s", net_official_lobby());
+            else if (region >= 0)
+                snprintf(r->value, sizeof r->value, "%s", NET_REGIONS[region].label);
+            else if (pick >= 0 && ms >= 0)
+                snprintf(r->value, sizeof r->value, "Auto (%s, %d ms)", NET_REGIONS[pick].label, ms);
+            else if (pick >= 0)
+                snprintf(r->value, sizeof r->value, "Auto (%s)", NET_REGIONS[pick].label);
+            else
+                snprintf(r->value, sizeof r->value, "%s", ui_text("Auto"));
+        }
+        r = add(R_NET_NAME, K_TEXT, W_RESTART, "Your name", "What other players see (up to 32 letters).");
+        snprintf(r->value, sizeof r->value, "%s", net.name[0] ? net.name : "(picked at the first online start)");
+        r = add(R_NET_DIRECT, K_CHOICE, W_RESTART, "Direct connections",
+                "Private rooms and This network (LAN) only. On: players connect to each other directly (less lag), and a room on this network is announced. Off: everything goes through the host's game. The official lobbies never use direct connections.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(net.direct));
+        r = add(R_NET_DELAY, K_CHOICE, W_NOW, "Input delay",
+                "The frames the game's own netcode waits before your inputs count online (Auto: its own choice, from the connection). Fewer frames answer sooner but stutter on a slow connection. Counts from the next match.");
+        {
+            int d = online_delay_setting(), a = online_delay_last_auto();
+            if (d >= 0)
+                snprintf(r->value, sizeof r->value, ui_text(d == 1 ? "%d frame" : "%d frames"), d);
+            else if (a >= 0)
+                snprintf(r->value, sizeof r->value, ui_text("Auto (%d last match)"), a);
+            else
+                snprintf(r->value, sizeof r->value, ui_text("Auto"));
+        }
+#if defined(_WIN32) || defined(__linux__)   /* (rollback netplay: hle_rb_core.c) */
+        r = add(R_NET_ROLLBACK, K_CHOICE, W_RESTART, "Rollback netcode",
+                "On: Quickplay and Local Wireless room matches are played with rollback when the other player has it on too (your inputs answer at once). Off: the game's own netcode.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(net.rollback));
+#endif
+        for (int i = 1; i < nrows; i++)
+        {
+            if (rows[i].id == R_NET_COPY_CODE)
+                continue; /* (no setting: nothing overrides it) */
+            if (launcher)
+                snprintf(rows[i].note, sizeof rows[i].note, "%s", launcher);
+            else if (!settings_online())
+                snprintf(rows[i].note, sizeof rows[i].note, ui_text("for Play SSBU"));
+        }
+        add_protocol_row(); /* (read with any lobby: no launcher's note) */
+        if (restart_pending)
+            add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+        break;
+    }
+    case P_MODS:
+        mods_rows(!same);
+        break;
+#ifdef __PROSPERO__
+    case P_DEBUG:
+        add(R_UNLOCK_BASE, K_ACTION, W_NOW, "Unlock all base fighters",
+            "Unlock the challengers and Mii fighter types on this save. Installed DLC fighters are handled separately.");
+        break;
+#endif
+    case P_EXP: /* (features still being tried: each is saved, and takes effect at the next start; docs/adr/0001) */
+        r = add(R_UW_ONLINE, display_shape_locked() ? K_INFO : K_CHOICE, W_RESTART, "Ultrawide online",
+                "Experimental. Keeps your aspect ratio in online matches instead of 16:9. A mistake in this feature changes "
+                "the fight for you and your opponent, and can make the match go out of sync. Takes effect when the game starts again.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(display_uw_online_saved()));
+        if (display_shape_locked())
+            snprintf(r->note, sizeof r->note, "not on macOS yet");
+#ifdef _WIN32
+        add(R_OPEN_LOGS, K_ACTION, W_NONE, "Open log folder",
+            "Opens the folder with the game's log, play.log, so you can send it to the developers. play.prev.log is the one "
+            "from the time before. Rollback's desync reports are in the reports folder.");
+#endif
+        if (restart_pending)
+            add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+        break;
+    case P_LOBBY:
+        build_lobby(!same);
+        if (was == R_NONE)
+            break;
+        for (int i = 0; i < nrows; i++)
+            if (was_host ? IS_ROOM(rows[i].id) && ROOM_AT(rows[i].id)->host == was_host : rows[i].id == was)
+            {
+                sel[page] = i;
+                break;
+            }
+        break;
+    case P_GAME:
+    {
+        char lang[32] = "";
+        r = add(R_UI_LANGUAGE, K_CHOICE, W_NOW, "Interface language",
+                "The launcher and external menu share this language. The game language is set separately.");
+        snprintf(r->value, sizeof r->value, "%s", ui_locale_match(ui_locale_preference, "auto") ? ui_text("System language") : ui_catalogs[ui_locale_pick(ui_locale_preference)].name);
+        note_env(r, "SSBU_UI_LANGUAGE");
+        r = add(R_LANGUAGE, K_CHOICE, W_RESTART, "Game language",
+                "Auto: the language Windows shows its menus in. Chinese, Japanese and Korean text needs your console's firmware fonts.");
+        if (!settings_ini_get(display_ini_path(), NULL, "language", lang, sizeof lang) || !lang[0])
+            snprintf(lang, sizeof lang, "auto");
+        snprintf(r->value, sizeof r->value, "%s", _stricmp(lang, "auto") ? language_pick(lang) : "auto");
+        note_env(r, "SSBU_LANGUAGE");
+        r = add(R_VOLUME, K_CHOICE, W_NOW, "Volume", "The game's whole sound, over the game's own sound settings; 0% is silent.");
+        snprintf(r->value, sizeof r->value, "%d%%", audio_master_volume());
+        note_env(r, "SSBU_VOLUME");
+    }
+        add(R_RESTART, K_ACTION, W_NONE, "Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
+        add(R_QUIT, K_ACTION, W_NONE, "Quit the game", "Closes the game. A match in progress is lost.");
+#ifdef __PROSPERO__
+        static const char *const KEYS[][2] = {{"R1 + Touchpad", "Settings"}, {"L1 + Touchpad", "Debug"},
+            {"L1 / R1", "Change tabs"}, {"Circle", "Select"}, {"Cross", "Back"}};
+#elif defined(__APPLE__)
+        static const char *const KEYS[][2] = {{"Esc / Home button", "this menu (or hold - and + for a second)"}, {"F1, Cmd+1", "frame rate on / off"}, {"F2, Cmd+2", "details"}, {"F3, Cmd+3", "screenshot (screenshots folder)"}, {"Option+Return", "full screen (or Ctrl+Cmd+F)"}};
+#else
+        static const char *const KEYS[][2] = {{"Esc / Home button", "this menu (or hold - and + for a second)"}, {"F1", "frame rate on / off"}, {"F2", "details"}, {"F3", "screenshot (screenshots folder)"}, {"F11, Alt+Enter", "full screen"}};
+#endif
+        for (u32 i = 0; i < sizeof KEYS / sizeof *KEYS; i++)
+        {
+            r = add(R_NONE, K_INFO, W_NONE, KEYS[i][0], "Keys that work while playing.");
+            snprintf(r->value, sizeof r->value, "%s", KEYS[i][1]);
+        }
+        r = add(R_NONE, K_INFO, W_NONE, "Game version", "The game version this folder has (version.txt).");
+        snprintf(r->value, sizeof r->value, "%s", version[0] ? version : "unknown (no version.txt)");
+        r = add(R_NONE, K_INFO, W_NONE, "OpenSmash (recomp)", "The OpenSmash commit this folder's sources are at, and its date (tools/source_version.txt).");
+        snprintf(r->value, sizeof r->value, "%s", source_version[0] ? source_version : "unknown");
+        r = add(R_NONE, K_INFO, W_NONE, "Launcher", "The version of the OpenSmash launcher that started the game.");
+        snprintf(r->value, sizeof r->value, "%s", launcher_version[0] ? launcher_version : "not started from the launcher");
+        break;
+    }
+    static Row packed[MENU_ROWS];
+    int n = 0, cur = sel[page];
+#ifndef __PROSPERO__
+    if (page == P_DISPLAY)
+    { /* the rows in sections, each under a slim name (the page has 12 rows: they are easier to find in groups) */
+        enum { H = 0 };
+        static const struct { int id; const char *name; } ORDER[] = {
+            {H, "Window"}, {R_WINDOW, 0}, {R_SIZE, 0},
+            {H, "Picture"}, {R_SCALE, 0}, {R_ASPECT, 0}, {R_VIEW, 0}, {R_RENDERER, 0}, /* (#429: the renderer in sight, not behind the switch -
+                                                                          * Direct3D 11 is the way out when Vulkan draws wrong on a card) */
+            {H, "Smoothness"}, {R_PACING, 0}, {R_FRAMERATE, 0}, {R_MOTION, 0},
+            {H, "Advanced"}, {R_ADVANCED, 0}, /* (the switch, and under it the rows it shows) */
+            {R_CURSOR, 0}, {R_TIMER, 0}, {R_LATENCY, 0}, {R_RUNAHEAD, 0}, {R_OVERLAY, 0}, {R_GPU, 0}};
+        static unsigned char used[MENU_ROWS];
+        static int adv_loaded;
+        if (!adv_loaded)
+        {
+            char sa[16] = "";
+            adv_loaded = 1;
+            show_advanced = settings_ini_get(display_ini_path(), NULL, "show_advanced", sa, sizeof sa) && atoi(sa) == 1;
+        }
+        memset(used, 0, sizeof used);
+        int pending = -1; /* the section name not yet put down: it goes before the section's first row that exists */
+        for (u32 k = 0; k < sizeof ORDER / sizeof *ORDER; k++)
+        {
+            if (ORDER[k].id == H)
+            {
+                pending = (int)k;
+                continue;
+            }
+            int rare = ORDER[k].id == R_CURSOR || ORDER[k].id == R_TIMER || ORDER[k].id == R_LATENCY || ORDER[k].id == R_RUNAHEAD ||
+                       ORDER[k].id == R_OVERLAY || ORDER[k].id == R_GPU; /* (the rows few people touch: behind the switch) */
+            if (ORDER[k].id == R_ADVANCED && n < MENU_ROWS - 3)
+            { /* the switch */
+                if (pending >= 0)
+                {
+                    memset(&packed[n], 0, sizeof packed[n]);
+                    packed[n].id = R_HEADER;
+                    packed[n].kind = K_INFO;
+                    snprintf(packed[n].label, sizeof packed[n].label, "%s", ui_text(ORDER[pending].name));
+                    n++;
+                    pending = -1;
+                }
+                Row *a = &packed[n++];
+                memset(a, 0, sizeof *a);
+                a->id = R_ADVANCED;
+                a->kind = K_CHOICE;
+                a->when = W_NONE;
+                snprintf(a->label, sizeof a->label, "%s", ui_text("Show advanced settings"));
+                a->help = ui_text("On: shows more rows under this one (the mouse pointer, the timer, frames queued ahead, the frame rate in the corner and the graphics card). Off: only the everyday ones.");
+                snprintf(a->value, sizeof a->value, "%s", on_off(show_advanced));
+                continue;
+            }
+            for (int i = 0; i < nrows && n < MENU_ROWS - 2 && (show_advanced || !rare); i++)
+                if (!used[i] && rows[i].id == ORDER[k].id)
+                {
+                    used[i] = 1;
+                    if (pending >= 0)
+                    {
+                        memset(&packed[n], 0, sizeof packed[n]);
+                        packed[n].id = R_HEADER;
+                        packed[n].kind = K_INFO;
+                        snprintf(packed[n].label, sizeof packed[n].label, "%s", ui_text(ORDER[pending].name));
+                        n++;
+                        pending = -1;
+                    }
+                    packed[n++] = rows[i];
+                    break;
+                }
+        }
+        for (int i = 0; i < nrows && n < MENU_ROWS - 2; i++) /* (any row not in the list: at the end) */
+            if (!used[i])
+            {
+                int rare = rows[i].id == R_CURSOR || rows[i].id == R_TIMER || rows[i].id == R_LATENCY || rows[i].id == R_RUNAHEAD ||
+                           rows[i].id == R_OVERLAY || rows[i].id == R_GPU;
+                if (show_advanced || !rare)
+                    packed[n++] = rows[i];
+            }
+        memcpy(rows, packed, (size_t)n * sizeof *rows);
+        nrows = n;
+        if (same && was != R_NONE)
+            for (int i = 0; i < nrows; i++)
+                if (rows[i].id == was)
+                {
+                    sel[page] = i;
+                    break;
+                }
+        return;
+    }
+#endif
+    /* an empty row, with a line across it, wherever the rows that can be chosen meet those that cannot */
+    for (int i = 0; i < nrows && n < MENU_ROWS; i++)
+    {
+        if (i > 0 && (rows[i].kind != K_INFO) != (rows[i - 1].kind != K_INFO) && n < MENU_ROWS - 2)
+        {
+            memset(&packed[n], 0, sizeof packed[n]);
+            packed[n].id = R_SPACER;
+            packed[n++].kind = K_INFO;
+            if (i <= cur)
+                sel[page]++;
+        }
+        packed[n++] = rows[i];
+    }
+    memcpy(rows, packed, (size_t)n * sizeof *rows);
+    nrows = n;
+}
+
+static int selectable(const Row *r) { return r->kind != K_INFO; }
+
+/* UTF-8 text (the game's initial text can be any): its characters. */
+static size_t utf8_chars(const char *s)
+{
+    size_t n = 0;
+    for (; *s; s++)
+        n += ((unsigned char)*s & 0xC0) != 0x80;
+    return n;
+}
+
+/* ---- changing a row ----------------------------------------------------------------------- */
+static int cycle(int v, int n, int dir) { return ((v + dir) % n + n) % n; }
+
+static void start_edit(int id)
+{
+    editing = id;
+    grid_r = grid_c = 0;
+    const char *v = id == R_NET_CODE ? (net.mode == NET_HOST ? net.host_room : net.code) : id == R_NET_SERVER ? net.custom
+                                                                     : net.name;
+    snprintf(edit_buf, sizeof edit_buf, "%s", v);
+}
+
+static void finish_edit(void)
+{
+    if (editing == R_OSK)
+    { /* the game's text box: as typed */
+        if ((int)utf8_chars(edit_buf) < osk_min)
+        {
+            char t[80];
+            snprintf(t, sizeof t, "At least %d characters", osk_min);
+            menu_toast(t);
+            return;
+        }
+        snprintf(osk_text, sizeof osk_text, "%s", edit_buf);
+        editing = 0;
+        InterlockedExchange(&osk_state, 3);
+        close_menu();
+        return;
+    }
+    char *s = edit_buf;
+    while (*s == ' ')
+        s++;
+    size_t n = strlen(s);
+    while (n && s[n - 1] == ' ')
+        s[--n] = 0;
+    if (editing == R_NET_NAME)
+    {
+        if (*s)
+        {
+            snprintf(net.name, sizeof net.name, "%.32s", s);
+            settings_line_write(config_path(CONFIG_ONLINE_NAME), net.name);
+            changed(W_RESTART);
+        }
+    }
+    else if (!strchr(s, ' '))
+    {
+        if (editing == R_NET_CODE && net.mode == NET_HOST)
+            snprintf(net.host_room, sizeof net.host_room, "%s", s);
+        else if (editing == R_NET_CODE)
+            snprintf(net.code, sizeof net.code, "%s", s);
+        else if (editing == R_NET_SERVER && *s)
+            snprintf(net.custom, sizeof net.custom, "%s", s);
+        net_save_server();
+        changed(W_RESTART);
+    }
+    else
+        menu_toast("No spaces in a lobby code or a server's address");
+    editing = 0;
+}
+
+static void change(const Row *row, int dir)
+{
+#ifdef __PROSPERO__
+    if (row->id == R_MOD_CODE) {
+        ps5_service_open("patch", dir < 0 ? -1 : 1);
+        return;
+    }
+    if (row->id >= R_MOD_FIRST && row->id < R_MOD_FIRST + PS5_MOD_PREVIEW) {
+        ps5_service_open("toggle", row->id - R_MOD_FIRST);
+        return;
+    }
+#else
+    if (row->id == R_MOD_CODE || (row->id >= R_MOD_FIRST && row->id < R_MOD_FIRST + nmenu_mods))
+    {
+        (void)dir;
+        mod_flip(row);
+        return;
+    }
+#endif
+    DisplaySettings ds;
+    display_settings(&ds);
+    PadInfo *pad = pad_slot >= 0 && pads[pad_slot].connected ? &pads[pad_slot] : NULL;
+    char v[64];
+    switch (row->id)
+    {
+    case R_WINDOW:
+    {
+        int m = cycle(ds.mode, 3, dir);
+        display_set_mode(m);
+        set_display("window", m == DISPLAY_BORDERLESS ? "borderless" : m == DISPLAY_FULLSCREEN ? "fullscreen"
+                                                                                               : "windowed");
+        break;
+    }
+    case R_PACING:
+    {
+        Pacing p = (Pacing)cycle(ds.pacing, 3, dir);
+        display_set_pacing(p);
+        set_display("pacing", p == PACING_VRR ? "vrr" : p == PACING_DISPLAY ? "display"
+                                                                            : "clock");
+        break;
+    }
+    case R_FRAMERATE:
+    { /* 60, 120, 240: at once (the vsync thread takes it at its next refresh) */
+        static const int RATES[3] = {60, 120, 240};
+        int f = display_frame_rate(), i = cycle(f >= 240 ? 2 : f >= 120 ? 1 : 0, 3, dir);
+        display_set_frame_rate(RATES[i]);
+        snprintf(v, sizeof v, "%d", RATES[i]);
+        set_display("frame_rate", v);
+        break;
+    }
+    case R_MOTION:
+    { /* off, interpolate, extrapolate: at once (gpu_motion.c takes it at the next picture) */
+        static const char *const MODES[3] = {"off", "interpolate", "extrapolate"};
+        int mo = cycle(display_motion(), 3, dir);
+        display_set_motion(mo);
+        set_display("motion", MODES[mo]);
+        break;
+    }
+    case R_LATENCY:
+        snprintf(v, sizeof v, "%d", cycle(ds.latency - 1, 3, dir) + 1);
+        display_set_latency(atoi(v));
+        set_display("latency", v);
+        break;
+    case R_RUNAHEAD: /* off, 1, 2 (3 only by hand: display.ini or SSBU_RUNAHEAD) */
+        snprintf(v, sizeof v, "%d", cycle(display_runahead() > 2 ? 2 : display_runahead(), 3, dir));
+        display_set_runahead(atoi(v));
+        set_display("runahead", v);
+        break;
+    case R_VOLUME:
+    { /* 0 to 100 in steps of 10 */
+        int vol = (audio_master_volume() + 5) / 10;
+        vol = cycle(vol, 11, dir) * 10;
+        audio_set_master_volume(vol);
+        snprintf(v, sizeof v, "%d", vol);
+        set_display("volume", v);
+        break;
+    }
+    case R_UI_LANGUAGE:
+    {
+        int i = ui_locale_match(ui_locale_preference, "auto") ? 0 : ui_locale_pick(ui_locale_preference) + 1;
+        i = cycle(i, (int)UI_CATALOG_COUNT + 1, dir);
+        const char *code = i ? ui_catalogs[i - 1].code : "auto";
+        if (settings_ini_set(display_ini_path(), NULL, "ui_language", code)) ui_locale_select(code);
+        else menu_toast(ui_text("Could not save interface language"));
+        break;
+    }
+    case R_LANGUAGE:
+    { /* auto, then the game's codes */
+        char lang[32] = "";
+        int i = -1;
+        if (settings_ini_get(display_ini_path(), NULL, "language", lang, sizeof lang) && lang[0] && _stricmp(lang, "auto"))
+            for (int k = 0; k < LANGUAGE_COUNT; k++)
+                if (!strcmp(language_pick(lang), LANGUAGE_CODES[k]))
+                    i = k;
+        i = cycle(i + 1, LANGUAGE_COUNT + 1, dir) - 1;
+        set_display("language", i < 0 ? "auto" : LANGUAGE_CODES[i]);
+        break;
+    }
+    case R_ADVANCED:
+        show_advanced = !show_advanced;
+        set_display("show_advanced", show_advanced ? "1" : "0"); /* (remembered) */
+        break;
+    case R_CURSOR:
+        display_set_hide_cursor(!ds.hide_cursor);
+        set_display("hide_cursor", ds.hide_cursor ? "0" : "1");
+        break;
+    case R_OVERLAY:
+        if (overlay_on)
+            *overlay_on = !*overlay_on;
+        set_display("overlay", overlay_on && *overlay_on ? "1" : "0");
+        break;
+    case R_SIZE:
+#ifndef __APPLE__
+    { /* the height, among those that fit the monitor at the picture's shape; the width follows the shape */
+        static const int HEIGHTS[] = {720, 900, 1080, 1440, 2160};
+        int fit[5], n = 0, i = -1;
+        for (int k = 0; k < 5; k++)
+            if (display_window_height_fits(HEIGHTS[k]) || k == 0)
+                fit[n++] = HEIGHTS[k];
+        for (int k = 0; k < n; k++)
+            if (fit[k] == ds.height)
+                i = k;
+        if (i >= 0)
+            i = cycle(i, n, dir);
+        else
+        { /* (a size typed by hand: the next one up or down) */
+            i = 0;
+            while (i < n && fit[i] < ds.height)
+                i++;
+            i = cycle(dir < 0 ? i - 1 : i, n, 0);
+        }
+        display_set_window_height(fit[i]);
+        snprintf(v, sizeof v, "%d", (int)((float)fit[i] * display_aspect() + 0.5f));
+        set_display("width", v);
+        snprintf(v, sizeof v, "%d", fit[i]);
+        set_display("height", v);
+        break;
+    }
+#else
+    {
+        int n = sizeof SIZES / sizeof *SIZES, i = -1;
+        for (int k = 0; k < n; k++)
+            if (SIZES[k][0] == ds.width && SIZES[k][1] == ds.height)
+                i = k;
+        if (i >= 0)
+            i = cycle(i, n, dir);
+        else
+        { /* (a size typed by hand: the next one up or down) */
+            i = 0;
+            while (i < n && SIZES[i][0] * SIZES[i][1] < ds.width * ds.height)
+                i++;
+            i = cycle(dir < 0 ? i - 1 : i, n, 0);
+        }
+        snprintf(v, sizeof v, "%d", SIZES[i][0]);
+        set_display("width", v);
+        snprintf(v, sizeof v, "%d", SIZES[i][1]);
+        set_display("height", v);
+        break;
+    }
+#endif
+    case R_SCALE:
+    {
+        static const char *const SCALES[] = {"1", "auto", "1.5", "2", "3"};
+        static const float VALUES[] = {1, 0, 1.5f, 2, 3};
+        int n = sizeof SCALES / sizeof *SCALES, i = -1;
+        for (int k = 0; k < n; k++)
+            if (VALUES[k] == ds.render_scale)
+                i = k;
+        i = i < 0 ? (dir > 0 ? 0 : n - 1) : cycle(i, n, dir);
+        set_display("render_scale", SCALES[i]);
+        display_set_render_scale(VALUES[i]); /* (Direct3D 11 and Vulkan take it at their next present; Metal at the next start) */
+        break;
+    }
+    case R_ASPECT:
+    {
+        static const char *const SHAPES[] = {"16:9", "auto", "21:9", "32:9"};   /* (21:9 covers 43:18 and 64:27: display_aspect) */
+        int n = sizeof SHAPES / sizeof *SHAPES, i = -1;
+        for (int k = 0; k < n; k++)
+            if (!_stricmp(SHAPES[k], display_aspect_setting()))
+                i = k;
+        i = i < 0 ? (dir > 0 ? 0 : n - 1) : cycle(i, n, dir);
+        set_display("aspect", SHAPES[i]);
+        display_set_aspect(SHAPES[i]);   /* (taken at the next frame) */
+        break;
+    }
+    case R_UW_ONLINE:
+    {
+        int on = !display_uw_online_saved();
+        display_set_uw_online(on);
+        set_display("experimental_ultrawide_online", on ? "1" : "0");
+        break;
+    }
+    case R_TIMER:
+    {
+        static const char *const TIMERS[] = {"right", "center", "left", "hidden"};
+        int i = cycle(display_timer(), 4, dir);
+        set_display("timer", TIMERS[i]);
+        display_set_timer(i);
+        break;
+    }
+    case R_VIEW:
+    {
+        static const char *const VIEWS[] = {"wide", "zoomed", "hybrid"};
+        int i = cycle(display_view(), 3, dir);
+        set_display("view", VIEWS[i]);
+        display_set_view(i);
+        break;
+    }
+    case R_RENDERER:
+    { /* the system's own (Windows: auto), then vulkan; on Windows direct3d11 too */
+#ifdef _WIN32
+        static const int ORDER[] = {RENDERER_DEFAULT, RENDERER_D3D11, RENDERER_VULKAN};
+        int at = ds.renderer == RENDERER_D3D11 ? 1 : ds.renderer == RENDERER_VULKAN ? 2 : 0;
+        int next = ORDER[cycle(at, 3, dir)];
+#else
+        int next = cycle(ds.renderer == RENDERER_VULKAN, 2, dir) ? RENDERER_VULKAN : RENDERER_DEFAULT;
+#endif
+        set_display("renderer", renderer_name(next));
+        set_display("renderer_menu", renderer_name(next)); /* (#429: kept over an older launcher's renderer = d3d11: gpu_display.c) */
+        display_set_renderer(next); /* (shown now; the renderer is chosen at the next start) */
+        break;
+    }
+#ifdef _WIN32
+    case R_GPU:
+    {
+        int i = -1; /* auto, then the cards */
+        for (int k = 0; k < ngpus; k++)
+            if (!_stricmp(ds.gpu, gpus[k]))
+                i = k;
+        if (i < 0 && _stricmp(ds.gpu, "auto"))
+            i = ngpus; /* (something typed by hand: next is auto) */
+        i = cycle(i + 1, ngpus + 1, dir) - 1;
+        set_display("gpu", i < 0 ? "auto" : gpus[i]);
+        display_set_gpu(i < 0 ? "auto" : gpus[i]); /* (shown now; the card is picked at the next start) */
+        break;
+    }
+#endif
+    case R_PAD_LAYOUT:
+        if (pad)
+            set_pad(pad, "layout", pad->layout ? "positional" : "labels");
+        break;
+    case R_PAD_DEADZONE:
+        if (pad)
+        {
+            snprintf(v, sizeof v, "%d", cycle(pad->deadzone / 5, 11, dir) * 5);
+            set_pad(pad, "deadzone", v);
+        }
+        break;
+    case R_PAD_RUMBLE:
+        if (pad)
+        {
+            snprintf(v, sizeof v, "%d", cycle(pad->rumble / 10, 11, dir) * 10);
+            set_pad(pad, "rumble", v);
+        }
+        break;
+    case R_PAD_TRIGGER:
+        if (pad)
+        {
+            int opt[20], n = 0, at = -1, def = trigger_default(pad); /* 5, 10 ... 95, and the default among them */
+            for (int t = 5; t <= 95; t += 5)
+            {
+                if (t == 25 && def != 25)
+                    continue; /* (a GameCube controller's file value 25 is read as no choice, 31) */
+                if (def < t && def > t - 5)
+                    opt[n++] = def;
+                opt[n++] = t;
+            }
+            for (int k = 0; k < n; k++)
+                if (opt[k] == pad->trigger)
+                    at = k;
+            if (at < 0) /* (a value typed by hand: the next one up or down) */
+                for (int k = 0; k < n; k++)
+                    if (opt[k] < pad->trigger)
+                        at = dir > 0 ? k : k + 1;
+            if (at < 0)
+                at = dir > 0 ? n - 1 : 0;
+            snprintf(v, sizeof v, "%d", opt[cycle(at, n, dir)]);
+            set_pad(pad, "trigger_threshold", v);
+        }
+        break;
+    case R_PAD_STICKTAUNT:
+        if (pad)
+            set_pad(pad, "stick_taunts", pad->stick_taunts ? "off" : "on");
+        break;
+    case R_PAD_DPAD:
+        if (pad)
+            set_pad(pad, "dpad_moves", pad->dpad_moves ? "off" : "on");
+        break;
+    case R_KEYBOARD:
+        snprintf(v, sizeof v, "%d", cycle(pad_keyboard_slot() + 1, PAD_SLOTS + 1, dir));
+        settings_ini_set(pad_ini_path(), "general", "keyboard_player", v);
+        pad_reload();
+        break;
+    case R_BACKGROUND:
+        settings_ini_set(pad_ini_path(), "general", "background", pad_background() ? "0" : "1");
+        pad_reload();
+        break;
+    case R_RUMBLE:
+        settings_ini_set(pad_ini_path(), "general", "rumble", pad_rumble_on() ? "0" : "1");
+        pad_reload();
+        break;
+    case R_GC_SWITCH:
+        settings_ini_set(pad_ini_path(), "general", "gc_switch", pad_gc_switch() ? "0" : "1");
+        pad_reload();
+        break;
+    case R_NET_MODE:
+        net.mode = cycle(net.mode, NET_MODE_COUNT, dir);
+        net_save_server();
+        break;
+    case R_NET_REGION: /* Auto, then each region */
+    {
+        int v = net_region_setting(NULL) + 1; /* (0 auto, 1.. the regions) */
+        net_region_save(cycle(v, NET_REGION_COUNT + 1, dir) - 1);
+        break;
+    }
+    case R_NET_DIRECT:
+        net.direct = !net.direct;
+        settings_line_write(config_path(CONFIG_ONLINE_DIRECT), net.direct ? "on" : "off");
+        break;
+    case R_NET_DELAY: /* Auto, 0 .. 25, round */
+    {
+        int d = online_delay_setting() + dir;
+        if (d < -1)
+            d = 25;
+        if (d > 25)
+            d = -1;
+        char v[8];
+        snprintf(v, sizeof v, "%d", d);
+        settings_line_write(config_path(CONFIG_ONLINE_DELAY), d < 0 ? "auto" : v);
+        break;
+    }
+    case R_NET_ROLLBACK:
+        net.rollback = !net.rollback;
+        settings_line_write(config_path(CONFIG_ONLINE_ROLLBACK), net.rollback ? "on" : "off");
+        break;
+    case R_NET_PROTOCOL:
+        net.protocol = net.protocol == NET_PROTOCOL_V3 ? NET_PROTOCOL : NET_PROTOCOL_V3;
+        settings_line_write(config_path(CONFIG_ONLINE_PROTOCOL), net.protocol == NET_PROTOCOL_V3 ? "3" : "2");
+        break;
+    default:
+        return;
+    }
+    changed(row->when);
+}
+
+/* The Controllers pages' resets, run after the player has said yes (the question: the confirm box). */
+static void do_reset(int what)
+{
+    PadInfo *pad = pad_slot >= 0 && pads[pad_slot].connected ? &pads[pad_slot] : NULL;
+    char section[128] = "";
+    if (pad)
+        pad_section(pad, section, sizeof section);
+    const char *done = "";
+    switch (what)
+    {
+    case R_KEYS_RESET:
+        for (int i = 0; i < PAD_KEYS; i++)
+            settings_ini_set(pad_ini_path(), "keyboard", pad_key_label(i), NULL);
+        done = "Keyboard keys reset to defaults";
+        break;
+    case R_REMAP_RESET:
+        if (!pad)
+            return;
+        for (int b = 0; b < 16; b++)
+            settings_ini_set(pad_ini_path(), section, pad_button_name(b), NULL);
+        done = "Buttons reset to defaults";
+        break;
+    case R_STICKS_RESET:
+        if (!pad)
+            return;
+        settings_ini_set(pad_ini_path(), section, "deadzone", NULL);
+        settings_ini_set(pad_ini_path(), section, "stick_taunts", NULL);
+        if (pad->usb_port >= 0)
+            settings_ini_set(pad_ini_path(), "general", "gc_switch", NULL);
+        done = "Sticks reset to defaults";
+        break;
+    case R_RUMBLE_RESET:
+        if (pad)
+            settings_ini_set(pad_ini_path(), section, "rumble", NULL);
+        settings_ini_set(pad_ini_path(), "general", "rumble", NULL);
+        done = "Rumble reset to defaults";
+        break;
+    case R_PAD_RESET:
+    {
+        if (!pad)
+            return;
+        static const char *const KEYS[] = {"layout", "deadzone", "rumble", "trigger_threshold", "dpad_moves", "stick_taunts"};
+        for (u32 i = 0; i < sizeof KEYS / sizeof *KEYS; i++)
+            settings_ini_set(pad_ini_path(), section, KEYS[i], NULL);
+        for (int b = 0; b < 16; b++)
+            settings_ini_set(pad_ini_path(), section, pad_button_name(b), NULL);
+        done = "Controller reset to defaults";
+        break;
+    }
+    default:
+        return;
+    }
+    pad_reload();
+    menu_toast(done);
+}
+
+static void action(const Row *row)
+{
+    PadInfo *pad = pad_slot >= 0 && pads[pad_slot].connected ? &pads[pad_slot] : NULL;
+    switch (row->kind)
+    {
+    case K_CHOICE:
+        change(row, 1);
+        return;
+    case K_TEXT:
+        start_edit(row->id);
+        return;
+    }
+    if (IS_KEY(row->id))
+    {
+        capture_key = row->id - R_KEY_FIRST;
+        capture_key_held = 1; /* (Enter, or whatever chose the row, goes first) */
+        capture_until = GetTickCount64() + 6000;
+        return;
+    }
+    if (row->id >= R_PADSEL_FIRST && row->id < R_PADSEL_FIRST + PAD_SLOTS)
+    { /* a controller's row: set that one up */
+        int s = row->id - R_PADSEL_FIRST;
+        if (pads[s].connected)
+        {
+            pad_slot = s;
+            page = P_CUSTOM;
+            sel[P_CUSTOM] = 0;
+            top[P_CUSTOM] = 0;
+        }
+        return;
+    }
+    if (IS_REMAP(row->id) && pad)
+    {
+        capture_button = row->id - R_REMAP_FIRST;
+        capture_held = ~0u; /* (whatever is held now must go first) */
+        capture_until = GetTickCount64() + 6000;
+        return;
+    }
+    if (IS_ROOM(row->id))
+    { /* a room: put it first in the game's own Rooms List, where it is joined */
+        const NetRoom *x = ROOM_AT(row->id);
+        const char *host = x->name[0] ? x->name : "(no name)";
+        char t[480];
+        if (x->mine)
+            snprintf(t, sizeof t, ui_text("This is your own room"));
+        else if (!x->joinable)
+            snprintf(t, sizeof t, ui_text("Can't join %.32s's room: %s"), host, room_short(x));
+        else if (!x->open)
+            snprintf(t, sizeof t, ui_text("%.32s's room is full or closed for now"), host);
+        else
+        {
+            net_rooms_pick(x->host);
+            snprintf(t, sizeof t, ui_text("%.32s's room comes first now: close this menu, then Local Wireless > Rooms List"), host);
+            changed(W_NONE);
+        }
+        menu_toast(t);
+        return;
+    }
+    switch (row->id)
+    {
+    case R_MATCH_FIND:
+        if (match.state == NET_MATCH_ASKING || match.state == NET_MATCH_SEARCHING)
+            menu_toast("Searching already");
+        else if (match.state == NET_MATCH_MATCHED)
+        {
+            char t[480];
+            snprintf(t, sizeof t, match.role == NET_MATCH_HOST ? "You host: Local Wireless > Create a Room (%.32s joins it)" : "%.32s hosts: their room comes first in Local Wireless > Rooms List", who(match.peer_name));
+            menu_toast(t);
+        }
+        else
+        {
+            net_match_find();
+            match_started = GetTickCount64();
+            match_followed = 1;
+            match_said = NET_MATCH_ASKING;
+            match_said_open = 0;
+        }
+        break;
+    case R_MATCH_CANCEL:
+        menu_toast(match.state == NET_MATCH_MATCHED ? "You left the match" : "Search stopped");
+        net_match_cancel();
+        break;
+    case R_ROOMS:
+        net_rooms_ask();
+        break;
+    case R_NET_COPY_CODE:
+        copy_room_code();
+        break;
+    case R_ROOMS_PREV:
+        room_view = room_view > ROOM_PAGE ? room_view - ROOM_PAGE : 0;
+        changed(W_NONE);
+        break;
+    case R_ROOMS_NEXT:
+        if (room_view + ROOM_PAGE < nlobby_rooms)
+            room_view += ROOM_PAGE;
+        changed(W_NONE);
+        break;
+    case R_ROOMS_GAME_PAGE:
+        net_rooms_page((net_rooms_page_get() + 1) % game_pages);
+        changed(W_NONE);
+        break;
+    case R_LAN_ROOMS:
+    {
+        int ours = 0, lan = net_lan(&ours, NULL);
+        if (lan == NET_LAN_ANNOUNCING)
+            menu_toast("Your room is announced on this network");
+        else if (lan == NET_LAN_QUIET)
+            menu_toast("Not announced: Direct connections are off (Online page)");
+        else if (lan == NET_LAN_FOUND && net_local_ip())
+            menu_toast("In a room on this network: Local Wireless > Rooms List");
+        else if (ours)
+            menu_toast("Joining the room on this network...");
+        else
+            menu_toast("Still looking: a room shows here once a game on this network hosts one");
+        break;
+    }
+    case R_PAD_REMAP:
+        if (pad)
+        {
+            page = P_REMAP;
+            sel[P_REMAP] = 1;
+            top[P_REMAP] = 0;
+        }
+        break;
+    case R_PAD_STICKS:
+        if (pad)
+        {
+            page = P_STICKS;
+            sel[P_STICKS] = 0;
+            top[P_STICKS] = 0;
+        }
+        break;
+    case R_PAD_RUMBLEPAGE:
+        if (pad)
+        {
+            page = P_RUMBLE;
+            sel[P_RUMBLE] = 0;
+            top[P_RUMBLE] = 0;
+        }
+        break;
+    case R_PAD_INPUTS:
+        if (pad)
+        {
+            page = P_INPUTS;
+            sel[P_INPUTS] = 0;
+            top[P_INPUTS] = 0;
+        }
+        break;
+    case R_PAD_RECAL:
+        if (pad && pad->usb_port >= 0)
+        {
+            padusb_recalibrate(pad->usb_port);
+            pad_reset_axes((u32)pad->slot);
+            menu_toast("Recalibrating: keep the sticks and triggers still for a moment");
+        }
+        break;
+    case R_REMAP_BACK:
+    case R_STICKS_BACK:
+    case R_RUMBLE_BACK:
+        page = P_CUSTOM;
+        break;
+    case R_INPUTS_BACK:
+        page = P_CUSTOM;
+        break;
+    case R_ASSIGN_WAIT:
+        break;
+    case R_ASSIGN_BACK:
+        page = P_PADS;
+        break;
+    case R_ASSIGN:
+        assign_n = 1;
+        assign_dirty = 0;
+        assign_wait = 1; /* (an A held now is not a claim) */
+        page = P_ASSIGN;
+        sel[P_ASSIGN] = 1; /* the prompt row */
+        top[P_ASSIGN] = 0;
+        break;
+    case R_KEYS_BACK:
+    case R_CTRLS_BACK:
+        page = P_PADS;
+        break;
+    case R_CUSTOM_BACK:
+        page = P_CTRLS;
+        break;
+    case R_CTRLS:
+        page = P_CTRLS;
+        sel[P_CTRLS] = 1; /* the first controller */
+        top[P_CTRLS] = 0;
+        break;
+    case R_KEYS:
+        page = P_KEYS;
+        sel[P_KEYS] = 1;
+        top[P_KEYS] = 0;
+        break;
+    case R_KEYS_RESET:
+    case R_REMAP_RESET:
+    case R_STICKS_RESET:
+    case R_RUMBLE_RESET:
+    case R_PAD_RESET:
+        confirm = row->id; /* (asks first: do_reset runs on a yes) */
+        break;
+    case R_PAD_TEST:
+        if (pad && pad->slot >= 0)
+        {
+            pad_rumble((u32)pad->slot, 1, 0.8f);
+            pad_rumble((u32)pad->slot, 2, 0.8f);
+            rumble_slot = pad->slot;
+            rumble_stop = GetTickCount64() + 500;
+        }
+        break;
+    case R_PADS_FILE:
+    {
+#ifdef _WIN32
+        char cmd[MAX_PATH + 32];
+        snprintf(cmd, sizeof cmd, "notepad.exe \"%s\"", pad_ini_path());
+        STARTUPINFOA si = {sizeof si};
+        PROCESS_INFORMATION pi;
+        if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+        {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+#else
+        char cmd[MAX_PATH + 64];
+#ifdef __APPLE__
+        snprintf(cmd, sizeof cmd, "open -t '%s' >/dev/null 2>&1 &", pad_ini_path()); /* (the default text editor) */
+#else
+        snprintf(cmd, sizeof cmd, "xdg-open '%s' >/dev/null 2>&1 &", pad_ini_path());
+#endif
+        if (system(cmd))
+        {
+        }
+#endif
+        menu_toast("controllers.ini opened in another window (changes there count at the next start)");
+        break;
+    }
+#ifdef __PROSPERO__
+    case R_PS5_BROWSE:
+        ps5_service_open("browse", 0);
+        break;
+    case R_PS5_LIBRARY:
+        ps5_service_open("library", 0);
+        break;
+    case R_PS5_ACCOUNT:
+        ps5_service_open("account", 0);
+        break;
+    case R_UNLOCK_BASE:
+        ps5_request_roster_unlock();
+        break;
+#endif
+    case R_RESTART:
+#ifdef __PROSPERO__
+        settings_restart();
+        break;
+#endif
+    case R_QUIT:
+        confirm = row->id;
+        break;
+#ifdef _WIN32
+    case R_OPEN_LOGS:
+    { /* Explorer on build\ with play.log selected (the launcher writes it; the game runs in the project's folder) */
+        wchar_t path[MAX_PATH], cmd[MAX_PATH + 32];
+        DWORD n = GetFullPathNameW(L"build\\play.log", MAX_PATH, path, NULL);
+        if (n && n < MAX_PATH && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+            _snwprintf(cmd, MAX_PATH + 32, L"explorer.exe /select,\"%ls\"", path);
+        else if ((n = GetFullPathNameW(L"build", MAX_PATH, path, NULL)) && n < MAX_PATH)
+            _snwprintf(cmd, MAX_PATH + 32, L"explorer.exe \"%ls\"", path);
+        else
+            break;
+        cmd[MAX_PATH + 31] = 0;
+        STARTUPINFOW si = {sizeof si};
+        PROCESS_INFORMATION pi;
+        if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+        {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            menu_toast("The log folder is open");
+        }
+        break;
+    }
+#endif
+#ifndef __PROSPERO__
+    case R_MODS_OFF:
+        if (!mods_switch_set("--all", 0))
+        {
+            menu_toast("Still changing the last one: a moment");
+            break;
+        }
+        for (int i = 0; i < nmenu_mods; i++)
+            menu_mods[i].on = 0;
+        changed(W_RESTART);
+        break;
+#endif
+    }
+}
+
+/* ---- pads and keys -------------------------------------------------------------------- */
+static u64 nav_held;
+static int nav_wait_release; /* after a control was taken for a button: until everything is let go */
+static ULONGLONG nav_next;
+static ULONGLONG combo_since;
+static int combo_armed = 1;
+static u32 guide_held;
+
+enum
+{
+    NB_UP = 1,
+    NB_DOWN = 2,
+    NB_LEFT = 4,
+    NB_RIGHT = 8,
+    NB_A = 16,
+    NB_B = 32,
+    NB_L = 64,
+    NB_R = 128,
+    NB_Y = 256,
+    NB_PLUS = 512,
+    NB_X = 1024
+};
+
+static int glyph_slot = -1;  /* the pad pressed last, -1 none yet, -2 the keyboard */
+static u64 kb_held;          /* (the keyboard's buttons last frame) */
+static u64 news_kb_y;        /* NB_Y when the keyboard's Y is down (for the news window's Y only) */
+static u32 glyph_held;       /* (a bit a slot with a button held) */
+
+/* Every pad's buttons as the menu's: the d-pad or left stick, A, B, L/ZL, R/ZR, Y, +. */
+static u64 pad_nav(int *combo, u32 *guide)
+{
+    u64 nb = 0;
+    *combo = 0;
+    *guide = 0;
+    for (u32 s = 0; s < PAD_SLOTS; s++)
+    {
+        PadState p;
+        if (!pad_get(s, &p))
+            continue;
+        u64 b = p.buttons;
+        if (b & 1ull << 13 || p.ly > 16384)
+            nb |= NB_UP;
+        if (b & 1ull << 15 || p.ly < -16384)
+            nb |= NB_DOWN;
+        if (b & 1ull << 12 || p.lx < -16384)
+            nb |= NB_LEFT;
+        if (b & 1ull << 14 || p.lx > 16384)
+            nb |= NB_RIGHT;
+        if (b & 1ull << 0)
+            nb |= NB_A;
+        if (b & 1ull << 1)
+            nb |= NB_B;
+        if (b & (1ull << 6 | 1ull << 8))
+            nb |= NB_L;
+        if (b & (1ull << 7 | 1ull << 9))
+            nb |= NB_R;
+        if (b & 1ull << 2)
+            nb |= NB_X;
+        if (b & 1ull << 3)
+            nb |= NB_Y;
+        if (b & 1ull << 10)
+            nb |= NB_PLUS;
+        if ((b & 1ull << 10) && (b & 1ull << 11))
+            *combo = 1;
+        int used = b || p.lx > 16384 || p.lx < -16384 || p.ly > 16384 || p.ly < -16384; /* (a button or the left stick pushed) */
+        if (used && !(glyph_held >> s & 1))
+            glyph_slot = (int)s; /* (the pad used last: the NEWS tab shows its Y) */
+        glyph_held = used ? glyph_held | 1u << s : glyph_held & ~(1u << s);
+        if (pads[s].connected && pads[s].raw & 1u << PAD_RAW_GUIDE_BIT)
+            *guide |= 1;
+#ifdef __PROSPERO__
+        if ((b & (1ull << 6 | 1ull << 11)) == (1ull << 6 | 1ull << 11))
+            *guide |= 2; /* L1 and touchpad on the same controller */
+        if ((b & (1ull << 7 | 1ull << 11)) == (1ull << 7 | 1ull << 11))
+            *guide |= 4; /* R1 and touchpad: Settings, without holding Options */
+#endif
+    }
+    if (open_ && page == P_INPUTS)
+        nb &= ~(NB_UP | NB_DOWN | NB_LEFT | NB_RIGHT); /* (the sticks are being tested: they must not move the menu; B goes back) */
+    if (open_ && page == P_ASSIGN && !(sel[page] < nrows && rows[sel[page]].id == R_ASSIGN_BACK))
+        nb &= ~(u64)NB_A; /* (A claims a player there; on the Back row it is the menu's again) */
+    return nb;
+}
+
+static int menu_key_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+static int keys_held(void)
+{
+    static const int VK[] = {VK_RETURN, VK_ESCAPE, VK_BACK, VK_SPACE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, 'Z', 'X', 'C', 'V'};
+    for (u32 i = 0; i < sizeof VK / sizeof *VK; i++)
+        if (GetAsyncKeyState(VK[i]) & 0x8000)
+            return 1;
+    return 0;
+}
+
+/* A key the keyboard page can bind, held now (the lowest code), or 0. Not Esc (it cancels) nor the
+ * F keys (the debug and rollback keys). */
+static int menu_key_pressed(void)
+{
+    static const int OTHER[] = {VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_RETURN, VK_BACK, VK_SPACE, VK_TAB, VK_SHIFT, VK_CONTROL, VK_MENU};
+    for (u32 i = 0; i < sizeof OTHER / sizeof *OTHER; i++)
+        if (GetAsyncKeyState(OTHER[i]) & 0x8000)
+            return OTHER[i];
+    for (int vk = '0'; vk <= 'Z'; vk++)
+        if ((vk <= '9' || vk >= 'A') && GetAsyncKeyState(vk) & 0x8000)
+            return vk;
+    for (int vk = 0x60; vk <= 0x69; vk++) /* (the number pad's digits) */
+        if (GetAsyncKeyState(vk) & 0x8000)
+            return vk;
+    return 0;
+}
+
+/* ---- the text grid (for pads) ------------------------------------------------------------- */
+static const char *const GRID[] = {"ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789-_.", ": "};
+enum
+{
+    GRID_ROWS = 6,
+    GRID_COLS = 13
+};
+static const char *const GRID_KEYS[] = {"space", "delete", "done", "cancel"}; /* the last row, after ':' */
+
+static int grid_cols(int r) { return r == GRID_ROWS - 1 ? 1 + 4 : GRID_COLS; }
+
+static void edit_event(int ev, unsigned ch)
+{
+    size_t n = strlen(edit_buf);
+    size_t max = editing == R_NET_NAME ? 32 : editing == R_NET_SERVER ? 60
+                                          : editing == R_OSK          ? (size_t)osk_max
+                                                                      : 32;
+    switch (ev)
+    {
+    case EV_CHAR:
+        if (n < max)
+        {
+            edit_buf[n] = (char)ch;
+            edit_buf[n + 1] = 0;
+        }
+        break;
+    case EV_BKSP:
+    case EV_B:
+    case EV_DEL:
+        if (n)
+            edit_buf[n - 1] = 0;
+        break;
+    case EV_ENTER:
+    case EV_DONE:
+        finish_edit();
+        break;
+    case EV_ESC:
+    case EV_PREV:
+        editing = 0;
+        break;
+    case EV_UP:
+        grid_r = cycle(grid_r, GRID_ROWS, -1);
+        if (grid_c >= grid_cols(grid_r))
+            grid_c = grid_cols(grid_r) - 1;
+        break;
+    case EV_DOWN:
+        grid_r = cycle(grid_r, GRID_ROWS, 1);
+        if (grid_c >= grid_cols(grid_r))
+            grid_c = grid_cols(grid_r) - 1;
+        break;
+    case EV_LEFT:
+        grid_c = cycle(grid_c, grid_cols(grid_r), -1);
+        break;
+    case EV_RIGHT:
+        grid_c = cycle(grid_c, grid_cols(grid_r), 1);
+        break;
+    case EV_A:
+        if (grid_r < GRID_ROWS - 1)
+            edit_event(EV_CHAR, (unsigned char)GRID[grid_r][grid_c]);
+        else if (grid_c == 0)
+            edit_event(EV_CHAR, ':');
+        else if (grid_c == 1)
+            edit_event(EV_CHAR, ' ');
+        else if (grid_c == 2)
+            edit_event(EV_DEL, 0);
+        else if (grid_c == 3)
+            finish_edit();
+        else
+            editing = 0;
+        break;
+    }
+}
+
+static int view_fit; /* how many rows the page shows at once (set when it is drawn) */
+static void move_sel(int dir);
+
+/* The mouse wheel on a page with a scroll bar scrolls the list, three rows a notch, and
+ * the cursor stays on its row, even out of view; a page that fits has no bar: the wheel does nothing. */
+static void wheel_scroll(int dir)
+{
+    int *t = &top[page];
+    int nt = *t + dir * 3;
+    if (nt > nrows - view_fit)
+        nt = nrows - view_fit;
+    if (nt < 0)
+        nt = 0;
+    *t = nt; /* the view only; the cursor stays on its row (even when that row is out of view) */
+    wheel_free_sel = sel[page];
+    wheel_free_page = page;
+}
+
+static void move_sel(int dir)
+{
+    int *s = &sel[page];
+    for (int k = 0; k < nrows; k++)
+    {
+        int i = cycle(*s, nrows, dir * (k + 1));
+        if (selectable(&rows[i]))
+        {
+            *s = i;
+            return;
+        }
+    }
+}
+
+/* The cursor up or down a page: its rows, then Restart game and Quit game under them, round. */
+static int at_foot(void) { return foot && foot_page == page; }
+
+static void move_cursor(int dir)
+{
+    int first = -1, last = -1;
+    for (int i = 0; i < nrows; i++)
+        if (selectable(&rows[i]))
+        {
+            if (first < 0)
+                first = i;
+            last = i;
+        }
+    if (at_foot())
+    {
+        foot = 0;
+        if (first >= 0)
+            sel[page] = dir > 0 ? first : last;
+        else
+            foot = 1; /* (nothing else on the page) */
+        foot_page = page;
+        return;
+    }
+    if (first < 0 || (dir > 0 && sel[page] >= last) || (dir < 0 && sel[page] <= first))
+    {
+        foot = 1;
+        foot_page = page;
+        return;
+    }
+    move_sel(dir);
+}
+
+/* ---- the pointer ------------------------------------------------------------------------------ */
+/* What can be pointed at, as the last draw placed it (menu_draw notes it, so the layout has one home).
+ * Same thread as the rest of the menu: menu_frame and menu_draw run at the present. */
+enum { HIT_PAGE = 1, HIT_ROW, HIT_GRID, HIT_YES, HIT_NO, HIT_RESTART, HIT_QUIT, HIT_PREV, HIT_NEXT, HIT_NEWS };
+typedef struct Hit
+{
+    float x0, y0, x1, y1, value_x, value_mid;
+    int kind, a, b;
+    char label[144];
+} Hit;
+enum { MENU_HITS = 96 };
+static Hit hits[MENU_HITS];
+static int nhits;
+static float draw_w, draw_h;
+
+static Hit *hit_add(float x, float y, float w, float h, int kind, int a, int b)
+{
+    Hit *t = &hits[nhits < MENU_HITS - 1 ? nhits++ : MENU_HITS - 1];
+    memset(t, 0, sizeof *t);
+    t->x0 = x;
+    t->y0 = y;
+    t->x1 = x + w;
+    t->y1 = y + h;
+    t->kind = kind;
+    t->a = a;
+    t->b = b;
+    return t;
+}
+
+static const Hit *hit_at(float *px)
+{
+    LONG at = mouse_at;
+    if (at == -1)
+        return NULL;
+    float x = (float)((u32)at >> 16) / 65534.0f * draw_w, y = (float)((u32)at & 0xFFFF) / 65534.0f * draw_h;
+    if (px)
+        *px = x;
+    for (int i = nhits - 1; i >= 0; i--)
+        if (x >= hits[i].x0 && x < hits[i].x1 && y >= hits[i].y0 && y < hits[i].y1)
+            return &hits[i];
+    return NULL;
+}
+
+/* The row a hit showed, if it is still there: a room's id is only its place in the list, and the list
+ * can refresh between the draw and the click, so its name must match too (not someone else's room). */
+static int hit_row(const Hit *t)
+{
+    for (int i = 0; i < nrows; i++)
+        if (rows[i].id == t->a && !strcmp(rows[i].label, t->label))
+            return selectable(&rows[i]) ? i : -1;
+    return -1;
+}
+
+static void mouse_hover(void)
+{
+    const Hit *t = hit_at(NULL);
+    if (!t)
+        return;
+    if (t->kind == HIT_GRID)
+    {
+        grid_r = t->a;
+        grid_c = t->b;
+    }
+    else if (t->kind == HIT_ROW)
+    {
+        int i = hit_row(t);
+        if (i >= 0)
+        {
+            sel[page] = i;
+            foot = 0;
+        }
+    }
+    else if ((t->kind == HIT_RESTART || t->kind == HIT_QUIT) && !editing && !confirm)
+    {
+        foot = t->kind == HIT_RESTART ? 1 : 2;
+        foot_page = page;
+    }
+}
+
+static void event(int ev, unsigned ch)
+{
+    if (confirm)
+    {
+        if (ev == EV_A || ev == EV_ENTER)
+        {
+            int what = confirm;
+            confirm = 0;
+            if (what == R_RESTART)
+                settings_restart();
+            else if (what != R_QUIT)
+                do_reset(what);
+            else
+            {
+                fprintf(stderr, "[menu] quit\n");
+                { void perf_session_clean_exit(void); perf_session_clean_exit(); }   /* (a clean end: debug_perf_session.c) */
+                gfx_closing();
+                fflush(stderr);
+                ExitProcess(0);
+            }
+        }
+        else if (ev == EV_B || ev == EV_BKSP || ev == EV_ESC)
+            confirm = 0;
+        return;
+    }
+    if (editing)
+    {
+        int was = editing;
+        edit_event(ev, ch);
+        if (was == R_OSK && !editing && osk_state == 2)
+            close_menu(); /* (cancelled: close_menu says so) */
+        return;
+    }
+    if (capture_button >= 0)
+    {
+        if (ev == EV_ESC)
+            capture_button = -1;
+        return;
+    }
+    if (capture_key >= 0)
+    {
+        if (ev == EV_ESC)
+            capture_key = -1;
+        return;
+    }
+    if (ev == EV_CHAR && (ch == 'q' || ch == 'Q' || ch == 'e' || ch == 'E'))
+        ev = ch == 'q' || ch == 'Q' ? EV_PREV : EV_NEXT; /* (Q / E: the pages, as L / R) */
+    if (at_foot())
+    { /* Restart game, Quit game */
+        if (ev == EV_LEFT || ev == EV_RIGHT)
+        {
+            foot = 3 - foot;
+            return;
+        }
+        if (ev == EV_A || ev == EV_ENTER || (ev == EV_CHAR && ch == ' '))
+        {
+#ifdef __PROSPERO__
+            if (foot == 1) settings_restart();
+            else confirm = R_QUIT;
+#else
+            confirm = foot == 1 ? R_RESTART : R_QUIT;
+#endif
+            return;
+        }
+        if (ev == EV_DEL)
+            return;
+    }
+    Row *row = sel[page] < nrows ? &rows[sel[page]] : NULL;
+    switch (ev)
+    {
+    case EV_UP:
+        move_cursor(-1);
+        break;
+    case EV_DOWN:
+        move_cursor(1);
+        break;
+    case EV_LEFT:
+    case EV_RIGHT:
+        if (row && row->kind == K_CHOICE)
+            change(row, ev == EV_RIGHT ? 1 : -1);
+        break;
+    case EV_A:
+    case EV_ENTER:
+        if (row && selectable(row))
+            action(row);
+        break;
+    case EV_DEL:
+        if (page == P_REMAP && row && IS_REMAP(row->id) && pad_slot >= 0 && pads[pad_slot].connected)
+        {
+            char section[128];
+            pad_section(&pads[pad_slot], section, sizeof section);
+            settings_ini_set(pad_ini_path(), section, pad_button_name(row->id - R_REMAP_FIRST), NULL);
+            pad_reload();
+        }
+        if (page == P_KEYS && row && IS_KEY(row->id))
+        {
+            settings_ini_set(pad_ini_path(), "keyboard", pad_key_label(row->id - R_KEY_FIRST), NULL);
+            pad_reload();
+        }
+        break;
+    case EV_B:
+    case EV_BKSP:
+        if (SUB_PAGE(page))
+            page = PARENT_PAGE(page);
+        else
+            close_menu();
+        break;
+    case EV_ESC:
+        close_menu();
+        break;
+    case EV_NEXT:
+    case EV_PREV:
+        page = SUB_PAGE(page) ? P_PADS : cycle(page, PAGES, ev == EV_NEXT ? 1 : -1);
+        break;
+    case EV_CHAR:
+        if (ch >= '1' && ch < '1' + PAGES)
+            page = (int)(ch - '1');
+        else if (ch == ' ' && row && selectable(row))
+            action(row);
+        break;
+    }
+}
+
+/* A button or a wheel notch: the same events as the keys, so everything they guard stays guarded. */
+static void mouse_press(int v)
+{
+    int capturing = capture_key >= 0 || capture_button >= 0;
+    if (v == MENU_WHEEL_UP || v == MENU_WHEEL_DOWN)
+    {
+        if (!confirm && !editing && !capturing)
+        {
+            if (view_fit > 0 && nrows > view_fit && !at_foot())
+                wheel_scroll(v == MENU_WHEEL_UP ? -1 : 1);
+            /* (a page that fits has no bar to move: the wheel does nothing) */
+        }
+        return;
+    }
+    if (v == MENU_MOUSE_RIGHT)
+    {
+        if (capturing)
+            event(EV_ESC, 0);
+        else if (!editing) /* (typing: its "delete" and "cancel" are on the grid) */
+            event(EV_B, 0);
+        return;
+    }
+    if (v != MENU_MOUSE_LEFT)
+        return;
+    if (capturing) /* (a control is being waited for: a click must not open the Restart/Quit question) */
+        return;
+    float x = 0;
+    const Hit *t = hit_at(&x);
+    if (!t)
+        return;
+    Hit h = *t;
+    nhits = 0; /* (what this click brings up isn't drawn yet: a second one in this frame must not land on it blind) */
+    switch (h.kind)
+    {
+    case HIT_PAGE:
+        page = h.a;
+        break;
+    case HIT_PREV:
+    case HIT_NEXT:
+        event(h.kind == HIT_PREV ? EV_PREV : EV_NEXT, 0);
+        break;
+    case HIT_YES:
+        event(EV_A, 0);
+        break;
+    case HIT_NO:
+        event(EV_B, 0);
+        break;
+    case HIT_RESTART:
+#ifdef __PROSPERO__
+        settings_restart();
+#else
+        confirm = R_RESTART;
+#endif
+        break;
+    case HIT_QUIT:
+        confirm = R_QUIT;
+        break;
+    case HIT_GRID:
+        grid_r = h.a;
+        grid_c = h.b;
+        event(EV_A, 0);
+        break;
+    case HIT_ROW:
+    {
+        int i = hit_row(&h);
+        if (i < 0)
+            break;
+        sel[page] = i;
+        foot = 0;
+        event(rows[i].kind == K_CHOICE && x >= h.value_x && x < h.value_mid ? EV_LEFT : rows[i].kind == K_CHOICE ? EV_RIGHT : EV_A, 0);
+        break;
+    }
+    }
+}
+
+/* SSBU_MENU_AT / SSBU_MENU_KEYS (tests) */
+static void news_press(int ev);
+static int script_events(void)
+{
+    static struct
+    {
+        double at;
+        int ev;
+        char text[48];
+        int done;
+    } steps[64];
+    static int nsteps = -1, opened;
+    static double open_at = -1;
+    int shot = 0;
+    if (nsteps < 0)
+    {
+        nsteps = 0;
+        const char *a = getenv("SSBU_MENU_AT");
+        open_at = a && *a ? atof(a) : -1;
+        const char *s = getenv("SSBU_MENU_KEYS");
+        static const struct
+        {
+            const char *name;
+            int ev;
+        } NAMES[] = {{"UP", EV_UP}, {"DOWN", EV_DOWN}, {"LEFT", EV_LEFT}, {"RIGHT", EV_RIGHT}, {"ENTER", EV_ENTER}, {"ESC", EV_ESC}, {"TAB", EV_NEXT}, {"BKSP", EV_BKSP}, {"DEL", EV_DEL}, {"A", EV_A}, {"B", EV_B}, {"Y", EV_DEL}, {"L", EV_PREV}, {"R", EV_NEXT}, {"PLUS", EV_DONE}, {"SHOT", -1}};
+        while (s && *s && nsteps < 64)
+        {
+            char tok[64];
+            int n = 0;
+            if (sscanf(s, "%lf:%63[^,]%n", &steps[nsteps].at, tok, &n) < 2)
+                break;
+            s += n;
+            if (*s == ',')
+                s++;
+            if (tok[0] == '=')
+            {
+                steps[nsteps].ev = EV_CHAR;
+                snprintf(steps[nsteps].text, sizeof steps[nsteps].text, "%s", tok + 1);
+                nsteps++;
+                continue;
+            }
+            for (u32 i = 0; i < sizeof NAMES / sizeof *NAMES; i++)
+                if (!strcmp(tok, NAMES[i].name))
+                {
+                    steps[nsteps++].ev = NAMES[i].ev;
+                    break;
+                }
+        }
+    }
+    double now = rt_now_ns() / 1e9;
+    if (open_at >= 0 && !opened && now >= open_at)
+    {
+        opened = 1;
+        open_menu();
+    }
+    static double osk_at = -2;
+    if (osk_at == -2)
+    {
+        const char *o = getenv("SSBU_MENU_OSK");
+        int n = 0;
+        osk_at = o && *o && sscanf(o, "%lf%n", &osk_at, &n) == 1 ? osk_at : -1;
+        if (osk_at >= 0)
+            snprintf(osk_title, sizeof osk_title, "%s", o[n] == ':' && o[n + 1] ? o + n + 1 : "Enter text");
+    }
+    if (osk_at >= 0 && now >= osk_at && osk_state == 0)
+    {
+        osk_at = -1;
+        osk_text[0] = 0;
+        osk_min = 0;
+        osk_max = 20;
+        osk_scripted = 1;
+        InterlockedExchange(&osk_state, 1);
+    }
+    for (int i = 0; i < nsteps; i++)
+    {
+        if (steps[i].done || now < steps[i].at)
+            continue;
+        steps[i].done = 1;
+        if (steps[i].ev < 0)
+            shot = 1;
+        else if (steps[i].ev == EV_CHAR)
+            for (const char *c = steps[i].text; *c; c++)
+                event(EV_CHAR, (unsigned char)*c);
+        else if (news_open_)
+            news_press(steps[i].ev); /* (the news window is up: the keys are its) */
+        else if (steps[i].ev == EV_ESC && !open_)
+            open_menu();
+        else
+            event(steps[i].ev, 0);
+    }
+    return shot;
+}
+
+/* ---- the news window --------------------------------------------------------------------- */
+static int news_sel;
+static ULONGLONG news_opened;  /* (when the window came: it fades in from black) */
+static float news_close_a0;     /* (the black over the window when Close was pressed: the fade to black starts from it) */
+static ULONGLONG news_closing; /* (when Close was pressed: the window fades to black, then the black to the game; 0: not closing) */
+static u64 news_held;               /* the pad's buttons held at the last frame: only new presses count */
+static int news_kb_y_held;          /* (the keyboard's Y last frame) */
+static u64 news_y_held;             /* (the same for Y on the main menu, while the window is closed too) */
+static float news_close_u0;         /* (a by-hand close: how far back along the mirrored slide it starts, 0..1; see news_slide) */
+static int news_by_hand;            /* opened by Y, not the start popup: each post shown is read (gpu_news.h news_ask_read) */
+#define NEWS_OUT_MS 250            /* the window to black */
+#define NEWS_BACK_MS 600           /* then the black to the game */
+
+static void news_close_now(void)
+{
+    news_open_ = 0;
+    news_closing = 0;
+    releasing = 1; /* (the game gets input back once nothing is held) */
+    fprintf(stderr, "[news] closed\n"); fflush(stderr);
+}
+
+static float news_in_alpha(void); /* (the black over the window as it fades in) */
+static float news_slide(void);
+static float news_close_from(float sl);
+static int news_close_done(void);
+
+/* Closed with a fade (the window keeps the input until it is gone). */
+static void news_close(void)
+{
+    if (!news_closing)
+    {
+        news_close_a0 = news_in_alpha();
+        news_close_u0 = news_by_hand ? news_close_from(news_slide()) : 0; /* (from where the window is now: no jump) */
+        news_closing = GetTickCount64();
+    }
+}
+
+/* The window's buttons, in the order the arrows go through them: the post's own (when it has one), the post before,
+ * the post after (with more than one post) and Close. The cursor is on one of them; A / Enter or a click presses it. */
+static int news_cur;
+
+/* The post is shown as its card (the launcher's drawing of it, without its buttons: the game draws them, with the button
+ * words the launcher saved as pictures), not in the game's letters. */
+static int news_card(const NewsPost *p)
+{
+#ifdef __APPLE__
+    (void)p;
+    return 0; /* (the Metal overlay draws no picture yet) */
+#else
+    return p->rgba && p->hits >> NEWS_CLOSE & 1 && p->pics >> (NEWS_PIC_LABEL + NEWS_CLOSE) & 1; /* (an older card, its buttons drawn in: not) */
+#endif
+}
+
+static int news_has(const News *n, int item)
+{
+    const NewsPost *p = &n->post[news_sel];
+    if (news_card(p) && !(p->hits >> item & 1))
+        return 0;
+    if (item == NEWS_ACT)
+        return p->button[0] != 0;
+    if (item == NEWS_BACK)
+        return news_sel > 0;
+    if (item == NEWS_FWD)
+        return news_sel < n->n - 1;
+    return item == NEWS_CLOSE;
+}
+
+/* (a post just shown) the cursor where it was when that is still there, else on paging, else on Close */
+static void news_cursor_fix(const News *n)
+{
+    if (news_cur < 0 || news_cur >= NEWS_ITEMS || !news_has(n, news_cur))
+        news_cur = news_has(n, NEWS_FWD) ? NEWS_FWD : news_has(n, NEWS_BACK) ? NEWS_BACK : NEWS_CLOSE;
+}
+
+static void news_show(const News *n, int i)
+{
+    if (i < 0 || i >= n->n || i == news_sel)
+        return;
+    news_sel = i;
+    news_cursor_fix(n);
+    if (news_by_hand)
+        news_ask_read(n->post[i].id);
+}
+
+static void news_activate(const News *n, int item)
+{
+    const NewsPost *p = &n->post[news_sel];
+    switch (item)
+    {
+    case NEWS_ACT:
+        if (p->page[0])
+        { /* (a page of the launcher: it comes up over the game on it; the game stays) */
+            int r = news_open_page(p->page);
+            toast_for(r == 1 ? "The launcher is opening on Ranked" : r == 2 ? "Starting the launcher on Ranked" : "Could not reach the launcher: open it and go to Play > Ranked", 5000);
+        }
+        else if (p->url[0])
+            toast_for(news_open_url(p->url) ? "Opened in your browser" : "Could not open the browser", 4000);
+        break;
+    case NEWS_BACK: news_show(n, news_sel - 1); break;
+    case NEWS_FWD: news_show(n, news_sel + 1); break;
+    case NEWS_CLOSE: news_close(); break;
+    }
+}
+
+static void news_press(int ev)
+{
+    if (news_closing)
+        return; /* (fading out) */
+    const News *n = news_now();
+    if (!n || !n->n)
+    {
+        news_close();
+        return;
+    }
+    if (news_sel >= n->n)
+        news_sel = n->n - 1;
+    news_cursor_fix(n);
+    if (ev == EV_B || ev == EV_ESC)
+        news_close();
+    else if (ev == EV_PREV)
+        news_show(n, news_sel - 1);
+    else if (ev == EV_NEXT)
+        news_show(n, news_sel + 1);
+    else if (ev == EV_LEFT || ev == EV_RIGHT)
+    { /* the foot row, left to right: Close, Previous, Next (no wrap; the post's own button has no sideways) */
+        static const int FOOT_ROW[3] = {NEWS_CLOSE, NEWS_BACK, NEWS_FWD};
+        int at = -1;
+        for (int i = 0; i < 3; i++)
+            if (FOOT_ROW[i] == news_cur)
+                at = i;
+        int d = ev == EV_LEFT ? -1 : 1;
+        for (int i = at + d; at >= 0 && i >= 0 && i < 3; i += d)
+            if (news_has(n, FOOT_ROW[i]))
+            {
+                news_cur = FOOT_ROW[i];
+                break;
+            }
+    }
+    else if (ev == EV_UP)
+    {
+        if (news_cur != NEWS_ACT && news_has(n, NEWS_ACT))
+            news_cur = NEWS_ACT;
+    }
+    else if (ev == EV_DOWN)
+    {
+        if (news_cur == NEWS_ACT)
+            news_cur = NEWS_CLOSE;
+    }
+    else if (ev == EV_A || ev == EV_ENTER)
+        news_activate(n, news_cur);
+}
+
+/* The pointer: over a button puts the cursor there, a left click presses it, a right click closes, the wheel goes
+ * through the posts. */
+static void news_pointer(LONG v, int moved)
+{
+    if (news_closing)
+        return; /* (fading out) */
+    const News *n = news_now();
+    if (!n || !n->n)
+        return;
+    const Hit *t = moved || v == MENU_MOUSE_LEFT ? hit_at(NULL) : NULL;
+    if (t && t->kind == HIT_NEWS && news_has(n, t->a))
+        news_cur = t->a;
+    if (v == MENU_MOUSE_LEFT && t && t->kind == HIT_NEWS && news_has(n, t->a))
+    {
+        nhits = 0; /* (the next draw places them again: a second click this frame must not land blind) */
+        news_activate(n, t->a);
+    }
+    else if (v == MENU_MOUSE_RIGHT)
+        news_close();
+    else if (v == MENU_WHEEL_UP)
+        news_show(n, news_sel - 1);
+    else if (v == MENU_WHEEL_DOWN)
+        news_show(n, news_sel + 1);
+}
+
+/* The NEWS tab on the game's main menu (with posts, nothing else over it): Y opens the news (news_frame), menu_draw draws it. */
+static int news_tab_up(void)
+{
+    const News *n = news_now();
+    return !open_ && !news_open_ && !osk_state && n && n->n > 0 && news_on_main_menu();
+}
+int menu_tab_visible(void) { return news_tab_up(); }
+
+/* At each present, before the menu's own keys: opens the window when asked (not over the menu or the game's text box),
+ * and while it is open takes the keys and the pads' presses. Returns 1 while it is open (the menu then gets nothing). */
+static int news_frame(u64 nb, int *toggle)
+{
+    news_start();
+    int start = open_ || news_open_ || osk_state ? -1 : news_take_start(); /* (kept while the menu or the text box is up) */
+    LONG ask = start;
+    if (ask >= 0 && !open_ && !news_open_ && !osk_state)
+    {
+        const News *n = news_now();
+        if (!n || !n->n)
+            toast_for("No news from OpenSmash right now", 4000);
+        else
+        {
+            news_sel = ask < n->n ? (int)ask : 0;
+            news_cur = NEWS_CLOSE; /* (Close first: mashing A past the popup must not open the post's page) */
+            news_cursor_fix(n);
+            nhits = 0; /* (the settings menu's buttons are not this window's) */
+            news_open_ = 1;
+            news_by_hand = 0; /* (the start popup: the posts are not read by it) */
+            news_held = nb; /* (the press that opened it is not also a press in it) */
+            news_opened = GetTickCount64();
+            fprintf(stderr, "[news] open: \"%s\" (%d of %d)\n", n->post[news_sel].id, news_sel + 1, n->n); fflush(stderr);
+        }
+    }
+    u64 ynb = nb | news_kb_y; /* (the keyboard's Y counts here only: its other keys come through the window's queue) */
+    int y_press = (ynb & NB_Y) && !(news_y_held & NB_Y);
+    int kb_y_press = news_kb_y && !news_kb_y_held;
+    news_kb_y_held = news_kb_y != 0;
+    news_y_held = ynb;
+    if (y_press && news_tab_up() && gfx_window_focused())
+    { /* Y on the main menu: the news, on the first post not read yet (else the newest), read as each is shown */
+        const News *n = news_now();
+        int u = news_first_unread(n);
+        news_sel = u >= 0 ? u : 0;
+        news_cur = NEWS_CLOSE; /* (Close first, like the start popup) */
+        news_cursor_fix(n);
+        nhits = 0;
+        news_open_ = 1;
+        news_by_hand = 1;
+        news_held = nb;
+        news_opened = GetTickCount64();
+        news_ask_read(n->post[news_sel].id);
+        fprintf(stderr, "[news] open (Y): \"%s\" (%d of %d)\n", n->post[news_sel].id, news_sel + 1, n->n); fflush(stderr);
+        return 1;
+    }
+    if (!news_open_)
+        return 0;
+    if (news_closing)
+    { /* (fading out: nothing pressed counts, the presses are let go) */
+        if (news_close_done())
+            news_close_now();
+        q_tail = q_head;
+        InterlockedExchange(&mouse_moved, 0);
+        *toggle = 0;
+        news_held = nb;
+        return 1;
+    }
+    if (InterlockedExchange(&mouse_moved, 0))
+        news_pointer(0, 1);
+    while (q_tail != q_head)
+    {
+        LONG v = q[q_tail & 63];
+        InterlockedIncrement(&q_tail);
+        static const int EV_OF[] = {0, EV_ESC, EV_UP, EV_DOWN, EV_LEFT, EV_RIGHT, EV_ENTER, 0, EV_NEXT, EV_PREV, 0, EV_PREV, EV_NEXT};
+        if (!news_open_)
+            continue;
+        if (v >= MENU_MOUSE_LEFT && v <= MENU_WHEEL_DOWN)
+            news_pointer(v, 0);
+        else if (v > 0 && v < (LONG)(sizeof EV_OF / sizeof *EV_OF) && EV_OF[v])
+            news_press(EV_OF[v]);
+    }
+    if (*toggle)
+    { /* (the Home button: closes it, does not open the menu) */
+        *toggle = 0;
+        if (news_open_)
+            news_close();
+    }
+    u64 pressed = nb & ~news_held;
+    news_held = nb;
+    static const struct { u64 bit; int ev; } MAP[] = {{NB_A, EV_A}, {NB_B, EV_B}, {NB_LEFT, EV_LEFT}, {NB_RIGHT, EV_RIGHT}, {NB_UP, EV_UP}, {NB_DOWN, EV_DOWN}, {NB_L, EV_PREV}, {NB_R, EV_NEXT}};
+    for (u32 i = 0; i < sizeof MAP / sizeof *MAP && news_open_; i++)
+        if (pressed & MAP[i].bit)
+            news_press(MAP[i].ev);
+    if ((pressed & NB_Y || kb_y_press) && news_open_)
+        news_close(); /* (Y again: closed) */
+    return 1;
+}
+
+#ifdef __PROSPERO__
+/* Only a recent in-game confirmation may open the system browser. Neither a
+ * controller press in Settings nor background connectivity polling counts. */
+static ULONGLONG game_confirm;
+int gfx_present_again(void);
+void ps5_online_request(void)
+{
+    if (ps5_authenticated() || menu_blocks_input() || osk_state) return;
+    ULONGLONG at = __atomic_exchange_n(&game_confirm, 0, __ATOMIC_ACQ_REL);
+    if (!at || GetTickCount64() - at > 3000 || !ps5_service_open("online", 0)) return;
+    /* Like the software keyboard, this runs on the requesting guest thread.
+     * The service itself never calls the GPU and can wait for the browser. */
+    while (ps5_service_active()) {
+        gfx_present_again();
+        Sleep(16);
+    }
+    if (ps5_authenticated()) {
+        for (int i = 0; i < 50 && net_configured() && !net_local_ip(); ++i) Sleep(100);
+    }
+}
+#endif
+
+int menu_frame(int *overlay, int f3)
+{
+    if (!ui_locale_initialized) ui_locale_load(display_ini_path());
+    ULONGLONG now = GetTickCount64();
+    overlay_on = overlay;
+    for (u32 s = 0; s < PAD_SLOTS; s++)
+        pad_info(s, &pads[s]);
+    npads_connected = 0;
+    for (u32 s = 0; s < PAD_SLOTS; s++)
+        npads_connected += pads[s].connected;
+    if ((pad_slot < 0 || !pads[pad_slot].connected) && npads_connected)
+        for (int s = 0; s < PAD_SLOTS; s++)
+            if (pads[s].connected)
+            {
+                pad_slot = s;
+                break;
+            }
+    if (rumble_slot >= 0 && now >= rumble_stop)
+    {
+        pad_rumble((u32)rumble_slot, 1, 0);
+        pad_rumble((u32)rumble_slot, 2, 0);
+        rumble_slot = -1;
+    }
+    /* opening and closing: Esc (the queue), the Home button, or - and + held for a second */
+    int combo;
+    u32 guide;
+    u64 nb = pad_nav(&combo, &guide);
+    int focused = gfx_window_focused();
+    int toggle = (guide & 1) && !(guide_held & 1) && (focused || open_);
+#ifdef __PROSPERO__
+    if (ps5_service_active()) {
+        int buttons = ((nb & NB_UP) ? PS5_UP : 0) | ((nb & NB_DOWN) ? PS5_DOWN : 0)
+                    | ((nb & NB_LEFT) ? PS5_LEFT : 0) | ((nb & NB_RIGHT) ? PS5_RIGHT : 0)
+                    | ((nb & NB_A) ? PS5_ACCEPT : 0) | ((nb & NB_B) ? PS5_BACK : 0)
+                    | ((nb & NB_L) ? PS5_PREV : 0) | ((nb & NB_R) ? PS5_NEXT : 0)
+                    | ((nb & NB_X) ? PS5_SEARCH : 0) | ((nb & NB_Y) ? PS5_LIBRARY : 0)
+                    | ((nb & NB_PLUS) ? PS5_DONE : 0);
+        releasing = 1;
+        nav_wait_release = 1;
+        nav_held = nb;
+        guide_held = guide;
+        combo_since = 0;
+        combo_armed = !combo;
+        __atomic_store_n(&game_confirm, 0, __ATOMIC_RELEASE);
+        ps5_service_input(buttons);
+        return 0;
+    }
+    if (!menu_blocks_input() && !osk_state && (nb & NB_A) && !(nav_held & NB_A))
+        __atomic_store_n(&game_confirm, now, __ATOMIC_RELEASE);
+    if ((guide & 6) && !(guide_held & 6) && (focused || open_) && !osk_state && !news_open_) {
+        toggle = 1;
+        if (!open_) {
+            page = (guide & 2) ? P_DEBUG : P_PADS;
+            foot = 0;
+            sel[page] = top[page] = 0;
+        }
+    }
+#endif
+    guide_held = guide;
+    if (combo && combo_armed && (focused || open_))
+    {
+        if (!combo_since)
+            combo_since = now;
+        if (now - combo_since >= 1000)
+        {
+            toggle = 1;
+            combo_armed = 0;
+        }
+    }
+    else if (!combo)
+    {
+        combo_since = 0;
+        combo_armed = 1;
+    }
+    int shot = script_events() || (f3 && open_);
+    if (osk_state == 1 && news_open_)
+        news_close_now(); /* (the game's text box comes first) */
+    news_kb_y = 0;
+    if (focused && pad_keyboard_slot() >= 0)
+    { /* the keyboard is no pad slot: its buttons, for the NEWS tab's glyph and its Y */
+        u64 kb = pad_keyboard_buttons(menu_key_down); /* (not pad_keyboard_state: its ssf2 step is the game's) */
+        if (kb & ~kb_held)
+            glyph_slot = -2;
+        kb_held = kb;
+        if (kb & 1ull << 3)
+            news_kb_y = NB_Y;
+    }
+    else
+        kb_held = 0;
+    news_frame(nb, &toggle);
+    if (osk_state == 1)
+    { /* the game asked for text: the menu opens on the grid */
+        if (!open_)
+            open_menu();
+        editing = R_OSK;
+        confirm = foot = 0;
+        grid_r = grid_c = 0;
+        snprintf(edit_buf, sizeof edit_buf, "%s", osk_text);
+        nav_held = nb;
+        InterlockedExchange(&osk_state, 2);
+    }
+    if (open_)
+        build();
+    if (InterlockedExchange(&mouse_moved, 0) && open_)
+        mouse_hover();
+    while (q_tail != q_head)
+    {
+        LONG v = q[q_tail & 63];
+        InterlockedIncrement(&q_tail);
+        if (now < capture_quiet)
+            continue; /* (the key just bound: not also a press in the menu) */
+        if (v & 0x10000)
+        {
+            if (open_)
+                event(EV_CHAR, (unsigned)(v & 0xFF));
+            continue;
+        }
+        if (v >= MENU_MOUSE_LEFT)
+        {
+            if (open_)
+                mouse_press((int)v);
+            if (open_)
+                build();
+            continue;
+        }
+        static const int EV_OF[] = {0, EV_ESC, EV_UP, EV_DOWN, EV_LEFT, EV_RIGHT, EV_ENTER, EV_BKSP, EV_NEXT, EV_PREV, EV_DEL, EV_PREV, EV_NEXT};
+        if (v == MENU_KEY_ESC && !open_)
+        {
+            open_menu();
+            continue;
+        }
+        if (open_ && v > 0 && v < (LONG)(sizeof EV_OF / sizeof *EV_OF))
+            event(EV_OF[v], 0);
+        if (open_)
+            build();
+    }
+    if (toggle && !open_)
+        open_menu();
+    else if (toggle)
+        close_menu();
+    if (toggle)
+    {
+        nav_held = nb; /* (what opened it is not also a press in it) */
+        if (open_)
+            build();
+    }
+    if (open_ && capture_key >= 0)
+    { /* a new key for a binding: the first one pressed after all are let go */
+        int vk = menu_key_pressed();
+        if (now > capture_until)
+            capture_key = -1;
+        else if (capture_key_held)
+        {
+            if (!vk)
+                capture_key_held = 0;
+        }
+        else if (vk)
+        {
+            char name[16];
+            pad_key_name(vk, name, sizeof name);
+            settings_ini_set(pad_ini_path(), "keyboard", pad_key_label(capture_key), name);
+            pad_reload();
+            fprintf(stderr, "[menu] keyboard: %s = %s\n", pad_key_label(capture_key), name);
+            capture_key = -1;
+            capture_quiet = now + 300;
+            nav_wait_release = 1;
+        }
+        nav_held = nb;
+    }
+    else if (open_ && capture_button >= 0)
+    { /* a new control for a button: the first one pressed after all are let go */
+        PadInfo *pad = pad_slot >= 0 && pads[pad_slot].connected ? &pads[pad_slot] : NULL;
+        u32 raw = pad ? pad->raw : 0;
+        if (!pad || now > capture_until)
+            capture_button = -1;
+        else if (capture_held == ~0u)
+        {
+            if (!raw)
+                capture_held = 0;
+        }
+        else if (raw)
+        {
+            int bit = 0;
+            while (!(raw >> bit & 1))
+                bit++;
+            char section[128];
+            pad_section(pad, section, sizeof section);
+            settings_ini_set(pad_ini_path(), section, pad_button_name(capture_button), pad_raw_name(bit));
+            pad_reload();
+            capture_button = -1;
+            nav_wait_release = 1;
+        }
+        nav_held = nb;
+    }
+    else if (open_ && nav_wait_release)
+    {
+        if (!nb)
+            nav_wait_release = 0;
+        nav_held = nb;
+    }
+    else if (open_)
+    {
+        const u64 DIRS = NB_UP | NB_DOWN | NB_LEFT | NB_RIGHT;
+        u64 pressed = nb & ~nav_held, dirs = nb & DIRS;
+        if (pressed & DIRS)
+            nav_next = now + 400; /* held: repeats after 0.4 s, every 80 ms */
+        else if (dirs && now >= nav_next)
+        {
+            pressed |= dirs;
+            nav_next = now + 80;
+        }
+        nav_held = nb;
+        static const struct
+        {
+            u64 bit;
+            int ev;
+        } MAP[] = {{NB_UP, EV_UP}, {NB_DOWN, EV_DOWN}, {NB_LEFT, EV_LEFT}, {NB_RIGHT, EV_RIGHT}, {NB_A, EV_A}, {NB_B, EV_B}, {NB_L, EV_PREV}, {NB_R, EV_NEXT}, {NB_Y, EV_DEL}, {NB_PLUS, EV_DONE}};
+        for (u32 i = 0; i < sizeof MAP / sizeof *MAP && open_; i++)
+            if (pressed & MAP[i].bit)
+            {
+                event(MAP[i].ev, 0);
+                build();
+            }
+    }
+    if (open_ && page == P_ASSIGN)
+    { /* Switch player: A on a controller claims the next player for it, one claim per press (the pads are set up again once A is let go) */
+        int any = 0, who = -1;
+        for (int i = 0; i < PAD_SLOTS; i++)
+        {
+            PadState ps;
+            if (pads[i].connected && pad_get((u32)i, &ps) && (ps.buttons & 1ull))
+            {
+                any = 1;
+                if (who < 0 && assign_free(&pads[i]) && !(sel[page] < nrows && rows[sel[page]].id == R_ASSIGN_BACK))
+                    who = i;
+            }
+        }
+        if (!any)
+        {
+            assign_wait = 0;
+            if (assign_dirty)
+            {
+                assign_dirty = 0;
+                pad_reload();
+            }
+        }
+        else if (!assign_wait && who >= 0 && assign_n <= PAD_SLOTS)
+        {
+            char key[4];
+            if (assign_n == 1)
+                for (int k = 1; k <= PAD_SLOTS; k++)
+                { /* the first claim starts afresh: the old assignment goes, controllers.ini's [players] (leaving the page unused keeps it) */
+                    snprintf(key, sizeof key, "%d", k);
+                    settings_ini_set(pad_ini_path(), "players", key, NULL);
+                }
+            snprintf(key, sizeof key, "%d", assign_n);
+            settings_ini_set(pad_ini_path(), "players", key, pads[who].pin);
+            snprintf(assign_name[assign_n - 1], sizeof assign_name[0], "%s", pads[who].name);
+            snprintf(assign_guid[assign_n - 1], sizeof assign_guid[0], "%s", pads[who].unit);
+            assign_n++;
+            assign_dirty = 1;
+            assign_wait = 1;
+            load_pins();
+            nav_wait_release = 1; /* (this A is not also a press on Back) */
+            {
+                int free_pad = 0;
+                for (int i = 0; i < PAD_SLOTS; i++)
+                    free_pad |= assign_free(&pads[i]);
+                sel[P_ASSIGN] = assign_n <= PAD_SLOTS && free_pad ? assign_n : 0; /* the next prompt row, or Back */
+            }
+        }
+    }
+    if (!open_)
+    {
+        nav_held = nb;
+        nhits = 0;
+    }
+    if (releasing && !open_ && !news_open_ && !nb && !keys_held())
+        releasing = 0;
+    if (osk_scripted && (osk_state == 3 || osk_state == 4))
+    { /* (SSBU_MENU_OSK's keyboard: nobody waits for it) */
+        if (osk_state == 3)
+            fprintf(stderr, "[menu] keyboard (test): typed \"%s\"\n", osk_text);
+        else
+            fprintf(stderr, "[menu] keyboard (test): cancelled\n");
+        osk_scripted = 0;
+        InterlockedExchange(&osk_state, 0);
+    }
+    match_follow();
+    if (open_)
+    {
+        build();
+        if (sel[page] >= nrows)
+            sel[page] = nrows - 1;
+        if (sel[page] < 0)
+            sel[page] = 0;
+        if (nrows && !selectable(&rows[sel[page]]))
+            move_sel(1);
+    }
+    return shot ? MENU_SHOT : 0;
+}
+
+/* ---- drawing ------------------------------------------------------------------------- */
+static float text_w(const char *s, float size) { return (float)ui_text_columns(ui_text(s)) * size / 2; }
+
+static void wrap(const char *s, int cols, char *out, size_t size) {
+    ui_wrap(ui_text(s), cols, out, size);
+}
+
+static void box(float x, float y, float w, float h, float s)
+{
+    ovl_rect(x, y, w, h, OVL_RGBA(14, 16, 24, 245));
+    ovl_rect(x, y, w, 3 * s, OVL_RGBA(225, 60, 60, 255));
+}
+
+/* The message showing now (its time starting at the first look), or 0. */
+static int toast_now(char *t, size_t size)
+{
+    ULONGLONG now = GetTickCount64();
+    AcquireSRWLockExclusive(&toast_lock);
+    if (toast_until == 1)
+        toast_until = now + toast_ms;
+    int show = toast_until && now < toast_until;
+    snprintf(t, size, "%s", ui_text(toast));
+    ReleaseSRWLockExclusive(&toast_lock);
+    return show;
+}
+
+/* A question or an editor over the menu: the menu dimmed, the box lighter and solid. */
+static void modal_box(float w, float h, float x, float y, float bw, float bh, float s)
+{
+    nhits = 0; /* (what is behind it can't be pointed at) */
+    ovl_rect(0, 0, w, h, OVL_RGBA(0, 0, 0, 120));
+    ovl_rect(x, y, bw, bh, OVL_RGBA(30, 34, 48, 255));
+    ovl_rect(x, y, bw, 3 * s, OVL_RGBA(225, 60, 60, 255));
+}
+
+static void draw_toast(float w, float h, float s)
+{
+    char t[480];
+    if (!toast_now(t, sizeof t))
+        return;
+    float size = 28 * s;
+    char lines[600];
+    wrap(t, (int)((w - 96 * s) / (size / 2)), lines, sizeof lines);
+    float widest = 0;
+    int n = 0;
+    for (const char *at = lines; at; n++)
+    {
+        const char *nl = strchr(at, '\n');
+        char line[600];
+        snprintf(line, sizeof line, "%.*s", nl ? (int)(nl - at) : (int)strlen(at), at);
+        float lw = text_w(line, size);
+        widest = lw > widest ? lw : widest;
+        at = nl ? nl + 1 : NULL;
+    }
+    float tw = widest + 48 * s, th = (float)n * size + 28 * s;
+    float x = (w - tw) / 2, y = h - th - 40 * s;
+    box(x, y, tw, th, s);
+    ovl_text(x + 24 * s, y + 14 * s, size, OVL_RGBA(240, 240, 240, 255), lines);
+}
+
+static void mouse_button(float x, float y, float bw, float bh, float size, float s, int kind, unsigned color, const char *text)
+{
+    const Hit *t = hit_add(x, y, bw, bh, kind, 0, 0);
+    ovl_rect(x, y, bw, bh, hit_at(NULL) == t ? OVL_RGBA(55, 62, 90, 255) : OVL_RGBA(40, 45, 62, 255));
+    ovl_text(x + 12 * s, y + (bh - size) / 2, size, color, ui_text(text));
+}
+
+/* A pad button's picture (L, R beside the tabs: they switch the pages), and the pointer's too. */
+static void button_icon(float x, float y, float bw, float bh, float s, int kind, const char *text)
+{
+    const Hit *t = hit_add(x, y, bw, bh, kind, 0, 0);
+    ovl_rect(x, y, bw, bh, hit_at(NULL) == t ? OVL_RGBA(100, 108, 140, 255) : OVL_RGBA(78, 84, 110, 255));
+    ovl_rect(x, y + bh - 4 * s, bw, 4 * s, OVL_RGBA(40, 44, 60, 255));
+    float size = 30 * s;
+    ovl_text(x + (bw - text_w(text, size)) / 2, y + (bh - 4 * s - size) / 2, size, OVL_RGBA(240, 240, 245, 255), text);
+}
+
+/* Restart game, Quit game: under every page's rows (on: the cursor is on it). */
+static void foot_button(float x, float y, float bw, float bh, float s, int kind, int on, const char *text)
+{
+    const Hit *t = hit_add(x, y, bw, bh, kind, 0, 0);
+    ovl_rect(x, y, bw, bh, on ? OVL_RGBA(225, 60, 60, 255) : hit_at(NULL) == t ? OVL_RGBA(55, 62, 90, 255) : OVL_RGBA(40, 45, 62, 255));
+    float size = 26 * s;
+    ovl_text(x + (bw - text_w(text, size)) / 2, y + (bh - size) / 2, size, OVL_RGBA(240, 240, 245, 255), text);
+}
+
+/* `s` wrapped to cols columns, at most `lines` lines (the last one ending "..." when cut). Returns the lines. */
+static int news_wrap(const char *src, int cols, int lines, char *out, size_t size)
+{
+    ui_wrap(src, cols, out, size);
+    int n = 1;
+    for (char *p = out; *p; p++)
+        if (*p == '\n' && ++n > lines)
+        {
+            *p = 0;
+            n = lines;
+            size_t k = strlen(out);
+            if (k + 3 < size)
+                memcpy(out + k, "...", 4);
+            break;
+        }
+    return out[0] ? n : 0;
+}
+
+/* The news window, full screen over the game (the launcher's NEWS page's look): the post's card as the launcher drew it
+ * (OpenSmash.Core/NewsExport.cs), else the same layout in the game's letters. Laid out in the card's pixels (16:9 at the
+ * monitor's size; without a card 1920 x 1080), scaled to fit the window, the rest of the window as dark as the card's
+ * background. */
+static float news_k, news_ox, news_oy;
+
+/* Opened by hand (Y), the window slides down from the top, where the tab hangs. */
+#define NEWS_SLIDE_MS 300
+#define NEWS_SEL_MS 160 /* a button's look moving to chosen or back */
+
+/* The close's curve: eased in and out, so its last frames are slow and the edge leaves the screen without a jump. */
+static float news_close_ease(float u)
+{
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    return u * u * (3 - 2 * u);
+}
+/* How far through the close a slide of sl is (the curve has no simple inverse: halved twenty times). */
+static float news_close_from(float sl)
+{
+    float lo = 0, hi = 1;
+    for (int i = 0; i < 20; i++)
+    {
+        float m = (lo + hi) / 2;
+        if (1 - news_close_ease(m) > sl)
+            lo = m;
+        else
+            hi = m;
+    }
+    return lo;
+}
+
+/* How far the slide has got, 0..1 (1: in place; always 1 for the start popup), eased in and out. Closing by hand, the window
+ * slides back up the way it came, from where it is, so the tab (riding its bottom edge) ends at rest. */
+static float news_slide(void)
+{
+    if (!news_by_hand)
+        return 1;
+    if (news_closing)
+    {
+        float u = news_close_u0 + (float)(GetTickCount64() - news_closing) / NEWS_SLIDE_MS;
+        return u >= 1 ? 0 : 1 - news_close_ease(u);
+    }
+    float t = (float)(GetTickCount64() - news_opened) / NEWS_SLIDE_MS;
+    return t >= 1 ? 1 : news_close_ease(t); /* (the close's curve: no fast first frames, the tab rides along smoothly) */
+}
+
+/* The post (its card, words and buttons) over the drawer, 0..1: gone in the first 40% of a close, up after 40% of an
+ * open (by hand only: the start popup fades from black instead). */
+static float news_content_alpha(void)
+{
+    if (!news_by_hand)
+        return 1;
+    float a;
+    if (news_closing)
+        a = 1 - (news_close_u0 + (float)(GetTickCount64() - news_closing) / NEWS_SLIDE_MS) / 0.4f;
+    else
+        a = ((float)(GetTickCount64() - news_opened) / NEWS_SLIDE_MS - 0.4f) / 0.6f;
+    return a < 0 ? 0 : a > 1 ? 1 : a;
+}
+static void news_tab_draw(float w, float h, float s, float yoff);
+
+/* The close is over: a by-hand window when it has slid out, the start popup when its fade and the black's are done. */
+static int news_close_done(void)
+{
+    ULONGLONG t = GetTickCount64() - news_closing;
+    if (news_by_hand)
+        return t >= (ULONGLONG)((1 - news_close_u0) * NEWS_SLIDE_MS);
+    return t >= NEWS_OUT_MS + NEWS_BACK_MS;
+}
+
+/* A slanted button's corners on the window (r: x, y, w, h, slant in the card's pixels), grown by `grow` screen pixels all
+ * round: top left, top right, bottom right, bottom left. */
+static void news_corners(const float *r, float grow, float p[8])
+{
+    float x = news_ox + r[0] * news_k - grow, y = news_oy + r[1] * news_k - grow, w = r[2] * news_k + 2 * grow, h = r[3] * news_k + 2 * grow,
+          cut = r[4] * news_k;
+    float c[8] = {x + cut, y, x + w, y, x + w - cut, y + h, x, y + h};
+    memcpy(p, c, sizeof c);
+}
+
+static void news_para(const float *r, float grow, unsigned color)
+{
+    float p[8];
+    news_corners(r, grow, p);
+    ovl_quad_soft(p, color);
+}
+
+static float news_in_alpha(void)
+{
+    if (news_by_hand)
+        return 0; /* (slid in: no black) */
+    ULONGLONG t = GetTickCount64() - news_opened;
+    const ULONGLONG HOLD = 150, FADE = 650;
+    if (t >= HOLD + FADE)
+        return 0;
+    float a = t <= HOLD ? 1 : 1 - (float)(t - HOLD) / FADE;
+    return a * a * (3 - 2 * a); /* (eased) */
+}
+
+/* The black over the window (the start popup's): a moment black as it comes, then the post comes up; closing, the post
+ * to black (from where the fade-in had got to, so it never brightens). */
+static float news_black(void)
+{
+    if (news_by_hand)
+        return 0; /* (it slides: no black) */
+    if (news_closing)
+    {
+        float a = (float)(GetTickCount64() - news_closing) / NEWS_OUT_MS;
+        a = a > 1 ? 1 : a;
+        a = a * a * (3 - 2 * a);
+        return news_close_a0 + (1 - news_close_a0) * a;
+    }
+    return news_in_alpha();
+}
+static void news_fade(float w, float h)
+{
+    float a = news_black();
+    if (a > 0)
+        ovl_rect(0, 0, w, h, OVL_RGBA(0, 0, 0, (unsigned)(a * 255)));
+}
+
+/* ---- shapes and pictures for the news window and its tab ---- */
+static float news_ease(float u)
+{
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    return u * u * (3 - 2 * u);
+}
+/* c0 to c1 (r, g, b) by t, alpha a (0..1) */
+static unsigned news_mix(const float c0[3], const float c1[3], float t, float a)
+{
+    a = a < 0 ? 0 : a > 1 ? 1 : a;
+    return OVL_RGBA((unsigned)(c0[0] + (c1[0] - c0[0]) * t + 0.5f), (unsigned)(c0[1] + (c1[1] - c0[1]) * t + 0.5f),
+                    (unsigned)(c0[2] + (c1[2] - c0[2]) * t + 0.5f), (unsigned)(a * 255 + 0.5f));
+}
+static unsigned news_rgb(unsigned r, unsigned g, unsigned b, float a) { const float c[3] = {(float)r, (float)g, (float)b}; return news_mix(c, c, 0, a); }
+
+/* A line from (x0, y0) to (x1, y1), t thick, its ends grown by t / 2 (the strokes of a letter meet without gaps). */
+static void tab_stroke(float x0, float y0, float x1, float y1, float t, unsigned color)
+{
+    float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+    if (len <= 0)
+        return;
+    dx /= len;
+    dy /= len;
+    float h = t / 2, nx = -dy * h, ny = dx * h;
+    x0 -= dx * h, y0 -= dy * h, x1 += dx * h, y1 += dy * h;
+    float q[8] = {x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny};
+    ovl_quad(q, color);
+}
+
+/* A slice of a disc, angles a0..a1 (radians, y down), as a fan of quads (no overlaps: right with see-through colours). */
+static void tab_pie(float cx, float cy, float r, float a0, float a1, unsigned color)
+{
+    int n = (int)((a1 - a0) / 6.2831853f * 32) + 1;
+    n += n & 1;
+    for (int i = 0; i < n; i += 2)
+    { /* (two slices a quad) */
+        float b0 = a0 + (a1 - a0) * (float)i / n, b1 = a0 + (a1 - a0) * (float)(i + 1) / n, b2 = a0 + (a1 - a0) * (float)(i + 2) / n;
+        float q[8] = {cx, cy, cx + r * cosf(b0), cy + r * sinf(b0), cx + r * cosf(b1), cy + r * sinf(b1), cx + r * cosf(b2), cy + r * sinf(b2)};
+        ovl_quad(q, color);
+    }
+}
+static void tab_circle(float cx, float cy, float r, unsigned color) { tab_pie(cx, cy, r, 0, 6.2831853f, color); }
+
+/* A ring: radius r through its middle, t thick. */
+static void tab_ring(float cx, float cy, float r, float t, unsigned color)
+{
+    enum { N = 32 };
+    float r0 = r - t / 2, r1 = r + t / 2;
+    for (int i = 0; i < N; i++)
+    {
+        float a0 = 6.2831853f * (float)i / N, a1 = 6.2831853f * (float)(i + 1) / N;
+        float q[8] = {cx + r1 * cosf(a0), cy + r1 * sinf(a0), cx + r1 * cosf(a1), cy + r1 * sinf(a1), cx + r0 * cosf(a1), cy + r0 * sinf(a1),
+                      cx + r0 * cosf(a0), cy + r0 * sinf(a0)};
+        ovl_quad(q, color);
+    }
+}
+
+/* A rectangle with round corners (rad), in pieces that do not overlap. */
+static void tab_rrect(float x, float y, float w, float h, float rad, unsigned color)
+{
+    const float PI = 3.1415927f;
+    ovl_rect(x + rad, y, w - 2 * rad, h, color);
+    ovl_rect(x, y + rad, rad, h - 2 * rad, color);
+    ovl_rect(x + w - rad, y + rad, rad, h - 2 * rad, color);
+    tab_pie(x + rad, y + rad, rad, PI, 1.5f * PI, color);
+    tab_pie(x + w - rad, y + rad, rad, 1.5f * PI, 2 * PI, color);
+    tab_pie(x + w - rad, y + h - rad, rad, 0, 0.5f * PI, color);
+    tab_pie(x + rad, y + h - rad, rad, 0.5f * PI, PI, color);
+}
+
+/* A thick arc around (cx, cy) - radius r through its middle, t thick, angles a0..a1 - turned by rot about (ox, oy), its ends round. */
+static void tab_arc(float ox, float oy, float rot, float cx, float cy, float r, float t, float a0, float a1, unsigned color)
+{
+    enum { N = 14 };
+    float cr = cosf(rot), sr = sinf(rot), p[N + 1][2][2];
+    for (int i = 0; i <= N; i++)
+    {
+        float a = a0 + (a1 - a0) * (float)i / N;
+        for (int k = 0; k < 2; k++)
+        {
+            float rr = r + (k ? t / 2 : -t / 2), x = cx + rr * cosf(a), y = cy + rr * sinf(a);
+            p[i][k][0] = ox + x * cr - y * sr;
+            p[i][k][1] = oy + x * sr + y * cr;
+        }
+    }
+    for (int i = 0; i < N; i++)
+    {
+        float q[8] = {p[i][1][0], p[i][1][1], p[i + 1][1][0], p[i + 1][1][1], p[i + 1][0][0], p[i + 1][0][1], p[i][0][0], p[i][0][1]};
+        ovl_quad(q, color);
+    }
+    for (int e = 0; e < 2; e++)
+    { /* (the round ends) */
+        float *a = p[e ? N : 0][0], *b = p[e ? N : 0][1];
+        tab_circle((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, t / 2, color);
+    }
+}
+
+/* The post's small pictures (the launcher's words and letters: gpu_news.h NEWS_PIC_*), when it has this one. */
+static int news_has_pic(const NewsPost *p, int pic)
+{
+#ifdef __APPLE__
+    (void)p;
+    (void)pic;
+    return 0; /* (the Metal overlay draws no picture yet) */
+#else
+    return p && p->rgba && p->pics >> pic & 1;
+#endif
+}
+/* The pictures' alpha (0..1): they are drawn over the shapes, so over a black that fades out over them too. */
+static float news_pic_alpha = 1;
+static unsigned news_pic_tint(unsigned color) { return (color & 0xFFFFFFu) | (unsigned)((float)(color >> 24) * news_pic_alpha + 0.5f) << 24; }
+/* One of them over the shapes, f screen pixels a picture pixel: its left at x, its middle at cy, tinted. Returns its width. */
+static float news_pic(const NewsPost *p, int pic, float x, float cy, float f, unsigned color)
+{
+    const float *r = p->pic[pic];
+    color = news_pic_tint(color);
+    ovl_image_tint(p->rgba, p->w, p->h, p->version, r[0], r[1], r[2], r[3], x, cy - r[3] * f / 2, r[2] * f, r[3] * f, color, 1);
+    return r[2] * f;
+}
+/* A pad button's letter centred on (cx, cy), `size` its font size on the screen: the launcher's letter picture (drawn at
+ * font_u units: f screen pixels a picture pixel, u screen pixels a unit), else the game's letters. */
+static void news_letter(const NewsPost *p, int pic, const char *text, float cx, float cy, float size, float font_u, float f, float u, unsigned color)
+{
+    if (news_has_pic(p, pic))
+    {
+        const float *r = p->pic[pic];
+        float z = size / (font_u * u), dw = r[2] * f * z, dh = r[3] * f * z;
+        ovl_image_tint(p->rgba, p->w, p->h, p->version, r[0], r[1], r[2], r[3], cx - dw / 2, cy - dh / 2, dw, dh, news_pic_tint(color), 1);
+    }
+    else
+        ovl_text(cx - text_w(text, size) / 2, cy - size / 2, size, color, text);
+}
+#define NEWS_LETTER_Y_U 24.8f /* (the launcher's letter.Y / letter.X: Segoe UI Black at 24.8 units; letter.A at 15) */
+#define NEWS_LETTER_A_U 15.0f
+
+/* The pad pressed last, for its button pictures: 0 GameCube, 1 Switch (or any other), 2 Xbox, 3 PlayStation, 4 the keyboard
+ * (key: its key for Y). xbox_labels: an Xbox pad set to labels (its Y is the game's Y). */
+enum { PADK_GC, PADK_SWITCH, PADK_XBOX, PADK_PS, PADK_KEYS };
+static int news_pad_kind(int *xbox_labels, char *key, size_t key_size)
+{
+    int slot = glyph_slot >= 0 && pads[glyph_slot].connected ? glyph_slot : -1;
+    for (int i = 0; slot < 0 && glyph_slot != -2 && i < PAD_SLOTS; i++)
+        if (pads[i].connected)
+            slot = i;
+    *xbox_labels = 0;
+    if ((slot < 0 || glyph_slot == -2) && pad_keyboard_slot() >= 0)
+    {
+        char names[64] = "";
+        int i = pad_key_index("Y");
+        if (i >= 0)
+            pad_key_names(i, names, sizeof names);
+        snprintf(key, key_size, "%.*s", (int)strcspn(names, ","), names);
+        if (!key[0] || !_stricmp(key, "none"))
+            snprintf(key, key_size, "Y");
+        return PADK_KEYS;
+    }
+    const PadInfo *p = slot >= 0 ? &pads[slot] : NULL;
+    const char *type = p ? p->type : "";
+    if (p && pad_is_gc(p))
+        return PADK_GC;
+    if (!_strnicmp(type, "ps", 2))
+        return PADK_PS;
+    if (p && (p->xinput || !_strnicmp(type, "xbox", 4) || !_stricmp(type, "xinput")))
+    {
+        *xbox_labels = p->layout == 1;
+        return PADK_XBOX;
+    }
+    return PADK_SWITCH;
+}
+
+/* The game's Y, as the pad pressed last has it (the default layout is by position: the left face button on Xbox, Switch
+ * and PlayStation pads, the top one on a GameCube pad; an Xbox pad set to labels: its Y), r its size, px a screen pixel
+ * at 1080p; letters from p's pictures (f, u: see news_letter) or the game's. */
+static void tab_glyph(float cx, float cy, float r, float px, const NewsPost *p, float f, float u)
+{
+    const unsigned DARK = OVL_RGBA(30, 32, 40, 255), WHITE = OVL_RGBA(245, 245, 250, 255);
+    int labels;
+    char key[16];
+    switch (news_pad_kind(&labels, key, sizeof key))
+    {
+    case PADK_GC: /* the bean-shaped light grey button curving over the right */
+        tab_arc(cx, cy, -0.35f, 0, r * 1.05f, r * 1.15f, r * 1.05f + 3 * px, -0.72f * 3.1415927f, -0.28f * 3.1415927f, OVL_RGBA(70, 72, 80, 255));
+        tab_arc(cx, cy, -0.35f, 0, r * 1.05f, r * 1.15f, r * 1.05f, -0.72f * 3.1415927f, -0.28f * 3.1415927f, OVL_RGBA(205, 207, 214, 255));
+        news_letter(p, NEWS_PIC_Y, "Y", cx, cy - r * 0.08f, r * 0.95f, NEWS_LETTER_Y_U, f, u, DARK);
+        break;
+    case PADK_SWITCH: /* dark round button, thin light rim, white letter */
+        tab_circle(cx, cy, r, DARK);
+        tab_ring(cx, cy, r - 1 * px, 2 * px, OVL_RGBA(150, 152, 160, 255));
+        news_letter(p, NEWS_PIC_Y, "Y", cx, cy, r * 1.15f, NEWS_LETTER_Y_U, f, u, WHITE);
+        break;
+    case PADK_XBOX: /* the left face button: blue X on a dark button with a blue rim (set to labels: its yellow Y) */
+        tab_circle(cx, cy, r, DARK);
+        tab_ring(cx, cy, r - 1.5f * px, 3 * px, labels ? OVL_RGBA(215, 170, 30, 255) : OVL_RGBA(60, 130, 245, 255));
+        if (labels)
+            news_letter(p, NEWS_PIC_Y, "Y", cx, cy, r * 1.15f, NEWS_LETTER_Y_U, f, u, OVL_RGBA(250, 200, 40, 255));
+        else
+            news_letter(p, NEWS_PIC_X, "X", cx, cy, r * 1.15f, NEWS_LETTER_Y_U, f, u, OVL_RGBA(90, 155, 255, 255));
+        break;
+    case PADK_PS:
+    { /* the left face button: a pink square outline */
+        tab_circle(cx, cy, r, DARK);
+        tab_ring(cx, cy, r - 1 * px, 2 * px, OVL_RGBA(120, 122, 132, 255));
+        float a = r * 0.9f, t = r * 0.17f > 2.5f * px ? r * 0.17f : 2.5f * px, x0 = cx - a / 2 - t / 2, y0 = cy - a / 2 - t / 2;
+        const unsigned PINK = OVL_RGBA(236, 128, 196, 255);
+        ovl_rect(x0, y0, a + t, t, PINK);
+        ovl_rect(x0, y0 + a, a + t, t, PINK);
+        ovl_rect(x0, y0 + t, t, a - t, PINK);
+        ovl_rect(x0 + a, y0 + t, t, a - t, PINK);
+        break;
+    }
+    default:
+    { /* the keyboard: a key cap with a lit top face and a darker skirt; its key for Y on it */
+        float ks = r * 1.05f, kw = r * 2.05f, kh = r * 2.05f;
+        if (strcmp(key, "Y"))
+        { /* (another key: its name, in the game's letters, the cap as wide as it needs) */
+            ks = text_w(key, ks) > 1.6f * r ? ks * 0.7f : ks;
+            float need = text_w(key, ks) + 0.7f * r;
+            kw = need > kw ? need : kw;
+        }
+        float x = cx - kw / 2, y = cy - kh / 2, rad = r * 0.32f;
+        tab_rrect(x, y, kw, kh, rad, OVL_RGBA(110, 112, 122, 255));
+        tab_rrect(x + r * 0.14f, y + r * 0.08f, kw - r * 0.28f, kh - r * 0.38f, rad * 0.8f, OVL_RGBA(222, 224, 230, 255));
+        if (strcmp(key, "Y"))
+            ovl_text(cx - text_w(key, ks) / 2, cy - r * 0.14f - ks / 2, ks, DARK, key);
+        else
+            news_letter(p, NEWS_PIC_Y, "Y", cx, cy - r * 0.14f, ks, NEWS_LETTER_Y_U, f, u, DARK);
+        break;
+    }
+    }
+}
+
+/* The game's A (confirm) as the pad pressed last has it, alpha al: GameCube green A, PlayStation cross, the keyboard's Enter. */
+static void news_glyph_a(float cx, float cy, float r, float al, float px, const NewsPost *p, float f, float u)
+{
+    const unsigned DARK = news_rgb(30, 32, 40, al), WHITE = news_rgb(245, 245, 250, al);
+    int labels;
+    char key[16];
+    switch (news_pad_kind(&labels, key, sizeof key))
+    {
+    case PADK_GC:
+        tab_circle(cx, cy, r + 1.5f * px, news_rgb(20, 90, 60, al));
+        tab_circle(cx, cy, r, news_rgb(40, 175, 120, al));
+        news_letter(p, NEWS_PIC_A, "A", cx, cy, r * 1.15f, NEWS_LETTER_A_U, f, u, WHITE);
+        break;
+    case PADK_SWITCH:
+        tab_circle(cx, cy, r, DARK);
+        tab_ring(cx, cy, r - 1 * px, 2 * px, news_rgb(150, 152, 160, al));
+        news_letter(p, NEWS_PIC_A, "A", cx, cy, r * 1.15f, NEWS_LETTER_A_U, f, u, WHITE);
+        break;
+    case PADK_XBOX:
+        tab_circle(cx, cy, r, DARK);
+        tab_ring(cx, cy, r - 1.5f * px, 3 * px, news_rgb(70, 190, 90, al));
+        news_letter(p, NEWS_PIC_A, "A", cx, cy, r * 1.15f, NEWS_LETTER_A_U, f, u, news_rgb(100, 210, 110, al));
+        break;
+    case PADK_PS:
+    {
+        tab_circle(cx, cy, r, DARK);
+        tab_ring(cx, cy, r - 1 * px, 2 * px, news_rgb(120, 122, 132, al));
+        float a = r * 0.42f, t = r * 0.17f > 2.5f * px ? r * 0.17f : 2.5f * px;
+        unsigned c = news_rgb(110, 160, 255, al);
+        tab_stroke(cx - a, cy - a, cx + a, cy + a, t, c);
+        tab_stroke(cx - a, cy + a, cx + a, cy - a, t, c);
+        break;
+    }
+    default:
+    { /* Enter: a key cap with the bent arrow */
+        float kw = r * 2.05f, t = r * 0.16f > 2 * px ? r * 0.16f : 2 * px;
+        tab_rrect(cx - kw / 2, cy - kw / 2, kw, kw, r * 0.32f, news_rgb(110, 112, 122, al));
+        tab_rrect(cx - kw / 2 + r * 0.14f, cy - kw / 2 + r * 0.08f, kw - r * 0.28f, kw - r * 0.38f, r * 0.26f, news_rgb(222, 224, 230, al));
+        float x1 = cx + r * 0.4f, x0 = cx - r * 0.4f;
+        ovl_rect(x1 - t / 2, cy - r * 0.5f, t, r * 0.5f + t / 2, DARK);
+        ovl_rect(x0, cy - t / 2, x1 - t / 2 - x0, t, DARK);
+        float q[8] = {cx - r * 0.62f, cy - r * 0.07f, cx - r * 0.3f, cy - r * 0.3f, cx - r * 0.3f, cy + r * 0.2f, cx - r * 0.62f, cy + r * 0.07f};
+        ovl_quad(q, DARK);
+        break;
+    }
+    }
+}
+
+/* The small icon on a button's right: x (Close), < (Previous), > (Next), an arrow out (the post's own). */
+static void news_btn_icon(int i, float cx, float cy, float sz, unsigned c)
+{
+    float t = sz * 0.16f > 2 ? sz * 0.16f : 2;
+    if (i == NEWS_CLOSE)
+    {
+        tab_stroke(cx - sz * 0.3f, cy - sz * 0.3f, cx + sz * 0.3f, cy + sz * 0.3f, t, c);
+        tab_stroke(cx - sz * 0.3f, cy + sz * 0.3f, cx + sz * 0.3f, cy - sz * 0.3f, t, c);
+    }
+    else if (i == NEWS_BACK)
+    {
+        tab_stroke(cx + sz * 0.15f, cy - sz * 0.35f, cx - sz * 0.2f, cy, t, c);
+        tab_stroke(cx - sz * 0.2f, cy, cx + sz * 0.15f, cy + sz * 0.35f, t, c);
+    }
+    else if (i == NEWS_FWD)
+    {
+        tab_stroke(cx - sz * 0.15f, cy - sz * 0.35f, cx + sz * 0.2f, cy, t, c);
+        tab_stroke(cx + sz * 0.2f, cy, cx - sz * 0.15f, cy + sz * 0.35f, t, c);
+    }
+    else
+    {
+        tab_stroke(cx - sz * 0.3f, cy + sz * 0.3f, cx + sz * 0.3f, cy - sz * 0.3f, t, c);
+        tab_stroke(cx - sz * 0.05f, cy - sz * 0.3f, cx + sz * 0.3f, cy - sz * 0.3f, t, c);
+        tab_stroke(cx + sz * 0.3f, cy - sz * 0.3f, cx + sz * 0.3f, cy + sz * 0.05f, t, c);
+    }
+}
+
+/* Each button's look, 0 (not chosen) .. 1 (chosen), moving toward the cursor over NEWS_SEL_MS. */
+static float news_sel_a[NEWS_ITEMS];
+static ULONGLONG news_sel_t;
+static void news_sel_step(void)
+{
+    ULONGLONG now = GetTickCount64();
+    float d = (float)(now - news_sel_t) / NEWS_SEL_MS;
+    d = d > 0.1f ? 0.1f : d;
+    news_sel_t = now;
+    for (int i = 0; i < NEWS_ITEMS; i++)
+    {
+        float want = news_open_ && !news_closing && news_cur == i ? 1.0f : 0.0f, step = want - news_sel_a[i];
+        news_sel_a[i] += step > d ? d : step < -d ? -d : step;
+    }
+}
+
+/* The buttons (hit: x, y, w, h, slant in the card's pixels; u screen pixels a unit at 1080p, cu card pixels a unit): each
+ * outlined and dark; the chosen one grown, lit (gold for the post's own, blue for the rest), the pad's A fading in, its
+ * words moved right. A grown footer button pushes the ones right of it and the page number. ca: the
+ * post's alpha (the drawer's open and close), la: its words' too (they are drawn over the black). Card: the words are its
+ * pictures; else the game's letters. */
+static void news_buttons(const News *n, float hit[NEWS_ITEMS][5], int card, float u, float cu, float ca, float la)
+{
+    static const char *const LABEL[NEWS_ITEMS] = {"", "Previous", "Next", "Close"};
+    static const int ORDER[NEWS_ITEMS] = {NEWS_ACT, NEWS_CLOSE, NEWS_BACK, NEWS_FWD};
+    static const float GREY[3] = {150, 150, 150}, DARKF[3] = {9, 9, 9}, INK0[3] = {244, 244, 242}, INK1[3] = {12, 14, 22}, 
+                       ICON0[3] = {110, 110, 110};
+    const NewsPost *p = &n->post[news_sel];
+    float f = news_k, push = 0, right = -1, foot_y = 0, foot_h = 0; /* (f: screen pixels a card pixel) */
+    news_sel_step();
+    for (int o = 0; o < NEWS_ITEMS; o++)
+    {
+        int i = ORDER[o];
+        if (!news_has(n, i))
+            continue;
+        float a = news_ease(news_sel_a[i]), grow = 18 * cu * a, wide = 40 * cu * a;
+        float r[5] = {hit[i][0] + (i == NEWS_ACT ? 0 : push), hit[i][1] - grow / 2, hit[i][2] + wide, hit[i][3] + grow, hit[i][4]};
+        if (i != NEWS_ACT)
+        {
+            push += wide;
+            if (r[0] + r[2] > right)
+                right = r[0] + r[2], foot_y = hit[i][1], foot_h = hit[i][3];
+        }
+        float X = news_ox + r[0] * f, Y = news_oy + r[1] * f, W = r[2] * f, H = r[3] * f, cut = r[4] * f, mid = Y + H / 2;
+        hit_add(X, Y, W, H, HIT_NEWS, i, 0);
+        float hi[3] = {120, 180, 255}, lit[3];
+        if (i == NEWS_ACT)
+            hi[0] = 255, hi[1] = 196, hi[2] = 60;
+        for (int c = 0; c < 3; c++)
+            lit[c] = hi[c] + (255 - hi[c]) * 0.25f;
+        news_para(r, 0, news_mix(GREY, hi, a, ca));    /* rim */
+        news_para(r, -3 * u, news_mix(DARKF, lit, a, ca)); /* the fill, dark to light */
+        float gr = 13 * u, gx = X + cut * 0.5f + 10 * u + gr; /* (fades in where it stays: inside the button) */
+        if (a > 0.01f)
+            news_glyph_a(gx, mid, gr, a * ca, u, card ? p : NULL, f, u);
+        float lx = X + cut * 0.5f + 20 * u + a * (2 * gr + 6 * u), size = (i == NEWS_ACT ? 26 : 24) * u, ly = mid;
+        unsigned ink = news_mix(INK0, INK1, a, la);
+        if (card)
+            news_pic(p, NEWS_PIC_LABEL + i, lx - 3 * f, ly, f, ink);
+        else
+        {
+            char buf[160];
+            snprintf(buf, sizeof buf, "%s", i == NEWS_ACT ? p->button : ui_text(LABEL[i]));
+            for (char *c = buf; *c; c++)
+                if (*c >= 'a' && *c <= 'z')
+                    *c -= 32;
+            ovl_text(lx, ly - size / 2, size, ink, buf);
+        }
+        news_btn_icon(i, X + W - cut * 0.5f - 22 * u, mid, 22 * u, news_mix(ICON0, INK1, a, ca));
+    }
+    if (n->n > 1 && right >= 0)
+    { /* the page number, right of the last footer button */
+        float x = news_ox + (right + 21 * cu) * f, cy = news_oy + (foot_y + foot_h / 2) * f;
+        unsigned c = news_rgb(180, 180, 176, la);
+        if (card && news_has_pic(p, NEWS_PIC_PAGE))
+            news_pic(p, NEWS_PIC_PAGE, x - 3 * f, cy, f, c);
+        else if (!card)
+        {
+            char buf[32];
+            snprintf(buf, sizeof buf, "%d / %d", news_sel + 1, n->n);
+            ovl_text(x, cy - 12 * u, 24 * u, c, buf);
+        }
+    }
+}
+
+/* The NEWS tab as the drawer's handle: on the window's bottom edge while it slides (by hand only), so it leaves the
+ * screen as the window covers it and comes back to rest as the window goes. */
+static void news_handle_draw(float w, float h, float s, float slide)
+{
+    if (!news_by_hand || slide >= 1 || !news_on_main_menu())
+        return;
+    news_tab_draw(w, h, s, slide * h);
+}
+
+static void news_draw(float w, float h, float s)
+{
+    const News *n = news_now();
+    if (!n || !n->n)
+        return;
+    if (news_sel >= n->n)
+        news_sel = n->n - 1;
+    news_cursor_fix(n);
+    nhits = 0;
+    draw_w = w;
+    draw_h = h;
+    if (news_closing && !news_by_hand && GetTickCount64() - news_closing >= NEWS_OUT_MS)
+    { /* (closing, past black: the black fades to the game) */
+        float a = 1 - (float)(GetTickCount64() - news_closing - NEWS_OUT_MS) / NEWS_BACK_MS;
+        a = a < 0 ? 0 : a;
+        a = a * a * (3 - 2 * a);
+        if (news_on_main_menu())
+        { /* (the tab is already there under the black, so it does not pop up after it) */
+            news_pic_alpha = 1 - a;
+            news_tab_draw(w, h, s, 0);
+            news_pic_alpha = 1;
+        }
+        ovl_rect(0, 0, w, h, OVL_RGBA(0, 0, 0, (unsigned)(a * 255)));
+        return;
+    }
+    const NewsPost *p = &n->post[news_sel];
+    float slide = news_slide(), ca = news_content_alpha(), la = ca * (1 - news_black());
+    const unsigned BG = OVL_RGBA(5, 5, 5, 255);
+    int card = news_card(p);
+    float cw = card ? (float)p->w : 1920, ch = card ? (float)p->view : 1080, cu = ch / 1080; /* (cu: card pixels a unit) */
+    news_k = w / cw < h / ch ? w / cw : h / ch;
+    /* (the slide: the whole window offset down from above) */
+    float dy = -(1 - slide) * h;
+    news_ox = (w - cw * news_k) / 2;
+    news_oy = (h - ch * news_k) / 2 + dy;
+    float k = news_k, ox = news_ox, oy = news_oy, sw = cw * k, sh = ch * k, u = k * cu;
+    if (card)
+    { /* (the card has the background in it: the window's edges around it) */
+        ovl_image(p->rgba, p->w, p->h, p->version, 0, 0, (float)p->w, (float)p->view, ox, oy, sw, sh);
+        if (ca < 1)
+            ovl_rect(ox, oy, sw, sh, OVL_RGBA(5, 5, 5, (unsigned)((1 - ca) * 255))); /* (the post fading in or out) */
+        if (ox > 0)
+        {
+            ovl_rect(0, dy, ox, h, BG);
+            ovl_rect(ox + sw, dy, w - ox - sw, h, BG);
+        }
+        if (oy - dy > 0)
+        {
+            ovl_rect(ox, dy, sw, oy - dy, BG);
+            ovl_rect(ox, oy + sh, sw, h - (oy - dy) - sh, BG);
+        }
+        float hit[NEWS_ITEMS][5];
+        memcpy(hit, p->hit, sizeof hit);
+        news_buttons(n, hit, 1, u, cu, ca, la);
+        news_fade(w, h);
+        news_handle_draw(w, h, s, slide);
+        return;
+    }
+    /* no card: the same layout in the game's letters (k: the card's pixels to the window's) */
+    ovl_rect(0, dy, w, h, BG);
+    const unsigned WHITE = OVL_RGBA(244, 244, 242, 255), MUTED = OVL_RGBA(180, 180, 176, 255), ACCENT = OVL_RGBA(255, 59, 48, 255);
+    float x = ox + 156 * k, y = oy + 156 * k, tw = 930 * k;
+    char buf[3200];
+    ovl_text(x, y, 22 * k, ACCENT, "NEWS");
+    y += 50 * k;
+    if (p->title[0])
+    {
+        int lines = news_wrap(p->title, (int)(tw / (38 * k)), 2, buf, sizeof buf);
+        for (char *c = buf; *c; c++)
+            if (*c >= 'a' && *c <= 'z')
+                *c -= 32;
+        ovl_text(x, y, 76 * k, WHITE, buf);
+        y += lines * 86 * k + 16 * k;
+    }
+    if (p->subtitle[0])
+    {
+        int lines = news_wrap(p->subtitle, (int)(tw / (15 * k)), 2, buf, sizeof buf);
+        for (char *c = buf; *c; c++)
+            if (*c >= 'a' && *c <= 'z')
+                *c -= 32;
+        ovl_text(x, y, 30 * k, WHITE, buf);
+        y += lines * 34 * k + 22 * k;
+    }
+    float bottom = oy + 690 * k, line = 34 * k;
+    int room = (int)((bottom - y) / line);
+    if (room > 0)
+    {
+        int lines = news_wrap(p->text, (int)(840 * k / (13 * k)), room, buf, sizeof buf);
+        ovl_text(x, y, 26 * k, MUTED, buf);
+        y += lines * line;
+    }
+    if (ca < 1)
+        ovl_rect(0, dy, w, h, OVL_RGBA(5, 5, 5, (unsigned)((1 - ca) * 255))); /* (the post fading in or out) */
+    float hit[NEWS_ITEMS][5] = {{0}};
+    if (p->button[0])
+    {
+        float bw = (float)ui_text_columns(p->button) * 13 + 138, by = (y - oy) / k + 42;
+        hit[NEWS_ACT][0] = 156, hit[NEWS_ACT][1] = by < 720 ? by : 720, hit[NEWS_ACT][2] = bw, hit[NEWS_ACT][3] = 69, hit[NEWS_ACT][4] = 17;
+    }
+    /* the foot: Close, then Previous, Next (their places kept when one is not there, as on the card) */
+    static const int FOOT[3] = {NEWS_CLOSE, NEWS_BACK, NEWS_FWD};
+    static const float WID[3] = {194, 225, 174}, GAP[3] = {42, 21, 21};
+    float fx = 156;
+    for (int i = 0; i < 3; i++)
+    {
+        float *r = hit[FOOT[i]];
+        r[0] = fx, r[1] = 990, r[2] = WID[i], r[3] = 56, r[4] = 13;
+        fx += WID[i] + GAP[i];
+    }
+    news_buttons(n, hit, 0, k, 1, ca, la);
+    news_fade(w, h);
+    news_handle_draw(w, h, s, slide);
+}
+
+/* ---- the NEWS tab on the game's main menu ----------------------------------------------- */
+/* A dark tab hanging from the top left corner (over the game's tips line, which a black bar covers), its lower corners
+ * slanted (the launcher's look, after Rocket League's news tab), a red stripe on top, the button that opens the news (the
+ * game's Y as the pad pressed last shows it), NEWS, and a red light blinking while a post is not read yet
+ * (gpu_news.h news_unread). NEWS and the pad letters are the launcher's pictures (in the post's card's strip), else the
+ * game's letters. yoff: the drawer's bottom edge while it slides. */
+#define NEWS_BAR_W 920 /* the black bar over the tips line, 1080p units */
+#define NEWS_BAR_H 95
+#define NEWS_ENTRY_WAIT_MS 400 /* coming onto the main menu: the tab waits, then slides down from above */
+#define NEWS_REENTRY_WAIT_MS 900 /* later entries: the scene flips before the menu is on screen */
+#define NEWS_BACK_WAIT_MS 100 /* back from a sub-screen: the menu is already on screen */
+#define NEWS_ENTRY_MS 300
+static void news_tab_draw(float w, float h, float s, float yoff)
+{
+    (void)w;
+    const News *n = news_now();
+    const NewsPost *pp = n && n->n ? &n->post[news_sel >= 0 && news_sel < n->n ? news_sel : 0] : NULL; /* (one picture a frame: the window's post's) */
+    float S = 1.35f * s, tw = 200 * S, th = 48 * S, cut = 18 * S, x0 = 24 * S;
+    float q[8] = {x0, yoff, x0 + tw, yoff, x0 + tw - cut, yoff + th, x0 + cut, yoff + th};
+    ovl_quad_soft(q, OVL_RGBA(14, 16, 24, 225));
+    ovl_rect(x0 + 2 * S, yoff, tw - 4 * S, 4 * S, OVL_RGBA(225, 60, 60, 255));
+    float r = 16 * S, cy = yoff + 4 * S + (th - 4 * S) / 2, gx = x0 + cut + 8 * S + r;
+    float f = pp && pp->view ? s * 1080 / (float)pp->view : s; /* (screen pixels a picture pixel) */
+    tab_glyph(gx, cy, r, s, pp, f, s);
+    float wx = gx + r + 12 * S, len;
+    if (news_has_pic(pp, NEWS_PIC_WORD))
+        len = news_pic(pp, NEWS_PIC_WORD, wx - 3 * f, cy + 1 * S, f, 0xFFFFFFFFu) - 6 * f; /* (as it is: white, its dark edge; less its margins) */
+    else
+    {
+        float size = 26 * S;
+        ovl_text(wx, cy - size / 2, size, OVL_RGBA(240, 240, 245, 255), "NEWS");
+        len = text_w("NEWS", size);
+    }
+    if (news_unread())
+    { /* the light: blinking (a second and a fifth a beat) */
+        float t = (float)(GetTickCount64() % 1200) / 1200.0f, a = 0.25f + 0.75f * (0.5f + 0.5f * cosf(6.2831853f * t));
+        tab_circle(wx + len + 14 * S, cy, 6 * S, OVL_RGBA(240, 50, 50, (unsigned)(255 * a)));
+    }
+}
+
+#ifdef __PROSPERO__
+static void service_draw(const Ps5ServiceView *v, float w, float h, float s)
+{
+    float width = w * 0.84f, x = (w - width) / 2, y = h * 0.105f;
+    const unsigned white = OVL_RGBA(245, 246, 252, 255), muted = OVL_RGBA(185, 197, 219, 255);
+    ovl_rect(0, 0, w, h, OVL_RGBA(0, 0, 0, 155));
+    box(x, y, width, h - 2*y, s);
+    char text[512];
+    snprintf(text, sizeof text, "%.64s", v->title);
+    ovl_text(x + 44*s, y + 38*s, 40*s, white, text);
+    if (v->count > 1) {
+        snprintf(text, sizeof text, "%d / %d", v->index+1, v->count);
+        ovl_text(x + width - 175*s, y + 46*s, 28*s, muted, text);
+    }
+    int start = v->index / 8 * 8;
+    for (int i = start; i < v->count && i < start+8; ++i) {
+        float ry = y + (130 + 70*(i-start))*s;
+        if (i == v->index) {
+            ovl_rect(x + 30*s, ry, width - 60*s, 62*s, OVL_RGBA(141, 40, 46, 255));
+            ovl_rect(x + 30*s, ry, 6*s, 62*s, OVL_RGBA(244, 68, 75, 255));
+        }
+        snprintf(text, sizeof text, "%.88s%s", v->rows[i], strlen(v->rows[i]) > 88 ? "..." : "");
+        ovl_text(x + 52*s, ry + 14*s, 31*s, i == v->index ? white : muted, text);
+    }
+    float footer = v->count ? h - y - 120*s : y + 140*s;
+    ovl_rect(x + 40*s, footer, width - 80*s, 2*s, OVL_RGBA(75, 82, 106, 255));
+    ui_wrap(v->hint, 100, text, sizeof text);
+    ovl_text(x + 44*s, footer + 25*s, 27*s, muted, text);
+}
+#endif
+
+#ifdef __PROSPERO__
+static void settings_hit(int kind, int index, float x, float y, float w, float h, float mid)
+{
+    static const int kinds[] = {HIT_PAGE, HIT_PREV, HIT_NEXT, HIT_ROW, HIT_RESTART, HIT_QUIT, HIT_YES, HIT_NO};
+    const Row *r = kind == SSU_ROW ? &rows[top[page] + index] : NULL;
+    Hit *hit = hit_add(x, y, w, h, kinds[kind], r ? r->id : index, 0);
+    if (r) {
+        snprintf(hit->label, sizeof hit->label, "%s", r->label);
+        hit->value_x = x + w * .40f;
+        hit->value_mid = mid;
+    }
+}
+
+static void settings_ps5(float w, float h, const char *message)
+{
+    _Static_assert(PAGES == SSU_TABS, "Update PS5 settings tab widths");
+    static SsuSettings v;
+    memset(&v, 0, sizeof v);
+    v.hit = settings_hit;
+    for (int i = 0; i < PAGES; ++i) v.tabs[i] = ui_text(PAGE_NAMES[i]);
+    v.active = SUB_PAGE(page) ? P_PADS : page;
+    v.debug = page == P_DEBUG;
+    v.message = message;
+    v.count = nrows;
+    v.foot = at_foot() ? foot : 0;
+    v.selected = sel[page];
+    int *first = &top[page];
+    view_fit = nrows < SSU_VISIBLE ? nrows : SSU_VISIBLE;
+    if (wheel_free_page == page && wheel_free_sel != sel[page]) wheel_free_page = -1;
+    if (wheel_free_page != page && !v.foot) {
+        if (*first > v.selected) *first = v.selected;
+        if (v.selected >= *first + SSU_VISIBLE) *first = v.selected - SSU_VISIBLE + 1;
+    }
+    if (*first > nrows - view_fit) *first = nrows - view_fit;
+    if (*first < 0) *first = 0;
+    v.first = *first;
+    for (int i = 0; i < view_fit; i++) {
+        const Row *r = &rows[v.first + i];
+        int literal = r->kind == K_TEXT || r->id == R_NET_NAME || r->id == R_NET_STATUS || r->id == R_MOD_CODE;
+        v.rows[i] = (SsuSetting){r->label, literal ? r->value : ui_text(r->value), r->note,
+            r->kind != K_INFO, r->kind == K_CHOICE, r->id == R_SPACER, r->when == W_RESTART, r->warn};
+    }
+    if (v.foot) {
+        v.title = v.foot == 1 ? "How to apply" : "Quit game";
+        v.help = v.foot == 1 ? "Gold marks settings that apply on the next launch. Finish your match, then close and reopen SSU from PS5 Home."
+                             : "Close the game. You will lose any match in progress.";
+    } else if (v.selected >= 0 && v.selected < nrows) {
+        const Row *r = &rows[v.selected];
+        v.title = r->label;
+        v.help = r->help;
+        v.restart = r->when == W_RESTART;
+        if (r->id == R_UNLOCK_BASE) v.note = "Applies to the active save";
+        else if (r->note[0]) v.note = r->note;
+    } else v.title = v.tabs[v.active];
+    ps5_settings_draw(&v, w, h);
+}
+#endif
+
+void menu_draw(float w, float h)
+{
+    float s = h / 1080.0f;
+#ifdef __PROSPERO__
+    static Ps5ServiceView service;
+    if (ps5_service_view(&service)) {
+        if (service.kind) {
+            ps5_mod_draw(&service, w, h);
+            return;
+        }
+        service_draw(&service, w, h, s);
+        return;
+    }
+#endif
+    static int entries_seen;
+    static ULONGLONG on_menu_since;
+    static int entry_wait = NEWS_ENTRY_WAIT_MS;
+    int on_menu = news_on_main_menu();
+    unsigned long long since;
+    int back;
+    int entries = news_main_menu_entries(&since, &back); /* (counted by the news thread: this is not drawn on every screen) */
+    if (entries != entries_seen)
+    {
+        entries_seen = entries;
+        on_menu_since = since;
+        entry_wait = back ? NEWS_BACK_WAIT_MS : entries > 1 ? NEWS_REENTRY_WAIT_MS : NEWS_ENTRY_WAIT_MS;
+        fprintf(stderr, "[news] tab entry %d, wait %d ms\n", entries, entry_wait);
+        fflush(stderr);
+    }
+    float k = 1; /* the entry: 0 while the tab waits, then 0 to 1 as it slides in (smoothstep) */
+    if (on_menu)
+    {
+        ULONGLONG el = GetTickCount64() - on_menu_since;
+        float u = el <= (ULONGLONG)entry_wait ? 0 : (float)(el - entry_wait) / NEWS_ENTRY_MS;
+        if (u < 1)
+            k = u * u * (3 - 2 * u);
+    }
+    if (!open_)
+    {
+        if (news_tab_up() || (news_open_ && news_on_main_menu()))
+        { /* the tips line: the tab hangs there. Not under the drawer (its card is drawn under every shape: the bar would
+           * show over it): only below its bottom edge while it slides, none once it is down or for the start popup. */
+            float top = !news_open_ || (news_closing && !news_by_hand && GetTickCount64() - news_closing >= NEWS_OUT_MS) ? 0
+                        : news_by_hand ? news_slide() * h : h;
+            if (top < NEWS_BAR_H * s)
+                ovl_rect(0, top, NEWS_BAR_W * s, NEWS_BAR_H * s - top, OVL_RGBA(0, 0, 0, (unsigned)(255 * k)));
+        }
+        if (news_open_)
+            news_draw(w, h, s);
+        else if (news_tab_up() && k > 0)
+            news_tab_draw(w, h, s, -(1 - k) * (48 * 1.35f * s + 4 * s));
+        draw_toast(w, h, s);
+        return;
+    }
+    nhits = 0;
+    draw_w = w;
+    draw_h = h;
+    const unsigned WHITE = OVL_RGBA(240, 240, 245, 255), GREY = OVL_RGBA(150, 155, 170, 255), DIM = OVL_RGBA(110, 115, 130, 255),
+                   AMBER = OVL_RGBA(245, 190, 90, 255), ACCENT = OVL_RGBA(225, 60, 60, 255);
+#ifndef __PROSPERO__
+    ovl_rect(0, 0, w, h, OVL_RGBA(0, 0, 0, 150));
+    float px = w * 0.06f, py = h * 0.06f, pw = w * 0.88f, ph = h * 0.88f;
+    box(px, py, pw, ph, s);
+    ovl_text(px + 32 * s, py + 22 * s, 44 * s, WHITE, ui_text("Settings"));
+#endif
+    char banner[600] = "";
+    char status[512];
+    net_status(status, sizeof status);
+    if (strstr(status, "Room:"))
+        snprintf(banner, sizeof banner, ui_text("You are in a netplay room: the game keeps running while this menu is open."));
+    else if (!strncmp(status, "Netplay: ", 9) && strchr(status, '\n'))
+    { /* (refused, with what differs: its first line) */
+        const char *nl = strchr(status, '\n') + 1;
+        snprintf(banner, sizeof banner, ui_text("Can't join: %.*s (Online > Now)"), (int)strcspn(nl, "\n"), nl);
+    }
+    else if (restart_pending)
+#ifdef __PROSPERO__
+        snprintf(banner, sizeof banner, "Close and reopen from PS5 Home to apply changes.");
+#else
+        snprintf(banner, sizeof banner, ui_text("Some changes take effect when the game starts again: Game > Restart the game."));
+#endif
+    char t[480];
+    int have_toast = toast_now(t, sizeof t);
+#ifdef __PROSPERO__
+    settings_ps5(w, h, have_toast ? t : banner);
+#else
+    if (have_toast)
+        ovl_text(px + 300 * s, py + 34 * s, 24 * s, WHITE, t); /* (a message, in the menu: here) */
+    else if (banner[0])
+        ovl_text(px + 300 * s, py + 34 * s, 24 * s, strstr(status, "Room:") ? ACCENT : AMBER, banner);
+    { /* a legend in the top right corner: what the amber square on a row means (left out when a message would run into it) */
+        const char *key = ui_text("Takes effect on next start");
+        float ls = 22 * s, lw = text_w(key, ls), sq = 14 * s, lx0 = px + pw - 32 * s - lw - sq - 10 * s;
+        const char *msg = have_toast ? t : banner;
+        if (!msg[0] || px + 300 * s + text_w(msg, 24 * s) + 24 * s < lx0)
+        {
+            ovl_rect(lx0, py + 40 * s, sq, sq, AMBER);
+            ovl_text(lx0 + sq + 10 * s, py + 36 * s, ls, GREY, key);
+        }
+    }
+    /* the pages: tabs across the top, between the L and R buttons that switch them */
+    float tab_y = py + 92 * s, tab_h = 56 * s, icon = 56 * s;
+    float lx = px + 32 * s, rx_icon = px + pw - 32 * s - icon;
+    float tabs_x = lx + icon + 16 * s, tab_w = (rx_icon - 16 * s - tabs_x) / PAGES;
+    button_icon(lx, tab_y + 4 * s, icon, tab_h - 8 * s, s, HIT_PREV, "L");
+    button_icon(rx_icon, tab_y + 4 * s, icon, tab_h - 8 * s, s, HIT_NEXT, "R");
+    for (int i = 0; i < PAGES; i++)
+    {
+        int on = page == i || (SUB_PAGE(page) && i == P_PADS);
+        float x = tabs_x + (float)i * tab_w;
+        const Hit *t = hit_add(x, tab_y, tab_w, tab_h, HIT_PAGE, i, 0);
+        if (on)
+        {
+            ovl_rect(x + 2 * s, tab_y, tab_w - 4 * s, tab_h, OVL_RGBA(55, 62, 90, 255));
+            ovl_rect(x + 2 * s, tab_y + tab_h - 4 * s, tab_w - 4 * s, 4 * s, ACCENT);
+        }
+        else if (hit_at(NULL) == t)
+            ovl_rect(x + 2 * s, tab_y, tab_w - 4 * s, tab_h, OVL_RGBA(40, 45, 62, 255));
+        char name[32];
+        snprintf(name, sizeof name, "%d %s", i + 1, ui_text(PAGE_NAMES[i]));
+        ovl_text(x + (tab_w - text_w(name, 30 * s)) / 2, tab_y + 12 * s, 30 * s, on ? WHITE : GREY, name);
+    }
+    ovl_rect(px + 20 * s, tab_y + tab_h + 10 * s, pw - 40 * s, 2 * s, OVL_RGBA(60, 66, 90, 255));
+    /* the rows */
+    float rx = px + 32 * s, ry = tab_y + tab_h + 34 * s, rw = pw - 64 * s, rh = 50 * s, size = 29 * s;
+    float help_y = py + ph - 150 * s;
+    /* under the rows: Restart game and Quit game, on every page (the cursor goes there past the last row) */
+    float fb_w = 220 * s, fb_h = 46 * s, fb_y = py + ph - 62 * s, quit_x = px + pw - 32 * s - fb_w, restart_x = quit_x - 16 * s - fb_w;
+    foot_button(restart_x, fb_y, fb_w, fb_h, s, HIT_RESTART, at_foot() && foot == 1, "Restart game");
+    foot_button(quit_x, fb_y, fb_w, fb_h, s, HIT_QUIT, at_foot() && foot == 2, "Quit game");
+    float avail = help_y - 16 * s - ry;
+    /* (how many rows fit from row a: a section's name is slimmer than a row) */
+#define FIT_FROM(a, out)                                                      do                                                                        {                                                                             float used_ = 0;                                                          (out) = 0;                                                                for (int q_ = (a); q_ < nrows; q_++)                                      {                                                                             used_ += rows[q_].id == R_HEADER ? (q_ == 0 ? rh * 1.1f : rh * 1.7f) : rh;                       if (used_ > avail + 0.01f)                                                    break;                                                                (out)++;                                                              }                                                                     } while (0)
+    int fit;
+    int *t0 = &top[page];
+    if (*t0 < 0 || *t0 >= (nrows ? nrows : 1))
+        *t0 = 0;
+    FIT_FROM(*t0, fit);
+    if (fit < 1)
+        fit = 1;
+    if (wheel_free_page == page && wheel_free_sel != sel[page])
+        wheel_free_page = -1; /* (the cursor moved: the view follows it again) */
+    int free_view = wheel_free_page == page && wheel_free_sel == sel[page]; /* the wheel scrolled; the cursor has not moved since */
+    if (!free_view && sel[page] < *t0)
+        *t0 = sel[page];
+    while (!free_view && sel[page] >= *t0 + fit && *t0 < nrows - 1)
+    {
+        (*t0)++;
+        FIT_FROM(*t0, fit);
+        if (fit < 1)
+            fit = 1;
+    }
+    while (*t0 > 0)
+    { /* not further down than the last row at the bottom of the view */
+        int f2;
+        FIT_FROM(*t0 - 1, f2);
+        if (*t0 - 1 + f2 < nrows)
+            break;
+        (*t0)--;
+    }
+    FIT_FROM(*t0, fit);
+    if (fit < 1)
+        fit = 1;
+    view_fit = fit;
+    { /* the cursor cannot go onto a row that cannot be chosen: when only such rows are above the view, show the top of the page */
+        int above = 0;
+        for (int k = 0; k < *t0; k++)
+            above |= rows[k].kind != K_INFO;
+        if (!free_view && !above && sel[page] < fit)
+            *t0 = 0;
+    }
+    float vx = rx + rw * 0.40f, ycur = ry;
+    for (int i = *t0; i < nrows && i < *t0 + fit; i++)
+    {
+        const Row *r = &rows[i];
+        float y = ycur;
+        ycur += r->id == R_HEADER ? (i == 0 ? rh * 1.1f : rh * 1.7f) : rh; /* (a section's name: space above it, but not at the top of the page) */
+        int on = i == sel[page] && !at_foot();
+        int pick = r->kind != K_INFO; /* a row that cannot be chosen is dimmed, with a line where the two kinds meet */
+        float lx = rx + 16 * s;
+        if (r->id == R_SPACER)
+        { /* an empty row, a line across its middle: the rows that can be chosen meet those that cannot */
+            ovl_rect(rx, y - 6 * s + (rh - 4 * s) / 2 - s, rw, 2 * s, OVL_RGBA(95, 103, 138, 255));
+            continue;
+        }
+        if (r->id == R_HEADER)
+        { /* a section's name: larger, with space above it (not at the top of the page) */
+            ovl_text(lx, y + (i == 0 ? 0 : 25 * s), 34 * s, OVL_RGBA(215, 220, 235, 255), r->label);
+            continue;
+        }
+        if (!on) /* a hairline under the row, in place of stripes: the eye follows a row from the label to its value */
+            ovl_rect(rx + 8 * s, floorf(y - 6 * s + rh - 3 * s), rw - 16 * s, s < 1 ? 1 : floorf(s), OVL_RGBA(40, 46, 66, 255));
+        if (on)
+        { /* the row under the cursor: a rectangle round it, the row itself left as it is */
+            /* whole pixels: a line on a fraction of a pixel is 2 pixels thick here and 3 there */
+            float bx = floorf(rx + 0.5f), by = floorf(y - 6 * s + 0.5f), bw = floorf(rx + rw + 0.5f) - bx, bh = floorf(y - 6 * s + rh - 4 * s + 0.5f) - by;
+            ovl_rect(bx, by, bw, bh, OVL_RGBA(225, 60, 60, 150)); /* the whole row filled with the menu's red (the bars' colour), translucent */
+            ovl_rect(bx, by, floorf(6 * s + 0.5f), bh, ACCENT);   /* and a solid bar at its left edge */
+        }
+        ovl_text(lx, y, size, !pick ? DIM : WHITE, r->label);
+        char v[480];
+        if (r->kind == K_CHOICE && on)
+            snprintf(v, sizeof v, "< %s >", (r->kind == K_TEXT || r->id == R_NET_NAME || r->id == R_NET_STATUS || r->id == R_MOD_CODE ? r->value : ui_text(r->value)));
+        else
+            snprintf(v, sizeof v, "%s", (r->kind == K_TEXT || r->id == R_NET_NAME || r->id == R_NET_STATUS || r->id == R_MOD_CODE ? r->value : ui_text(r->value)));
+        /* the right edge: a note in words; otherwise nothing for "now" (most rows) and a small amber square for "next start"
+         * (the help line says so in words) */
+        const char *tag = r->note[0] ? r->note : "";
+        float tag_size = 22 * s, tag_w = tag[0] ? text_w(tag, tag_size) : r->when == W_RESTART ? 14 * s : 0;
+        int room = (int)((rx + rw - 24 * s - tag_w - vx) / (size / 2)) - 1;
+        if (room > 0 && ui_text_columns(v) > room)
+        {
+            v[ui_prefix_bytes(v, room > 3 ? room - 3 : 0)] = 0;
+            strcat(v, "...");
+        }
+        Hit *t = hit_add(rx, y - 6 * s, rw, rh, HIT_ROW, r->id, 0);
+        snprintf(t->label, sizeof t->label, "%s", r->label);
+        t->value_x = vx;
+        t->value_mid = vx + text_w(v, size) / 2; /* (a choice: its left half steps back, the rest forward) */
+        ovl_text(vx, y, size, r->warn ? ACCENT : r->kind == K_INFO ? GREY
+                                             : on                  ? WHITE
+                                                                   : OVL_RGBA(200, 205, 220, 255),
+                 v);
+        if (tag[0])
+            ovl_text(rx + rw - 16 * s - tag_w, y + 5 * s, tag_size, on ? OVL_RGBA(255, 225, 225, 255) : DIM, tag);
+        else if (r->when == W_RESTART)
+            ovl_rect(rx + rw - 16 * s - tag_w, y + 8 * s, 14 * s, 14 * s, on ? OVL_RGBA(255, 225, 225, 255) : AMBER);
+    }
+    if (nrows > fit)
+    { /* a scroll bar at the right, outside the rows: the track the height of the visible rows, the thumb how much of the page shows and where */
+        float tx = rx + rw + 12 * s, tw = 8 * s, ty = ry - 6 * s, th = (float)fit * rh - 4 * s;
+        float thumb = th * (float)fit / (float)nrows;
+        if (thumb < 30 * s)
+            thumb = 30 * s;
+        float at = ty + (th - thumb) * (float)*t0 / (float)(nrows - fit);
+        ovl_rect(tx, ty, tw, th, OVL_RGBA(27, 31, 45, 255));
+        ovl_rect(tx, at, tw, thumb, OVL_RGBA(110, 118, 150, 255));
+    }
+    /* the selected row's help, and the keys */
+    ovl_rect(px + 20 * s, help_y - 8 * s, pw - 40 * s, 2 * s, OVL_RGBA(60, 66, 90, 255));
+    const char *help = at_foot() ? (foot == 1 ? "Starts the game again (for the settings with an amber square). A match in progress is lost."
+                                               : "Closes the game. A match in progress is lost.")
+                       : sel[page] < nrows ? rows[sel[page]].help : NULL;
+    if (help)
+    {
+        char wrapped[1800], full[1700];
+        if (!at_foot() && sel[page] < nrows && rows[sel[page]].when == W_RESTART && !rows[sel[page]].note[0])
+        { /* (the amber square at the row's right edge, in words) */
+            snprintf(full, sizeof full, "%s %s", help, ui_text("Takes effect when the game starts again."));
+            help = full;
+        }
+        wrap(help, (int)((pw - 80 * s) / (13 * s)), wrapped, sizeof wrapped);
+        ovl_text(px + 36 * s, help_y + 4 * s, 26 * s, OVL_RGBA(200, 210, 230, 255), wrapped);
+    }
+    ovl_text(px + 36 * s, py + ph - 44 * s, 22 * s, DIM, ui_text(
+             page == P_REMAP    ? "Up/Down: choose   A/Enter: press a new control   Y/Delete: default   B/Backspace: back   Esc: close"
+             : page == P_KEYS   ? "Up/Down: choose   A/Enter: press a new key   Y/Delete: default   B/Backspace: back   Esc: close"
+             : page == P_INPUTS ? "The numbers update live   B/Backspace: back   Esc: close"
+             : page == P_ASSIGN ? "A on a controller: its player (not on Back)   B/Backspace or A on Back: done   Esc: close"
+             : page == P_STICKS || page == P_RUMBLE || page == P_CUSTOM || page == P_CTRLS ? "Up/Down: choose   Left/Right: change   A/Enter: select   B/Backspace: back   Esc: close"
+                                : "Up/Down: choose   Left/Right: change   A/Enter: select   L/R, Q/E or Tab: page   B/Esc: close"));
+#endif
+    /* on top: a question, the text being typed, or a control being waited for */
+    if (confirm)
+    {
+        float bw = 820 * s;
+        const char *q = confirm == R_RESTART        ? "Start the game again?"
+                        : confirm == R_QUIT         ? "Quit the game?"
+                        : confirm == R_REMAP_RESET  ? "Reset buttons to defaults?"
+                        : confirm == R_STICKS_RESET ? "Reset sticks to defaults?"
+                        : confirm == R_RUMBLE_RESET ? "Reset rumble to defaults?"
+                        : confirm == R_KEYS_RESET   ? "Reset keyboard keys to defaults?"
+                                                    : "Reset controller to defaults?";
+        const char *q2 = confirm == R_RESTART || confirm == R_QUIT ? "A match in progress is lost."
+                         : confirm == R_REMAP_RESET  ? "Every button of this controller goes back to its default control."
+                         : confirm == R_STICKS_RESET ? "Dead zone and stick taunts (and a GameCube adapter's scaling) go back to the defaults."
+                         : confirm == R_RUMBLE_RESET ? "Rumble goes back on, at this controller's default strength."
+                         : confirm == R_KEYS_RESET   ? "Every keyboard key goes back to its default."
+                                                     : "This controller's face buttons, buttons, sticks, rumble, D-pad and triggers go back to the defaults.";
+#ifdef __PROSPERO__
+        ps5_settings_confirm(ui_text(q), ui_text(q2));
+#else
+        float want = text_w(q2, 26 * s) + 72 * s; /* (as wide as the line, or the picture, then wrapped) */
+        if (want > bw)
+            bw = want < w - 40 * s ? want : w - 40 * s;
+        char wrapped2[400];
+        wrap(q2, (int)((bw - 72 * s) / (13 * s)), wrapped2, sizeof wrapped2);
+        int lines2 = 1;
+        for (const char *c = wrapped2; *c; c++)
+            lines2 += *c == '\n';
+        float extra = (float)(lines2 - 1) * 30 * s, bh = 200 * s + extra, bx = (w - bw) / 2, by = (h - bh) / 2;
+        modal_box(w, h, bx, by, bw, bh, s);
+        ovl_text(bx + 36 * s, by + 34 * s, 34 * s, WHITE, ui_text(q));
+        ovl_text(bx + 36 * s, by + 84 * s, 26 * s, GREY, wrapped2);
+        mouse_button(bx + 24 * s, by + 128 * s + extra, text_w("A / Enter: yes", 26 * s) + 24 * s, 50 * s, 26 * s, s, HIT_YES, AMBER, "A / Enter: yes");
+        mouse_button(bx + 300 * s, by + 128 * s + extra, text_w("B / Esc: no", 26 * s) + 24 * s, 50 * s, 26 * s, s, HIT_NO, AMBER, "B / Esc: no");
+#endif
+    }
+    else if (editing)
+    {
+        float bw = 900 * s, bh = 600 * s, bx = (w - bw) / 2, by = (h - bh) / 2, cs = 56 * s;
+        modal_box(w, h, bx, by, bw, bh, s);
+        ovl_text(bx + 36 * s, by + 28 * s, 30 * s, GREY, editing == R_OSK ? osk_title : ui_text(editing == R_NET_NAME ? "Your name"
+                                                                                    : editing == R_NET_CODE   ? (net.mode == NET_HOST ? "Room name" : "Lobby code")
+                                                                                                              : "Server (host:port)"));
+        char t[80];
+        snprintf(t, sizeof t, "%s_", edit_buf);
+        ovl_rect(bx + 30 * s, by + 72 * s, bw - 60 * s, 56 * s, OVL_RGBA(16, 18, 26, 255));
+        ovl_text(bx + 44 * s, by + 82 * s, 34 * s, WHITE, t);
+        float gx = bx + (bw - GRID_COLS * cs) / 2, gy = by + 160 * s;
+        for (int r = 0; r < GRID_ROWS; r++)
+            for (int c = 0; c < grid_cols(r); c++)
+            {
+                char cell[16];
+                float cx = gx + c * cs, cw = cs - 6 * s;
+                if (r < GRID_ROWS - 1)
+                    snprintf(cell, sizeof cell, "%c", GRID[r][c]);
+                else if (c == 0)
+                    snprintf(cell, sizeof cell, ":");
+                else
+                {
+                    snprintf(cell, sizeof cell, "%s", ui_text(GRID_KEYS[c - 1]));
+                    cx = gx + cs + (c - 1) * 2.75f * cs;
+                    cw = 2.75f * cs - 6 * s;
+                }
+                int on = r == grid_r && c == grid_c;
+                hit_add(cx, gy + r * cs, cw + 6 * s, cs, HIT_GRID, r, c);
+                ovl_rect(cx, gy + r * cs, cw, cs - 6 * s, on ? OVL_RGBA(225, 60, 60, 255) : OVL_RGBA(40, 45, 62, 255));
+                ovl_text(cx + (cw - text_w(cell, 30 * s)) / 2, gy + r * cs + 10 * s, 30 * s, WHITE, cell);
+            }
+        ovl_text(bx + 36 * s, by + bh - 52 * s, 22 * s, DIM, ui_text("Type, then Enter (Esc: cancel). Pad: A types, B deletes, + done, L cancels."));
+    }
+    else if (capture_key >= 0)
+    {
+        float bw = 900 * s, bh = 200 * s, bx = (w - bw) / 2, by = (h - bh) / 2;
+        modal_box(w, h, bx, by, bw, bh, s);
+        char t[480];
+        snprintf(t, sizeof t, ui_text("Press the key for %s"), pad_key_label(capture_key));
+        ovl_text(bx + 36 * s, by + 34 * s, 34 * s, WHITE, t);
+        ovl_text(bx + 36 * s, by + 84 * s, 26 * s, GREY, ui_text("a letter, digit, arrow, Enter, Space, Shift, Ctrl, Alt, Tab or the number pad"));
+        ULONGLONG now = GetTickCount64();
+        snprintf(t, sizeof t, ui_text("Esc: cancel   (%d s)"), capture_until > now ? (int)((capture_until - now + 999) / 1000) : 0);
+        ovl_text(bx + 36 * s, by + 140 * s, 26 * s, AMBER, t);
+    }
+    else if (capture_button >= 0)
+    {
+        float bw = 900 * s, bh = 200 * s, bx = (w - bw) / 2, by = (h - bh) / 2;
+        modal_box(w, h, bx, by, bw, bh, s);
+        char t[480];
+        PadInfo *pad = pad_slot >= 0 ? &pads[pad_slot] : NULL;
+        snprintf(t, sizeof t, ui_text("Press the control for %s"), pad_button_name(capture_button));
+        ovl_text(bx + 36 * s, by + 34 * s, 34 * s, WHITE, t);
+        snprintf(t, sizeof t, "on %.60s", pad ? pad->name : "the controller");
+        ovl_text(bx + 36 * s, by + 84 * s, 26 * s, GREY, t);
+        ULONGLONG now = GetTickCount64();
+        snprintf(t, sizeof t, ui_text("Esc: cancel   (%d s)"), capture_until > now ? (int)((capture_until - now + 999) / 1000) : 0);
+        ovl_text(bx + 36 * s, by + 140 * s, 26 * s, AMBER, t);
+    }
+}
+
+/* (hle_applet.c, on the game's thread) the game's software keyboard on the menu's text grid, the last frame
+ * shown again under it while the game waits. title: the header (or ""), guide: the title when there is no
+ * header, initial: the text it starts with (UTF-8), min_len / max_len in characters. 1 typed
+ * (out, UTF-8), 0 cancelled, -1 not here (the renderer can't show a frame again: the caller uses its dialog). */
+int gfx_present_again(void); /* (the renderer) the last frame once more, with the overlay and the menu */
+int menu_osk_run(const char *title, const char *guide, const char *initial, int min_len, int max_len, char *out, size_t cap)
+{
+    if (!gfx_present_again())
+        return -1;
+    snprintf(osk_title, sizeof osk_title, "%s", title && *title ? title : guide && *guide ? guide : "Enter text");
+    snprintf(osk_text, sizeof osk_text, "%s", initial ? initial : "");
+    osk_max = max_len > 0 && max_len < (int)sizeof osk_text / 4 ? max_len : (int)sizeof osk_text / 4 - 1;
+    osk_min = min_len > 0 && min_len <= osk_max ? min_len : 0;
+    osk_scripted = 0;
+    InterlockedExchange(&osk_state, 1);
+    while (osk_state == 1 || osk_state == 2)
+    {
+        gfx_present_again();
+        Sleep(16);
+    }
+    int ok = osk_state == 3;
+    if (ok)
+        snprintf(out, cap, "%s", osk_text);
+    InterlockedExchange(&osk_state, 0);
+    return ok;
+}

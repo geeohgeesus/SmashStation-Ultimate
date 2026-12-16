@@ -1,0 +1,21 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.md text eol=lf
+*.svg text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.ico binary
+tools/source_version.txt export-subst
+
+# Keep console compiler header bytes stable in all checkouts.
+runtime/guest_address.h -text
+runtime/guest_info.h -text
+third_party/stb/LICENSE.txt -text
+*.warm binary
+*.groups binary
+*.dds binary
+*.ttf binary
+*.png binary
