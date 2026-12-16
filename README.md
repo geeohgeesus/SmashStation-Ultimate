@@ -109,7 +109,7 @@ Choose **Online** on the game’s main menu. SSU uses the same OpenSmash account
 
 ## Mods
 
-The **Nintendo eShop shopping bag** on the game’s main menu opens the **GameBanana mod browser**. You can also open **Settings → Mods**. Both routes use the same library.
+Select the **GameBanana** shopping bag beside **Online** on the main menu. It replaces the Nintendo eShop shortcut and opens a grid of mod previews. **Settings → Mods** opens the same library.
 
 1. Browse the picture grid or press **Triangle** to search. **L1 / R1** changes pages. Select a mod with **Circle** to preview it and choose a download.
 2. SSU checks the download, unpacks compatible files and adds the mod to **Installed**. New downloads start **off**.
@@ -118,7 +118,7 @@ The **Nintendo eShop shopping bag** on the game’s main menu opens the **GameBa
 
 **Installed** counts downloads. **On** counts mods selected for the next launch. **Running now** shows what the current game has loaded. Leave **ARCropolis code patches** on **Auto** for extra costume slots when playing with mods.
 
-SSU supports compatible ZIP and 7z resource mods, including costumes, portraits and effects. When a mixed package offers **Costume only**, that installs the compatible appearance without its custom code. Mods that require a Switch plugin, a new fighter runtime or a custom moveset may be unavailable or incomplete. Check each author’s slot and dependency notes.
+SSU supports compatible resource mods in ZIP, 7z and single-file RAR archives, including costumes, portraits and effects. When a mixed package offers **Costume only**, that installs the compatible appearance without its custom code. Mods that require a Switch plugin, a new fighter runtime or a custom moveset may be unavailable or incomplete. Check each author’s slot and dependency notes.
 
 ## Performance and known issues
 
@@ -127,7 +127,7 @@ These results cover development builds on a base PS5 running firmware 13.60.
 | Area | PS5 testing |
 | --- | --- |
 | Local play | Two DualSense controllers worked together. Eight-fighter matches with CPU opponents also ran. |
-| Frame rate | The target is 60 fps. Large fights, interactive stages and first-time effects can cause dips and stutter. |
+| Frame rate | SSU targets 60 fps. On Big Battlefield, active gameplay averaged 60 fps in a 1v1, 59.9 with four fighters and 48.1 with eight. These are single local matches with CPU opponents. Large fights, interactive stages and first-time effects can still stutter. |
 | Loading | Large modules can appear idle during the build. Custom costumes and mod file checks can also pause the game briefly. |
 | Graphics | Some stages and effects can appear late. A costume-specific projectile tint can still show part of the original effect. |
 | Online | Sign-in, arena discovery, joining a room and a private match were tested. Service availability depends on OpenSmash. |
@@ -166,6 +166,7 @@ SSU adds the on-console compiler and resume path, PS5 display and audio integrat
 | [@mihawk-99](https://github.com/mihawk-99), BlackBearReloaded and the Mesa contributors | [PS5 Vulkan](https://github.com/mihawk-99/PS5_Vulkan), [PS5 Mesa](https://github.com/mihawk-99/PS5_Mesa), native application startup and [controller support](tools/ps5/launcher/PS5-Controller-MIT.txt). |
 | John Törnblom and the [PS5 SDK](https://github.com/ps5-payload-dev/sdk) and [PacBrew](https://github.com/ps5-payload-dev/pacbrew-repo) contributors | The PS5 development environment and platform libraries behind the kit. |
 | VoidWhisper and [@drakmor](https://github.com/drakmor) | ShadowMount and [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) provide Home registration and folder mounting. |
+| [libarchive contributors](https://github.com/libarchive/libarchive), including Tim Kientzle, Andres Mejia and Grzegorz Antoniak | RAR and RAR5 archive readers used by the PS5 mod installer. The source version and checksum are [pinned in the build](tools/ps5/launcher/rar_build.py). |
 | [ARCropolis](https://github.com/Raytwo/ARCropolis) contributors and [@TRLLZR](https://github.com/TRLLZR) | The Smash mod ecosystem and conventions supported by OpenSmash. [OpenSmash Mod Manager](https://github.com/TRLLZR/OpenSmash-Mod-Manager) inspired features in the upstream mod tools. |
 
 Additional thanks to the [LLVM](https://llvm.org/), [CPython](https://github.com/python/cpython), [Khronos](https://github.com/KhronosGroup/glslang), [FFmpeg](https://ffmpeg.org/), [WebM](https://www.webmproject.org/), [Opus](https://opus-codec.org/), [7-Zip](https://www.7-zip.org/), [zlib](https://zlib.net/), [Zstandard](https://github.com/facebook/zstd), [stb](https://github.com/nothings/stb) and [Pillow](https://github.com/python-pillow/Pillow) contributors, the Anton authors and the teams behind the [open replacement fonts](third_party/fonts_open/README.md).

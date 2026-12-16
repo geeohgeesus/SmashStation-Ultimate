@@ -204,6 +204,9 @@ void ps5_frame_profile_sample(enum Ps5FrameThread role, uint64_t command_ns) {
 void ps5_frame_profile_report(uint64_t frames) {
     if (!__atomic_load_n(&frame_profile_on, __ATOMIC_ACQUIRE)) return;
     ps5_vk_profile_report();
+    extern unsigned long long ssu_index_lookups(void) __attribute__((weak));
+    if (ssu_index_lookups)
+        fprintf(stderr, "[ps5-perf] Local frame lookups %llu\n", ssu_index_lookups());
     static uint64_t last_frames, last_cpu[PS5_FRAME_THREADS], last_command_ns;
     static int started;
     uint64_t count = frames - last_frames;

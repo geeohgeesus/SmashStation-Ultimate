@@ -147,8 +147,13 @@ def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
             info = resource_info(image, native)
             report(f"Player opened data.arc from the selected backup and update ({info['size']} bytes)")
             if with_mods:
-                from service_mods import mount
+                from service_mods import gamebanana_menu, mount
                 with mount(image) as selected:
+                    try:
+                        if not os.path.isfile('/data/opensmash/original-menu-text.enabled'):
+                            selected = gamebanana_menu(selected, native)
+                    except (Exception, SystemExit) as error:
+                        report("Keeping original menu text (%s)" % type(error).__name__)
                     yield selected
             else:
                 yield image

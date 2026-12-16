@@ -40,6 +40,7 @@ int ps5_authenticated(void);
 int ps5_service_open(const char *page, int index);
 int ps5_service_active(void);
 int ps5_mod_dialog(void);
+int ps5_settings_mod(void);
 int ps5_mod_pump(int (*present_again)(void));
 int ps5_service_view(Ps5ServiceView *out);
 void ps5_service_input(int buttons);

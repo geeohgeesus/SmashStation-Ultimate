@@ -26,7 +26,8 @@ static int serve(const char *page, int arg) {
     }
     if (!strcmp(page, "browse")) {
         Ps5ServiceView wait = {.kind=MOD_WAIT}, current;
-        assert(ps5_mod_dialog() && ps5_mod_choose(&wait)==0);
+        assert(ps5_settings_mod() && !ps5_mod_dialog());
+        assert(ps5_mod_choose(&wait)==0);
         ps5_mod_progress(512,1024);
         assert(ps5_service_view(&current) && current.completed==512 && current.total==1024);
         assert(ps5_mod_choose(&wait)==0);
@@ -42,6 +43,7 @@ static int serve(const char *page, int arg) {
         return 1;
     }
     assert(!strcmp(page, "mods"));
+    assert(ps5_mod_dialog() && !ps5_settings_mod());
     const char *rows[] = {"One", "Two"};
     int at = 0;
     int button = ps5_service_choose("Mods", rows, 2, "Choose", &at);
@@ -150,6 +152,7 @@ int main(void) {
     assert(!ps5_mod_dialog() && ps5_mod_pump(redraw)==0);
     assert(ps5_service_open("browse",0));
     wait_for(MOD_CATALOG);
+    assert(ps5_mod_pump(redraw)==0);
     tap(PS5_RIGHT); tap(PS5_RIGHT); tap(PS5_DOWN); tap(PS5_SEARCH);
     wait_for(MOD_KEYBOARD);
     tap(PS5_ACCEPT); tap(PS5_SEARCH); tap(PS5_ACCEPT); tap(PS5_LIBRARY);
@@ -159,5 +162,6 @@ int main(void) {
     wait_for(MOD_LIBRARY);
     tap(PS5_NEXT);
     settle();
+    assert(!ps5_settings_mod() && !ps5_mod_dialog());
     return 0;
 }

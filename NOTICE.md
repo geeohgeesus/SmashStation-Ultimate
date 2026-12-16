@@ -2,6 +2,10 @@
 
 [← README](README.md)
 
+## PS5 mod archive support
+
+The GameBanana installer uses the RAR and RAR5 readers from [libarchive 3.8.11](https://github.com/libarchive/libarchive/releases/tag/v3.8.11). The PS5 package includes the upstream distribution license and the individual reader and dependency notices in `licenses/libarchive.txt`. The [build helper](tools/ps5/launcher/rar_build.py) identifies the source archive and the compiled files.
+
 ## OpenSmash-Ultimate's own source
 
 OpenSmash-Ultimate is licensed under the GNU General Public License, version 3 or (at your option) any later version: **GPL-3.0-or-later**. [`LICENSE`](LICENSE) holds the license text. This covers both projects it brings together:

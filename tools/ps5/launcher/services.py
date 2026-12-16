@@ -303,9 +303,12 @@ def mod_files(item, card):
     mod = public_json(API + "%d/ProfilePage" % card[0])
     if int(mod["_aGame"]["_idRow"]) != 6498 or int(mod.get("_idRow", card[0])) != card[0]:
         raise ValueError("This submission does not match the selected mod.")
-    files = [f for f in (mod.get("_aFiles") or []) if str(f.get("_sFile", "")).lower().endswith((".zip", ".7z"))]
+    files = [f for f in (mod.get("_aFiles") or []) if str(f.get("_sFile", "")).lower().endswith((".zip", ".7z", ".rar"))]
     if not files:
-        browser(NOTICE, rows=["Back"], message="No downloadable ZIP or 7z file is available.")
+        types = sorted({os.path.splitext(str(f.get("_sFile", "")))[1].lower()[:10]
+                        for f in mod.get("_aFiles") or []} - {""})
+        reason = "Unsupported file type " + ", ".join(types[:3]) if types else "No files hosted on GameBanana."
+        browser(NOTICE, rows=["Back"], message=reason + " Choose ZIP, 7z or RAR.")
         return
     page, cursor = 1, 0
     pages = (len(files)+4)//5

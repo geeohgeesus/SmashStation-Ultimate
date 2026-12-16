@@ -72,10 +72,52 @@ def archive_path(name, *, inspect_plugins=False):
     return parts
 
 
+def _rar_plan(native, path):
+    # The native reader never writes a filename supplied by an archive.
+    # Verify the entire manifest before opening even one destination.
+    manifest = []
+    def scan(name, size):
+        manifest.append((len(manifest), name, size))
+    native.rar_visit(path, scan)
+    return manifest
+
+
+def _rar_extract(native, path, folder, members, planned, progress):
+    allowed = dict(planned)
+    cursor = done = 0
+    dest = None
+    def visit(name, size):
+        nonlocal cursor, done, dest
+        if dest is not None:
+            dest.close()
+            dest = None
+        if cursor >= len(members) or members[cursor] != (cursor, name, size):
+            raise ValueError("The RAR directory changed during installation.")
+        parts = allowed.get(cursor)
+        cursor += 1
+        if parts is None:
+            return None
+        if progress and done % max(1, len(planned)//100) == 0:
+            progress("Unpacking mod", done, len(planned))
+        done += 1
+        target = os.path.join(folder, *parts)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        dest = open(target, "xb")
+        return dest
+    try:
+        native.rar_visit(path, visit)
+        if cursor != len(members) or done != len(planned):
+            raise ValueError("Incomplete RAR archive.")
+    finally:
+        if dest is not None:
+            dest.close()
+
+
 def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=None):
     import zipfile
     import _opensmash_io as native
     import mod_compat
+    rar = False
     info_out = {}
     with ExitStack() as stack:
         if zipfile.is_zipfile(path):
@@ -89,12 +131,17 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
                     shutil.copyfileobj(source, dest, 256 * 1024)
         else:
             with open(path, "rb") as f:
-                if f.read(6) != b"7z\xbc\xaf\x27\x1c":
-                    raise ValueError("Choose a ZIP or 7z file")
-            archive = native.mod_7z(path)
-            members = native.mod_members(archive)
-            def extract(m, target):
-                native.unpack_member(archive, m, target)
+                magic = f.read(8)
+            rar = magic.startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00"))
+            if rar:
+                members = _rar_plan(native, path)
+            elif magic.startswith(b"7z\xbc\xaf\x27\x1c"):
+                archive = native.mod_7z(path)
+                members = native.mod_members(archive)
+                def extract(m, target):
+                    native.unpack_member(archive, m, target)
+            else:
+                raise ValueError("Choose a ZIP, 7z or RAR file.")
         planned, names, total, plugins = [], set(), 0, 0
         if len(members) > 16000:
             raise ValueError("Too many files in this mod.")
@@ -124,13 +171,16 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
                 if not confirm_costume(slots):
                     return None
                 info_out = {"costume_only": True, "slots": slots}
-        step = max(1, len(planned)//100)
-        for index, (m, parts) in enumerate(planned):
-            if progress and index % step == 0:
-                progress("Unpacking mod", index, len(planned))
-            target = os.path.join(folder, *parts)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            extract(m, target)
+        if rar:
+            _rar_extract(native, path, folder, members, planned, progress)
+        else:
+            step = max(1, len(planned)//100)
+            for index, (m, parts) in enumerate(planned):
+                if progress and index % step == 0:
+                    progress("Unpacking mod", index, len(planned))
+                target = os.path.join(folder, *parts)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                extract(m, target)
         if progress:
             progress("Checking resource folders")
     return info_out
@@ -213,6 +263,97 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         return key
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _menu_frame(frame, length):
+    """Keep the resource length exact using empty blocks inside one Zstd frame."""
+    # The game streams exactly one frame. A trailing skippable frame leaves
+    # unconsumed bytes and prevents completion on the console.
+    gap = length - len(frame)
+    if gap < 0 or gap in (1, 2, 5) or frame[:4] != b"\x28\xb5\x2f\xfd" or len(frame) < 6:
+        return None
+    descriptor = frame[4]
+    single = bool(descriptor & 32)
+    header = 5 + int(not single) + (0, 1, 2, 4)[descriptor & 3]
+    header += (int(single), 2, 4, 8)[descriptor >> 6]
+    rle = gap % 3
+    raw = (gap - 4*rle) // 3
+    return frame[:header] + bytes(3*raw) + b"\x02\0\0\0"*rle + frame[header:]
+
+
+class MenuTextImage:
+    """Apply small read-only menu text replacements to the selected filesystem."""
+    def __init__(self, image, patches):
+        self.image, self.size = image, image.size
+        self.patches = sorted(patches)
+        self.start = self.patches[0][0]
+        self.end = self.patches[-1][0] + len(self.patches[-1][1])
+
+    def read(self, offset, size):
+        data = self.image.read(offset, size)
+        stop = offset + len(data)
+        if offset >= self.end or stop <= self.start:
+            return data
+        for pos, patch in self.patches:
+            lo, hi = max(offset, pos), min(stop, pos + len(patch))
+            if lo < hi:
+                data = data[:lo-offset] + patch[lo-pos:hi-pos] + data[hi-offset:]
+        return data
+
+
+def gamebanana_menu(image, native):
+    """Read only the player's table and two menu strings. Keep original offsets."""
+    import arc
+    import msbt
+
+    class Menu(arc.Arc):
+        first = None
+        def _data(self, index):
+            if self.first is None:
+                self.first = index
+            return super()._data(index)
+
+    root = arc.data_arc_offset(image)
+    directory = Menu(lambda at, n: image.read(root + at, n))
+    if not directory.locate("ui/message/msg_menu.msbt"):
+        return image
+    patches = {}
+    for region in range(directory.regions):
+        entry = directory._data(directory.first + region)
+        if not entry:
+            continue
+        at, length, size, flags = entry
+        if at in patches or not (0 < size <= 2*MIB and 0 < length <= 2*MIB):
+            continue
+        buf = image.read(root + at, length)
+        raw = native.zstd_decompress(buf) if flags & 3 else buf
+        if len(raw) != size or not raw.startswith(b"MsgStdBn"):
+            continue
+        msg = msbt.Msbt(raw)
+        text = raw
+        for label in ("mnu_top_tip_eshop", "mnu_top_help_eshop"):
+            if label not in msg.labels:
+                continue
+            old = msg.texts[msg.labels[label]]
+            value = "GameBanana"
+            if label == "mnu_top_help_eshop" and "downloadable".encode("utf-16-le") in old:
+                value = "Browse and install GameBanana mods."
+            new = value.encode("utf-16-le") + b"\0\0"
+            if len(new) <= len(old) and text.count(old) == 1:
+                text = text.replace(old, new.ljust(len(old), b"\0"), 1)
+        if raw == text:
+            continue
+        if flags & 3:
+            frame = native.zstd_compress(text, True, 15)
+            frame = _menu_frame(frame, length)
+            if frame is None:
+                continue
+        else:
+            frame = text
+        if len(frame) == length:
+            patches[at] = frame
+    native.log("GameBanana menu label prepared in %d languages" % len(patches))
+    return MenuTextImage(image, [(root + at, data) for at, data in patches.items()]) if patches else image
 
 
 class ModImage:

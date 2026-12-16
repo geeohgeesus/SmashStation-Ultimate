@@ -64,6 +64,56 @@ class PlayerServices(unittest.TestCase):
                      "enabled": [], "generation": ""}
         mods.save(self.book)
 
+    def test_rar_uses_validated_paths_and_detects_a_changed_manifest(self):
+        for signature in (b"Rar!\x1a\x07\0", b"Rar!\x1a\x07\x01\0"):
+            archive = self.root / "download"
+            archive.write_bytes(signature + bytes(32))
+            folder = self.root / ("version%d" % len(signature))
+            def entries(path, visit):
+                out = visit("pack\\fighter\\model.bin", 3)
+                if out is not None:
+                    out.write(b"abc")
+            self.native.rar_visit.side_effect = entries
+            self.assertEqual(mods.unpack(archive, folder), {})
+            self.assertEqual((folder / "pack/fighter/model.bin").read_bytes(), b"abc")
+            self.native.rar_visit.side_effect = lambda path, visit: visit("../unsafe", 1)
+            with self.assertRaisesRegex(ValueError, "Invalid mod archive path"):
+                mods.unpack(archive, folder)
+            self.assertFalse((self.root / "unsafe").exists())
+            choices = iter(["normal", "new"])
+            self.native.rar_visit.side_effect = lambda path, visit: visit(next(choices), 3)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                mods.unpack(archive, folder)
+            self.assertFalse((folder / "new").exists())
+
+    def test_gamebanana_reads_do_not_change_neighboring_bytes(self):
+        source = bytes(range(32))
+        img = SimpleNamespace(size=32, read=lambda pos, length: source[pos:pos+length])
+        wrapped = mods.MenuTextImage(img, [(23, b"abc"), (3, b"DEF")])
+        expected = source[:3] + b"DEF" + source[6:23] + b"abc" + source[26:]
+        for pos in range(32):
+            for length in (0, 1, 3, 8, 32):
+                self.assertEqual(wrapped.read(pos, length), expected[pos:pos+length])
+
+    def test_gamebanana_frame_consumes_exactly_one_stream(self):
+        try:
+            import zstandard as zstd
+        except ImportError:
+            self.skipTest("zstandard unavailable")
+        text = b"Menu text" * 5000
+        for write_size in (False, True):
+            compressed = zstd.ZstdCompressor(write_content_size=write_size).compress(text)
+            for gap in [0, 1, 2, 3, 4, 5, 6, 7, 8, 55, 1000]:
+                frame = mods._menu_frame(compressed, len(compressed) + gap)
+                if gap in (1, 2, 5):
+                    self.assertIsNone(frame)
+                    continue
+                self.assertEqual(len(frame), len(compressed) + gap)
+                dec = zstd.ZstdDecompressor().decompressobj()
+                self.assertEqual(dec.decompress(frame), text)
+                self.assertTrue(dec.eof)
+                self.assertFalse(dec.unused_data)
+
     def test_patches_change_without_spawning_or_enabling_a_mod(self):
         with patch("subprocess.Popen", side_effect=AssertionError("desktop helper")):
             self.assertEqual(mods.snapshot(), (-1, [("Sample", False, False)]))

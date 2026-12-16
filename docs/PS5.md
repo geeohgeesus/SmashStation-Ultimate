@@ -8,7 +8,8 @@ Use an x86-64 Linux system or WSL2 with a Linux filesystem and Python 3.12. The 
 
 1. Check out [BRPS64](https://github.com/geeohgeesus/BRPS64) beside this repository. Follow its [build guide](https://github.com/geeohgeesus/BRPS64/blob/main/BUILD-ON-WSL.md) to prepare the [PS5 kit](https://github.com/Cloudiny/dkb-ps5-recomp/releases/tag/ps5-kit-v1), patched CPython 3.12.8 source and the staged console SDK. Stop once `.deps/console-sdk` is ready. SSU uses BRPS64's library loader and toolchain.
 2. Check the [compiler dependency manifest](https://github.com/geeohgeesus/BRPS64/blob/main/config/console-sdk.json). The target SDK provides `native-compile-link.o` (Clang and LLD 21.1.8), `libpython3.12.a`, the glslang libraries and their headers. The release build used prepared target libraries. A full rebuild of LLVM from pristine sources has not been tested here.
-3. From the SSU repository root, prepare the host environment. On Ubuntu, install the packages below in addition to the BRPS64 prerequisites.
+3. The launcher build fetches [libarchive 3.8.11](https://github.com/libarchive/libarchive/releases/tag/v3.8.11) and checks its SHA-256 before building the two RAR readers. To build offline, put the original `libarchive-3.8.11.tar.xz` in `~/.cache/ssu-sources/` or set `SSU_SOURCE_CACHE` to the directory containing that archive.
+4. From the SSU repository root, prepare the host environment. On Ubuntu, install the packages below in addition to the BRPS64 prerequisites.
 
 ```sh
 sudo apt-get install python3.12-venv clang build-essential fonts-dejavu-core

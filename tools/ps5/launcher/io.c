@@ -305,13 +305,13 @@ static PyObject *sort_mod_hashes(PyObject *self, PyObject *arg) {
 
 static PyObject *compress_mod(PyObject *self, PyObject *args) {
     Py_buffer data;
-    int game = 0;
-    if (!PyArg_ParseTuple(args, "y*|p", &data, &game)) return NULL;
+    int game = 0, level = 1;
+    if (!PyArg_ParseTuple(args, "y*|pi", &data, &game, &level)) return NULL;
     size_t cap = ZSTD_compressBound((size_t)data.len);
     PyObject *result = PyBytes_FromStringAndSize(NULL, cap);
     ZSTD_CCtx *c = result ? ZSTD_createCCtx() : NULL;
     if (!c) { Py_XDECREF(result); PyBuffer_Release(&data); return PyErr_NoMemory(); }
-    size_t n = ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, 1);
+    size_t n = ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, level);
     if (game && !ZSTD_isError(n)) {
         n = ZSTD_CCtx_setParameter(c, ZSTD_c_windowLog, 21);
         if (!ZSTD_isError(n)) n = ZSTD_CCtx_setParameter(c, ZSTD_c_contentSizeFlag, 0);
@@ -387,6 +387,7 @@ static PyObject *local_skins(PyObject *self, PyObject *arg) {
     return PyBool_FromLong(ps5_publish_skins(pairs,count));
 }
 #endif
+PyObject *smash_rar_visit(PyObject *, PyObject *);
 PyObject *smash_mod_7z(PyObject *, PyObject *);
 PyObject *smash_mod_members(PyObject *, PyObject *);
 PyObject *smash_unpack_member(PyObject *, PyObject *);
@@ -419,6 +420,7 @@ static PyMethodDef functions[] = {
     {"choose",smash_choose,METH_VARARGS,NULL}, {"http",smash_get_json,METH_VARARGS,NULL},
     {"zstd_compress",compress_mod,METH_VARARGS,NULL}, {"zstd_decompress",decompress_mod,METH_VARARGS,NULL},
     {"sort_hashes",sort_mod_hashes,METH_O,NULL},
+    {"rar_visit",smash_rar_visit,METH_VARARGS,NULL},
     {"mod_7z",smash_mod_7z,METH_VARARGS,NULL}, {"mod_members",smash_mod_members,METH_O,NULL},
     {"unpack_member",smash_unpack_member,METH_VARARGS,NULL},
     {"account_post",smash_post_account,METH_VARARGS,NULL}, {"download",smash_download,METH_VARARGS,NULL},

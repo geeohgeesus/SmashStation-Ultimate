@@ -13,7 +13,7 @@ static char page[32];
 static int argument, answer, armed, last_buttons;
 static ULONGLONG repeat_at;
 static volatile LONG active, authenticated;
-enum { SERVICE_OTHER = 1, SERVICE_MOD_DIALOG = 2 };
+enum { SERVICE_OTHER = 1, SERVICE_MOD_DIALOG = 2, SERVICE_SETTINGS_MOD = 3 };
 void menu_toast(const char *);
 
 void ps5_services_bind(Ps5Service fn, int signed_in) {
@@ -23,6 +23,7 @@ void ps5_services_bind(Ps5Service fn, int signed_in) {
 
 int ps5_authenticated(void) { return __atomic_load_n(&authenticated, __ATOMIC_ACQUIRE) != 0; }
 int ps5_service_active(void) { return __atomic_load_n(&active, __ATOMIC_ACQUIRE) != 0; }
+int ps5_settings_mod(void) { return __atomic_load_n(&active, __ATOMIC_ACQUIRE) == SERVICE_SETTINGS_MOD; }
 int ps5_mod_dialog(void) { return __atomic_load_n(&active, __ATOMIC_ACQUIRE) == SERVICE_MOD_DIALOG; }
 
 /* Run only on the guest caller, never the renderer or the service worker.
@@ -85,7 +86,8 @@ int ps5_service_open(const char *name, int index) {
     label(view.hint, sizeof view.hint, "Opening...");
     int modal = !strcmp(page, "mods") || !strcmp(page, "browse") ||
                 !strcmp(page, "library") || !strcmp(page, "toggle");
-    InterlockedExchange(&active, modal ? SERVICE_MOD_DIALOG : SERVICE_OTHER);
+    InterlockedExchange(&active, !modal ? SERVICE_OTHER :
+                        !strcmp(page, "mods") ? SERVICE_MOD_DIALOG : SERVICE_SETTINGS_MOD);
     ReleaseSRWLockExclusive(&lock);
     fprintf(stderr, "[ps5] opening service %s\n", name);
     HANDLE t = CreateThread(NULL, 4u << 20, service_thread, NULL, 0, NULL);

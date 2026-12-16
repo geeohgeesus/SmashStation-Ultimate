@@ -208,6 +208,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
                  work/"map-all.o", "-o", work/"map.o"])
         objects += [work/"map.o", work/"ssu-functions.o"]
         compile_sources.append(HERE/"launcher/console_game.c")
+        compile_sources.append(HERE/"launcher/frame_index.c")
         compile_sources.append(HERE/"launcher/compile_pool.c")
         compile_sources.append(HERE/"launcher/fighter_pool.c")
         graphics_libs.append(title/"opensmash-player.a")
@@ -227,6 +228,12 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
         checked([*cflags, "-DPy_BUILD_CORE_MODULE", "-DZ_PREFIX", "-Dz_errmsg=opensmash_zlib_errmsg",
                  "-DUSE_ZLIB_CRC32", "-I",source/"Include/internal","-c",f,"-o",obj])
         objects.append(obj)
+    from launcher.rar_build import readers, write_notices
+    rar, reader_objects = readers(work, compiler(kit_root), zlib)
+    objects.extend(reader_objects)
+    rar_obj = work/"mod_rar.o"
+    checked([*cflags, "-I", rar, "-c", HERE/"launcher/mod_rar.c", "-o", rar_obj])
+    objects.append(rar_obj)
     for f in sorted(seven_zip.glob("*.c")):
         obj = work/("7zip-" + f.stem + ".o")
         checked([*cflags, "-DZ7_EXTRACT_ONLY", "-c", f, "-o", obj])
@@ -243,6 +250,9 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
              "-L",sdk_lib,"-L",kit/"link/native","-T",HERE/"launcher/app.ld","--version-script",kit/"link/radv-platform-local.map",
              "--version-script",kit/"link/native/app-symbols.map",
              *platform_flags,"--wrap=pathconf",
+             *(["--wrap=__unw_add_dynamic_eh_frame_section",
+                "--wrap=_ZN9libunwind12UnwindCursorINS_17LocalAddressSpaceENS_16Registers_x86_64EE23getInfoFromDwarfSectionEmRKNS_18UnwindInfoSectionsEj",
+                "--wrap=_ZN9libunwind13DwarfFDECacheINS_17LocalAddressSpaceEE7findFDEEmm"] if console_runtime else []),
              "-o",elf,kit/"obj/app_crt.o",*objects,"--start-group",
              sdk/"lib/libpython3.12.a",*compile_libs,*graphics_libs,sdk_lib/"libc++.a",
              sdk_lib/"libc++abi.a",sdk_lib/"libunwind.a",kit/"lib/libzstd.a",kit/"lib/libavutil.a",
@@ -268,6 +278,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     checked([native,"self","--inspect","--file",title/"eboot.bin"])
     licenses = title/"licenses"
     licenses.mkdir(exist_ok=True)
+    write_notices(rar, licenses/"libarchive.txt")
     (licenses/"HACL-SHA1.txt").unlink(missing_ok=True)
     for src,name in [(ROOT/"LICENSE","GPL-3.0.txt"),(source/"LICENSE","CPython.txt"),(expat/"COPYING","Expat.txt"),(kit/"NOTICE.md","PS5-kit.md"),
                      (ROOT/"NOTICE.md","OpenSmash.md"),(ROOT/"OpenSmash.Launcher/Assets/Anton-OFL.txt","Anton-OFL.txt"),
