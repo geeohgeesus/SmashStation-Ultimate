@@ -217,7 +217,7 @@ PyObject *smash_download(PyObject *self, PyObject *args) {
     int ok;
     uint8_t hash[16];
     Py_BEGIN_ALLOW_THREADS
-    ok = smash_http_get(url, (size_t)limit, save_chunk, &d, &r);
+    ok = smash_http_download(url, d.limit, save_chunk, &d, &r);
     if (fclose(d.file) && ok) { r.step = "save download"; r.error = errno; ok = 0; }
 #ifdef OPENSMASH_GAME_PLAYER
     /* A redirect starts the next hop at zero. Error bodies are not stored,
@@ -227,7 +227,14 @@ PyObject *smash_download(PyObject *self, PyObject *args) {
     Hacl_Hash_MD5_digest(d.hash, hash);
     Hacl_Hash_MD5_free(d.hash);
     Py_END_ALLOW_THREADS
-    if (!ok) return http_error(&r);
+    if (!ok) {
+        opensmash_log("Mod download: %s failed (0x%x), %zu of %zu bytes",
+                      r.step, (unsigned)r.error, r.received, d.limit);
+        if ((unsigned)r.error == 0x80431068u && !strcmp(r.step, "read"))
+            return PyErr_Format(PyExc_TimeoutError, "Download timed out at %u%%. Select the file to retry.",
+                                (unsigned)(100ULL * r.received / d.limit));
+        return http_error(&r);
+    }
     return Py_BuildValue("(isny#)", r.status, r.location, (Py_ssize_t)r.received, hash, (Py_ssize_t)16);
 }
 

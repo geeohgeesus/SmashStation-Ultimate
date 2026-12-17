@@ -78,8 +78,11 @@ static void read_location(int request, SmashHttpResult *r) {
     }
 }
 
+enum BodySize { SIZE_LIMIT, EXACT_ARCHIVE_SIZE };
+
 static int request_url(const char *url, const char *key, const char *bearer, const char *body,
-                       size_t limit, SmashHttpWriter write, void *target, SmashHttpResult *r) {
+                       size_t limit, enum BodySize mode, SmashHttpWriter write, void *target,
+                       SmashHttpResult *r) {
     memset(r, 0, sizeof(*r));
     if (!ready(r)) return 0;
     int connection = -1, request = -1, ok = 0;
@@ -96,7 +99,7 @@ static int request_url(const char *url, const char *key, const char *bearer, con
     if ((r->error = sceHttpSetAutoRedirect(tpl, 0)) < 0) goto done;
     sceHttpSetResolveTimeOut(tpl, 4000000);
     sceHttpSetConnectTimeOut(tpl, 7000000);
-    sceHttpSetRecvTimeOut(tpl, 12000000);
+    sceHttpSetRecvTimeOut(tpl, mode == EXACT_ARCHIVE_SIZE ? 30000000 : 12000000);
     r->step = "connection";
     connection = sceHttpCreateConnectionWithURL(tpl, url, 0);
     if ((r->error = connection) < 0) goto done;
@@ -132,6 +135,9 @@ static int request_url(const char *url, const char *key, const char *bearer, con
             r->step = "store response";
             if (!write(target, buffer, (size_t)n)) goto done;
             r->received += (size_t)n;
+            /* GameBanana supplies an exact byte count and checksum. A final
+             * read can time out on an open connection after the last byte. */
+            if (mode == EXACT_ARCHIVE_SIZE && r->status == 200 && r->received == limit) break;
         }
     }
     ok = 1;
@@ -145,7 +151,12 @@ done:
 }
 
 int smash_http_get(const char *url, size_t limit, SmashHttpWriter write, void *target, SmashHttpResult *r) {
-    return request_url(url, NULL, NULL, NULL, limit, write, target, r);
+    return request_url(url, NULL, NULL, NULL, limit, SIZE_LIMIT, write, target, r);
+}
+
+int smash_http_download(const char *url, size_t expected, SmashHttpWriter write, void *target,
+                        SmashHttpResult *r) {
+    return request_url(url, NULL, NULL, NULL, expected, EXACT_ARCHIVE_SIZE, write, target, r);
 }
 
 int smash_account_post(const char *path, const char *key, const char *bearer,
@@ -156,5 +167,5 @@ int smash_account_post(const char *path, const char *key, const char *bearer,
     }
     char url[256];
     snprintf(url, sizeof(url), "https://gnufjvqwynxmudpgrded.supabase.co%s", path);
-    return request_url(url, key, bearer, body, limit, write, target, r);
+    return request_url(url, key, bearer, body, limit, SIZE_LIMIT, write, target, r);
 }

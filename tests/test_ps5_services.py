@@ -23,6 +23,14 @@ import service_mods as mods
 @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64"
                      and shutil.which("clang"), "Linux x64 clang required for the pthread harness")
 class NativeServices(unittest.TestCase):
+    def test_http_download_completion(self):
+        with tempfile.TemporaryDirectory() as out:
+            exe = Path(out) / "ps5downloadtest"
+            subprocess.run(["clang", "-std=gnu11", "-pthread", "-Itools/ps5/launcher",
+                            "tools/ps5/launcher/online_http.c", "tools/dev/ps5downloadtest.c",
+                            "-o", exe], cwd=PS5.parents[1], check=True, timeout=90)
+            subprocess.run([exe], check=True, timeout=15)
+
     def test_local_skin_snapshots(self):
         self.run_native("live_skins", "ps5liveskinstest")
 
@@ -295,6 +303,46 @@ class PlayerServices(unittest.TestCase):
         self.assertEqual(len(mods.state()["installed"]), 2)
         path = self.root / "files" / key / "000/fighter/sample/model/body/c01/test.nutexb"
         self.assertEqual(path.read_bytes(), b"test resource")
+
+    def test_download_timeout_allows_retry_from_file_list(self):
+        post = {"_idRow": 2, "_sName": "Retry costume"}
+        file = self.archive(["pack/ui/image.bntx"])
+        receive = self.native.download.side_effect
+
+        def download(url, path, size):
+            if self.native.download.call_count == 1:
+                Path(path).write_bytes(b"partial")
+                raise TimeoutError("Download timed out at 50%. Select the file to retry.")
+            return receive(url, path, size)
+
+        def choose(kind, *_):
+            if kind == s.NOTICE and self.native.download.call_count == 1:
+                self.assert_no_new_install()
+            return s.X, 0, ""
+
+        self.native.download.side_effect = download
+        s = self.s
+        s.public_json = Mock(return_value={"_aGame": {"_idRow": 6498}, "_aFiles": [file]})
+        self.native.mod_view.side_effect = choose
+        s.mod_files(post, (2, "Retry costume"))
+        views = [call.args for call in self.native.mod_view.call_args_list if call.args[0] != s.WAIT]
+        self.assertEqual([v[0] for v in views], [s.FILES, s.CONFIRM, s.NOTICE] * 2)
+        self.assertIn("50%", views[2][-1])
+        self.assertEqual(self.native.download.call_count, 2)
+        self.assertEqual(len(mods.state()["installed"]), 2)
+        self.assertFalse(list(self.root.glob(".install-*")))
+
+    def test_wrong_size_or_checksum_blocks_unpack(self):
+        post = {"_idRow": 2, "_sName": "Incomplete"}
+        file = self.archive(["pack/ui/image.bntx"])
+        for bad in ({"_sMd5Checksum": "0" * 32}, {"_nFilesize": file["_nFilesize"] + 1}):
+            with self.subTest(bad=bad), patch.object(mods, "unpack") as unpack:
+                self.native.download.side_effect = None
+                self.native.download.return_value = (200, "", file["_nFilesize"], bytes.fromhex(file["_sMd5Checksum"]))
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    mods.install(post, {**file, **bad})
+                unpack.assert_not_called()
+                self.assert_no_new_install()
 
     def test_invalid_archive_leaves_no_partial_install_and_keeps_first_mod(self):
         post = {"_idRow": 2, "_sName": "Bad archive"}

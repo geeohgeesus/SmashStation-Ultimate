@@ -333,6 +333,10 @@ def mod_files(item, card):
         try:
             key = service_mods.install(item, chosen, confirm_costume=confirm_costume, confirm_profile=confirm_profile,
                                        progress=_progress)
+        except TimeoutError as exc:
+            native.log("Timed out " + ref)
+            browser(NOTICE, rows=["Back"], message=str(exc))
+            continue
         except ValueError as exc:
             native.log("Rejected " + ref + " (%s)" % type(exc).__name__)
             browser(NOTICE, rows=["Back"], message=str(exc))
