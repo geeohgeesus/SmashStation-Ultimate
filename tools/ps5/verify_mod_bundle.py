@@ -65,6 +65,11 @@ with zipfile.ZipFile(data) as archive:
 print("TOML, XML, HTTPS URL, deflated ZIP OK")
 if "standalone" in table:
     import standalone, full_program, launch_setup, build_identity
+    if "skyline_player" in table:
+        import skyline_player, skyline_build, plugin_eh, skyline_deps, port_plugin
+        assert set(skyline_deps.DOWNLOADS) == set(skyline_build.RELEASES)
+        assert len(skyline_build.RELEASES) == 4 and build_identity.SKYLINE_ABI
+        assert mod_compat.plugin_build() == ("skyline_seed_data" in table)
     assert full_program.NAMES == standalone.MODULES
     assert len(standalone.STOCK_MODULES) == 98
     assert build_identity.CONSOLE_ABI and callable(launch_setup.console_player)

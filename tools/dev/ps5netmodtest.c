@@ -29,9 +29,20 @@ int main(int argc, char **argv) {
     for (int j = 0; j < n; ++j) printf("%02x", pc[j]);
     puts("");
 #ifndef SSU_REFERENCE
-    SsuNetMod roots[64];
+    SsuNetMod roots[64] = {0};
     assert(count <= 64);
-    for (int j = 0; j < count; ++j) roots[j] = (SsuNetMod){argv[3+2*j], argv[4+2*j]};
+    /* Read the launcher's streamed (root index, length, relative path) records.
+     * The PC side walks its own folders independently. */
+    for (int j = 0; j < count; ++j) roots[j].name = argv[4+2*j];
+    char line[1200];
+    while (fgets(line, sizeof line, stdin)) {
+        int j, start = 0;
+        unsigned long long bytes;
+        assert(sscanf(line, "%d %llu %n", &j, &bytes, &start) == 2);
+        assert(j >= 0 && j < count && start > 0);
+        line[strcspn(line, "\n")] = 0;
+        assert(ssu_net_mod_file(&roots[j], line + start, bytes));
+    }
     int ok = ssu_prepare_net_mods(roots, count, patches);
     if (!strcmp(argv[1], "invalid")) return ok ? 1 : 0;
     assert(ok);

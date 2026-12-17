@@ -4,7 +4,7 @@
 
 <h1 align="center">SmashStation Ultimate (SSU)</h1>
 
-<p align="center"><strong>V1.0.2</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
+<p align="center"><strong>V1.0.3</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
 
 SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Put your own game backup and 13.0.5 update in the app folder and open **SmashStation Ultimate** from Home. The PS5 builds the game, prepares the fighter roster and saves the result. After that, the same tile starts the game. The entire build runs on the console.
 
@@ -36,7 +36,7 @@ The download contains the PS5 app and build tools. You supply the game, update, 
 
 ## Install and play
 
-**Updating from 1.0.0 or 1.0.1?** Close SSU from PS5 Home, extract [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.2/PPSA96505.zip) and copy `eboot.bin`, `opensmash-player.a` and `sce_sys/param.json` into the same locations in your existing `PPSA96505` folder. Keep your game files and `/data/opensmash/` in place. SSU reuses a valid compiled game.
+**Updating from 1.0.0 through 1.0.2?** Close SSU from PS5 Home, extract [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.3/PPSA96505.zip) and copy `eboot.bin`, `opensmash-player.a` and `sce_sys/param.json` into the same locations in your existing `PPSA96505` folder. Keep your game files and `/data/opensmash/` in place. SSU reuses a valid compiled game.
 
 ### New installation
 
@@ -126,13 +126,29 @@ Select the **GameBanana** shopping bag beside **Online** on the main menu. It re
 1. Browse the picture grid or press **Triangle** to search. Select a mod with **Circle** to see its files. When a description is available, press **Square** to read it and **X** to return to your selected file.
 2. Choose a file and confirm. Press **X** during the download to cancel. A stalled transfer may take until the current network read returns. SSU removes the partial file. Completed downloads are checked, unpacked and added to **Installed** with the new mod switched **off**.
 3. From the grid, press **Square** to open **Installed**, select the mod and choose **Enable**. For a costume, select the fighter and color listed by the author. Slot `c00` is the first color, `c01` the second.
-4. If SSU says **Next launch**, finish the match, close the app from Home and reopen it. To undo the change, choose **Disable** in the same library. Mods marked **Enable for local play** use a PS5-specific rule.
+4. If SSU says **Next launch**, finish the match, close the app from Home and reopen it. To undo the change, choose **Disable** in the same library. Mods marked **Enable for local play** must be disabled before playing online.
 
 If a download stalls, SSU waits up to 30 seconds for more data. If it times out, note the percentage, dismiss the message and select the same file to retry. SSU checks the expected size and checksum before unpacking.
 
 **Installed** counts downloads. **On** counts mods selected for the next launch. **Running now** shows what the current game has loaded. Leave **ARCropolis code patches** on **Auto** for extra costume slots when playing with mods.
 
 SSU supports compatible resource mods in ZIP, 7z and single-file RAR archives, including costumes, portraits and effects. When a mixed package offers **Costume only**, that installs the compatible appearance without its custom code. Mods that require a Switch plugin, a new fighter runtime or a custom moveset may be unavailable or incomplete. Check each author’s slot and dependency notes.
+
+### Original plugins for local play
+
+Two specific downloads have been tested on PS5. Choose **Install original plugin** when prompted.
+
+| GameBanana mod | File to choose | What to expect |
+| --- | --- | --- |
+| [Ultimate Shadow the Hedgehog](https://gamebanana.com/mods/425829) | **Echo Fighter Version** (1181016) | Shadow gets his own selectable fighter portrait. The smaller Sonic c07 download changes Sonic’s eighth costume. |
+| [Blue Metal Luigi](https://gamebanana.com/mods/748285) | File 1911601 | The author's attack script can freeze opponents. Try Luigi’s second color first. |
+
+1. If you have an older costume-only or local-rule copy, disable it, close SSU from Home and reopen it before downloading the plugin version.
+2. SSU downloads the required support files from the original projects and checks their SHA-256 hashes. Choose **Enable** in **Installed**, close SSU and reopen it.
+3. Allow time for the PS5 to build the plugin version. It reuses your stock fighter libraries and compiles the parts that need hooks separately. Your regular build stays available. If Shadow’s portrait is missing after the first launch, close and reopen SSU once more to apply the roster entries.
+4. To play online, disable the original plugins and restart SSU. Matching resource mods still work under the [online rules](#playing-with-the-same-mods).
+
+Other plugin versions and arbitrary Switch code are unsupported. A replacement stage uses its original tile. **Added stage slots** that require new stage database entries, including Granny’s House, do not appear in this release.
 
 ## Performance and known issues
 
@@ -169,6 +185,8 @@ Attach only the relevant, redacted excerpt. Remove player names, email addresses
 **Huge thanks to [@Denkishi](https://github.com/Denkishi), [@SNO2207](https://github.com/SNO2207) and the entire [OpenSmash-Ultimate team](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/graphs/contributors).** Their work on [ssbu-recomp](https://github.com/Denkishi/ssbu-recomp) and WindowSmash made this port possible. SSU builds on [OpenSmash-Ultimate v0.6.0](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/tree/c08daec2ac1f08edd6c269a596e217b4b369a790), including its ARM64 translator, runtime, graphics and audio systems, controller settings, mod support and online services.
 
 **Special thanks to [GameBanana](https://gamebanana.com/games/6498), its team and the mod creators.** GameBanana hosts the catalog, previews and downloads that make the in-game browser possible. The creators do the work behind every costume, effect and other submission. Their credits appear in the browser, and their downloads remain on GameBanana.
+
+Thanks to the authors of both mods and the teams behind [NRO Hook](https://github.com/ultimate-research/nro-hook-plugin), [One Slot Effects](https://gamebanana.com/mods/549058), [Smashline](https://github.com/HDR-Development/smashline) and [The CSK Collection](https://gamebanana.com/mods/499008). SSU uses OpenSmash’s native CSK registration for the character and layout entries.
 
 SSU adds the on-console compiler and resume path, PS5 display and audio integration, DualSense shortcuts, save-aware roster unlock, in-game account sign-in and the controller-driven GameBanana browser. The PS5 build also includes its own Home artwork, startup screen, settings layout and adjustments for loading custom costumes.
 

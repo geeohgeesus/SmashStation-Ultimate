@@ -55,6 +55,12 @@ python -m unittest \
   test_ps5_standalone test_gpu_hotpaths test_ps5_texture_samples
 ```
 
+## Local plugin builds
+
+The launcher embeds OpenSmash’s 13.0.5 hook and patch lists from `tools/skyline_seed/`. No downloaded plugins or game images belong in the package. The in-game installer verifies each supported archive and its original plugin. It retrieves the four pinned dependencies into `/data/opensmash/marketplace/skyline/plugins/` and checks the final modules again before compiling. Use the same download again to repair missing dependencies.
+
+The local plugin build lives under `/data/opensmash/console/13.0.5/player/skyline/`. OpenSmash registers the mod's character and layout through its native CSK API. The next launch applies those entries to the active mod set. The Switch CSK module stays in the verified link layout but its desktop file callbacks do not run. Plugin sessions stay local. The regular game remains available when the plugins are disabled.
+
 ## Console build and resume
 
 The first launch validates the supplied update, prepares three program images, translates and compiles the program and all 98 stock fighter and shared modules, then links the local player. SSU checks the saved files before writing the completion record. A later launch checks the build identity, roster count and output hashes before reusing that player.

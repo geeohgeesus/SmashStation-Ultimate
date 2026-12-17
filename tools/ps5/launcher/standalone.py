@@ -39,7 +39,8 @@ def cached_player(player, identity):
     try:
         with reader(os.path.join(player, "ssu-build.json")) as inp:
             record = json.loads(inp.read(16384))
-        return (record["identity"] == identity and record["roster"] == len(STOCK_MODULES) and
+        from cache_compat import stock_player_identity
+        return (stock_player_identity(record["identity"], identity) and record["roster"] == len(STOCK_MODULES) and
                 all(file_digest(os.path.join(player, name)) == record["files"][name] for name in OUTPUTS))
     except (OSError, ValueError, KeyError, TypeError):
         return False

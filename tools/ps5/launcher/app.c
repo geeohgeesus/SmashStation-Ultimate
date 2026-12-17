@@ -290,7 +290,12 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
 #ifndef SSU_PLAYER_DIR
 #define SSU_PLAYER_DIR "/data/opensmash/build/13.0.5/player"
 #endif
-            char *args[] = {"OpenSmash", SSU_PLAYER_DIR, "--status", "5",
+            char *player_dir = SSU_PLAYER_DIR;
+#ifdef SSU_CONSOLE_BUILD
+            extern int ssu_plugin_player(void);
+            if (ssu_plugin_player()) player_dir = SSU_PLAYER_DIR "/skyline/dump/modules";
+#endif
+            char *args[] = {"OpenSmash", player_dir, "--status", "5",
                             online_play ? "--online" : NULL, NULL};
             int rc = opensmash_player_main(online_play ? 5 : 4, args);
             opensmash_log("OpenSmash player returned %d", rc);

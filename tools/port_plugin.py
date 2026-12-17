@@ -16,7 +16,6 @@ Usage:
 A plugin builds an offset with `movz` and `movk` into one register (`mov w9, #0x5070; movk w9, #0x454,
 lsl #16`): each such chain whose value is in the map gets the new value's halves. A map entry no
 chain builds is an error (the plugin builds it some other way: look before trusting the port)."""
-import hashlib
 import os
 import struct
 import sys
@@ -89,6 +88,7 @@ def _text(data):
 
 
 def main():
+    import hashlib
     if len(sys.argv) != 4:
         raise SystemExit(__doc__)
     src, map_path, out = sys.argv[1:]

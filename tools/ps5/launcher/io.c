@@ -373,21 +373,55 @@ PyObject *smash_mod_image(PyObject *, PyObject *);
 #include "../../../runtime/ps5/live_skins.h"
 #include "../../../runtime/ps5/mod_rules.h"
 #include "../../../runtime/ps5/net_mods.h"
+static int scan_net_mod(PyObject *entry, PyObject *walk, SsuNetMod *mod) {
+    PyObject *root;
+    if (!PyArg_ParseTuple(entry, "Us", &root, &mod->name)) return 0;
+    PyObject *files = PyObject_CallOneArg(walk, root);
+    if (!files) return 0;
+    PyObject *it = PyObject_GetIter(files);
+    Py_DECREF(files);
+    if (!it) return 0;
+    PyObject *pair;
+    while ((pair = PyIter_Next(it))) {
+        const char *path;
+        long long size;
+        int valid = PyArg_ParseTuple(pair, "sL", &path, &size) && size >= 0 &&
+                    ssu_net_mod_file(mod, path, (uint64_t)size);
+        Py_DECREF(pair);
+        if (!valid) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "Invalid online mod file");
+            break;
+        }
+    }
+    Py_DECREF(it);
+    if (PyErr_Occurred()) return 0;
+    if (!mod->files) {
+        PyErr_Format(PyExc_ValueError, "No matching resources in %s", mod->name);
+        return 0;
+    }
+    return 1;
+}
+
 static PyObject *online_mods(PyObject *self, PyObject *args) {
-    PyObject *entries;
+    PyObject *entries, *walk;
     int patches;
-    if (!PyArg_ParseTuple(args, "O!i", &PyList_Type, &entries, &patches)) return NULL;
+    if (!PyArg_ParseTuple(args, "O!iO", &PyList_Type, &entries, &patches, &walk)) return NULL;
     Py_ssize_t n = PyList_GET_SIZE(entries);
     if (n > 4096) Py_RETURN_FALSE;
     SsuNetMod *roots = calloc((size_t)n + 1, sizeof *roots);
     if (!roots) return PyErr_NoMemory();
     for (Py_ssize_t i = 0; i < n; ++i) {
-        if (!PyArg_ParseTuple(PyList_GET_ITEM(entries, i), "ss", &roots[i].path, &roots[i].name)) {
+        if (!scan_net_mod(PyList_GET_ITEM(entries, i), walk, &roots[i])) {
             free(roots);
             return NULL;
         }
     }
     int ok = ssu_prepare_net_mods(roots, (int)n, patches);
+    if (ok) {
+        int files = 0;
+        for (Py_ssize_t i = 0; i < n; i++) files += roots[i].files;
+        opensmash_log("Online mod check verified %d folders, %d files", (int)n, files);
+    }
     free(roots);
     return PyBool_FromLong(ok);
 }

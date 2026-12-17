@@ -167,7 +167,7 @@ class PlayerServices(unittest.TestCase):
         self.s.read_private.return_value = "saved"
         mods.change_patches(1)
         self.assertEqual(self.s.home(4), "online")
-        self.native.online_mods.assert_called_once_with([], 1)
+        self.native.online_mods.assert_called_once_with([], 1, mods._net_files)
 
     def test_unverified_set_remains_local(self):
         self.s.read_private.return_value = "saved"
@@ -194,7 +194,7 @@ class PlayerServices(unittest.TestCase):
         self.assertEqual(self.s.home(4), "ready")
         self.native.online_mods.assert_called_once_with([
             (str(self.root / "files" / key / "000"), "Sky_ blue - Body"),
-            (str(self.root / "files" / key / "001"), "Sky_ blue - HUD")], -1)
+            (str(self.root / "files" / key / "001"), "Sky_ blue - HUD")], -1, mods._net_files)
         image = Mock()
         with patch.object(mods, "ModImage", return_value=image), mods.mount(None) as mounted:
             self.assertIs(mounted, image)
@@ -217,7 +217,7 @@ class PlayerServices(unittest.TestCase):
         mods.save(book)
         self.s.read_private.return_value = "saved"
         self.assertEqual(self.s.home(4), "online")
-        self.native.online_mods.assert_called_once_with([(str(self.root / "files" / key / "000"), "Sky_ blue")], 0)
+        self.native.online_mods.assert_called_once_with([(str(self.root / "files" / key / "000"), "Sky_ blue")], 0, mods._net_files)
         with patch.object(mods, "ModImage", return_value=Mock()), mods.mount(None):
             self.assertEqual(mods.snapshot()[1][-1], ("Sky: blue", True, True))
         mods.change_patches(1)

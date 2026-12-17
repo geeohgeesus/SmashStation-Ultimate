@@ -81,6 +81,21 @@ def frozen_modules(work, sdk, source, console=False):
                         f"FIGHTER_ABI = '{fighter_id.hexdigest()}'\n")
     modules["build_identity.py"] = identity
     if console:
+        modules["plugin_eh.py"] = ROOT/"tools"/"plugin_eh.py"
+        modules["port_plugin.py"] = ROOT/"tools"/"port_plugin.py"
+        for name in ("skyline_build", "skyline_player", "skyline_deps"):
+            modules[name+".py"] = HERE/"launcher"/(name+".py")
+        seed = os.environ.get("SSU_SKYLINE_SEED", ROOT/"tools"/"skyline_seed")
+        if seed:
+            from skyline import NATIVE_HOOKS
+            seed = Path(seed)
+            hooks = (seed/"hooks.txt").read_text(encoding="utf8").splitlines()
+            hooks += [line for line in NATIVE_HOOKS if line not in hooks]
+            patches = (seed/"patches.txt").read_bytes()
+            payload = work/"skyline_seed_data.py"
+            payload.write_text("HOOKS = %r\nPATCHES = %r\n" %
+                               (("\n".join(hooks)+"\n").encode(), patches))
+            modules["skyline_seed_data.py"] = payload
         for name in ("standalone", "full_program"):
             path = HERE / "launcher" / (name + ".py")
             modules[name + ".py"] = path
@@ -89,6 +104,10 @@ def frozen_modules(work, sdk, source, console=False):
         fighter_id.update((HERE / "launcher/compile_pool.c").read_bytes())
         with identity.open("a") as out:
             out.write(f"CONSOLE_ABI = '{fighter_id.hexdigest()}'\n")
+            plugin_id = fighter_id.copy()
+            for name in ("skyline_player", "skyline_build", "plugin_eh", "mod_compat"):
+                plugin_id.update(modules[name+".py"].read_bytes())
+            out.write(f"SKYLINE_ABI = '{plugin_id.hexdigest()}'\n")
     # Frozen modules also bootstrap the interpreter before any filesystem codec exists.
     blob, table = bytearray(), []
     for filename, path in sorted(modules.items()):
@@ -126,7 +145,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     (title/"sce_module").mkdir(exist_ok=True)
     meta = json.loads((kit/"title/sce_sys/param.json").read_text())
     meta.update(titleId=TITLE_ID, conceptId=TITLE_ID[4:], contentId=f"UP9000-{TITLE_ID}_00-OPENSMASHPS50001",
-                contentVersion="01.000.002")
+                contentVersion="01.000.003")
     meta["localizedParameters"] = {"defaultLanguage":"en-US","en-US":{"titleName":TITLE_NAME}}
     (title/"sce_sys/param.json").write_text(json.dumps(meta,indent=2)+"\n")
     shutil.copyfile(kit/"title/sce_module/libc.prx", title/"sce_module/libc.prx")

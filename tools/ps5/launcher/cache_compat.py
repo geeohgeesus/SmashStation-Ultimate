@@ -25,3 +25,13 @@ def compatible(stored, current):
     if current == stored:
         return True
     return current in PREVIOUS and stored in (PREVIOUS[current], FIRST_PARALLEL[current])
+
+
+def stock_player_identity(stored, current):
+    if stored == current:
+        return True
+    # This pair changes only the selection of an isolated, second library.
+    # Stock compiler, game, fighter and interface digests still have to match.
+    if not isinstance(current, dict) or current.get("console") != "4fc014286d252054097189f5e4203cefe8b0b2c15e4af72e7400c34f0316d07b":
+        return False
+    return stored == dict(current, console="216845ec6a09bc76c7fa98f103757e9d3e766e144c65720fd231b5e0dc750cca")

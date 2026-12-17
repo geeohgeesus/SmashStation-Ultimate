@@ -707,7 +707,8 @@ static Agent agent_of(u64 object, int kind) {
 }
 
 #ifdef __PROSPERO__
-#include "ps5/mod_rules.h"
+#include "ps5/skyline_order.h"
+int rt_ssu_plugin_linked(const char *name);
 
 /* Keep the script's timing, damage and hit boxes. Change only its elemental
  * tag on a temporary value. No downloaded code is mapped or called. */
@@ -784,7 +785,7 @@ static void ssu_push_value(Cpu *c) {
 }
 
 u64 ssu_mod_import(const char *module, const char *name, u64 original) {
-    if (!ssu_rule_module(module)) return original;
+    if (ssu_skyline_active() || !ssu_rule_module(module)) return original;
     if (!strcmp(name, "_ZN3lib8L2CAgent15clear_lua_stackEv")) {
         ssu_clear_original = rt_lookup(original);
         return ssu_clear_original ? rt_native(ssu_clear_value, "SSU clear costume effect") : original;
@@ -1918,7 +1919,11 @@ void skyline_load_plugins(Cpu *c) {
 #ifdef __PROSPERO__
     /* Configure the mounted data mods even without a desktop plugin list. */
     const char *set = ssu_resource_set();
-    if (set) {
+    if (!set) return;
+    const char *plugin_list[64];
+    int plugin_count = ssu_skyline_order(plugin_list, rt_ssu_plugin_linked);
+    if (!plugin_count) {
+        if (ssu_skyline_active()) rt_fatal("Incomplete SSU plugin table");
         char list_path[256];
         paramconfig_install(c);
         snprintf(list_path, sizeof list_path,
@@ -1933,7 +1938,7 @@ void skyline_load_plugins(Cpu *c) {
         }
         return;
     }
-#endif
+#else
     char path[1200], line[256];
     snprintf(path, sizeof path, "%s/../skyline/plugins.txt", rt_data_dir);
     FILE *f = fopen(path, "r");
@@ -1944,6 +1949,7 @@ void skyline_load_plugins(Cpu *c) {
         return;
     }
     if (!f) return;
+#endif
     const char *q = getenv("SSBU_SKYLINE_LOG");
     quiet = q && *q == '0';
     u64 saved[31];
@@ -1959,9 +1965,13 @@ void skyline_load_plugins(Cpu *c) {
     paramconfig_install(c);
     /* The real Smashline among the plugins (a standard plugin, tools/skyline.py): it hooks what the
      * native one would, so the native one stays out */
+#ifdef __PROSPERO__
+    int real_smashline = 1;
+#else
     int real_smashline = 0;
     while (fgets(line, sizeof line, f)) { line[strcspn(line, "\r\n#")] = 0; if (!strcmp(line, "smashline")) real_smashline = 1; }
     rewind(f);
+#endif
     if (real_smashline) LOG("the real Smashline is listed: the native one is left out");
     for (u32 k = 0; k < NFACTORIES && !real_smashline; k++) {
         factory_original[k] = rt_hook_function(MAIN_BASE + FACTORIES[k].offset, rt_native(factory_hooks[k], "smashline create_agent"));
@@ -1993,7 +2003,11 @@ void skyline_load_plugins(Cpu *c) {
     fighter_setup_original = rt_hook_function(MAIN_BASE + FIGHTER_SETUP, rt_native(fighter_setup, "csk fighter set-up"));
     note_hook_target(MAIN_BASE + FIGHTER_SETUP);   /* (called directly too: hookable from the next build on) */
     char prcxml_list[1100];
+#ifdef __PROSPERO__
+    snprintf(prcxml_list, sizeof prcxml_list, "/data/opensmash/marketplace/%s/dump/skyline/prcxml_redirects.txt", set);
+#else
     snprintf(prcxml_list, sizeof prcxml_list, "%s/../skyline/prcxml_redirects.txt", rt_data_dir);
+#endif
     load_prcxml_redirects(prcxml_list);
     ui_path_original = rt_hook_function(MAIN_BASE + UI_PATH, rt_native(ui_path, "csk portrait paths"));
     note_hook_target(MAIN_BASE + UI_PATH);
@@ -2002,7 +2016,26 @@ void skyline_load_plugins(Cpu *c) {
      * exports whatever the order */
     static char names[64][128];
     static u64 bases[64];
-    int count = 0, missing = 0;
+    int count = 0;
+#ifdef __PROSPERO__
+    for (int i = 0; i < plugin_count; i++) {
+        const char *name = plugin_list[i];
+        /* Keep the verified module in the cached player, but let OpenSmash's
+         * native CSK imports handle registration before the next overlay build.
+         * Loading the guest module publishes its exports even without main,
+         * shadowing the native writers. Its ARC hooks depend on the desktop
+         * file callback pass, which isn't available on this launch path. */
+        if (!strcmp(name, CSK_NAME)) {
+            LOG("PS5: using OpenSmash's native CSK character and layout registration");
+            continue;
+        }
+        u64 base = rt_load_nro_named(c, name);
+        if (!base || !rt_module_export(base, "main")) rt_fatal("Cannot start SSU plugin %s", name);
+        snprintf(names[count], sizeof names[count], "%s", name);
+        bases[count++] = base;
+    }
+#else
+    int missing = 0;
     while (fgets(line, sizeof line, f) && count < 64) {
         line[strcspn(line, "\r\n#")] = 0;
         if (!*line) continue;
@@ -2017,6 +2050,7 @@ void skyline_load_plugins(Cpu *c) {
         fflush(stderr);
         ExitProcess(1);
     }
+#endif
     if (count > 0) __atomic_store_n(&plugin_patches_on, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < count; i++) {
         u64 entry = rt_module_export(bases[i], "main");
@@ -2053,6 +2087,9 @@ void skyline_load_plugins(Cpu *c) {
             }
     if (file_callback_n) run_file_callbacks(c);
     csk_publish();   /* (a change means the mods need applying again: tools/skyline.py probe does) */
+#ifdef __PROSPERO__
+    LOG("PS5: %u CSK entries, %u redirects after plugin callbacks", (unsigned)csk_items, (unsigned)redirect_n);
+#endif
     csk_loaded = 1;
     if (getenv("SSBU_SKYLINE_PROBE")) {
         if (rt_symbol("arcrop_register_callback") && rt_module_export(rt_symbol("arcrop_register_callback") & ~0xFFFFFFull, "main"))

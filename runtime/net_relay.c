@@ -1885,6 +1885,21 @@ static int mod_file_hashed(const char *name) {
     }
     return 1;
 }
+/* The launcher and desktop walkers share the exact same filters and wire hash. */
+int ssu_net_mod_file(SsuNetMod *mod, const char *relative, uint64_t size) {
+    const char *leaf = strrchr(relative, '/');
+    leaf = leaf ? leaf + 1 : relative;
+    size_t n = strlen(relative);
+    char lower[1024];
+    if (!*leaf || n >= sizeof lower || *relative == '/') return 0;
+    if (!mod_file_hashed(leaf)) return 1;
+    for (size_t i = 0; i < n; i++) lower[i] = (char)tolower((unsigned char)relative[i]);
+    u8 le[8];
+    for (int k = 0; k < 8; k++) le[k] = (u8)(size >> (8 * k));
+    mod->sum += fnv64(fnv64(FNV0, lower, n), le, 8);
+    mod->files++;
+    return 1;
+}
 /* The sum over the files below dir (rel: their path in the mod, '/' between) of FNV-1a 64 of the path
  * in lower case, then of the size (8 bytes, little-endian): ssbu-recomp's tree_hash. */
 static u64 mod_tree_hash(const char *dir, const char *rel, int depth, int *files, int *ok) {
@@ -1925,12 +1940,11 @@ static u64 mod_tree_hash(const char *dir, const char *rel, int depth, int *files
             if (isdir) {
                 if (depth < 16) sum += mod_tree_hash(sub, r, depth + 1, files, ok);
                 else *ok = 0;
-            } else if (mod_file_hashed(nm)) {
-                u8 le[8];
-                for (char *s = r; *s; s++) *s = (char)tolower((unsigned char)*s);
-                for (int k = 0; k < 8; k++) le[k] = (u8)(size >> (8 * k));
-                sum += fnv64(fnv64(FNV0, r, strlen(r)), le, 8);
-                (*files)++;
+            } else {
+                SsuNetMod item = {0};
+                if (!ssu_net_mod_file(&item, r, size)) *ok = 0;
+                sum += item.sum;
+                *files += item.files;
             }
         }
 #ifdef _WIN32
@@ -2029,8 +2043,8 @@ static int mod_set_build(const SsuNetMod *roots, int count, int code) {
         int files = 0, ok = 1;
         const char *label = roots ? roots[i].name : names[i];
         if (!roots) snprintf(dir, sizeof dir, "%s/../../mods/%s", data, label);
-        u64 h = mod_tree_hash(roots ? roots[i].path : dir, "", 0, &files, &ok);
-        if (roots && (!ok || !files || !label[0])) { free(m); return 0; }
+        u64 h = roots ? roots[i].sum : mod_tree_hash(dir, "", 0, &files, &ok);
+        if (roots && (roots[i].files <= 0 || !label || !label[0])) { free(m); return 0; }
         size_t k = 0;
         for (const char *s = label; *s && k < MOD_NAME; s++) m[i].name[k++] = (u8)*s >= 0x20 && *s != ',' ? *s : ' ';
         m[i].name[k] = 0;

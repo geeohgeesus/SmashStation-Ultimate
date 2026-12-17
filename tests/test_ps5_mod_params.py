@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import errno
 
 PS5 = Path(__file__).resolve().parents[1] / "tools/ps5"
 sys.path[:0] = [str(PS5 / "launcher"), str(PS5.parent)]
@@ -37,6 +39,13 @@ class ModParams(unittest.TestCase):
         folder = self.pack("plain")
         self.assertEqual(self.prepare([folder]), 0)
         self.assertEqual(self.saved(), {"entries": []})
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "needs descriptor-based metadata")
+    def test_config_when_lstat_is_denied(self):
+        root = self.pack("first", 'kind = "luigi"\nslots = [-1]\n[[param_int]]\nparam = "jump_count"\nvalue = 3\n')
+        with patch("os.lstat", side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
+            self.assertEqual(self.prepare([root]), 1)
+        self.assertEqual(self.saved()["entries"][0][-1], 3)
 
     def test_stock_fighter_rows_match_upstream_and_keep_folder_order(self):
         first = self.pack("first", 'kind = "luigi"\nslots = [-1]\n\n[[param_float]]\nparam = "walk_speed_max"\nvalue = 1.5\n')

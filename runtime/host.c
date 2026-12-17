@@ -2016,6 +2016,14 @@ static const RtModule *nro_by_index(u32 k) {
 }
 
 #ifdef __PROSPERO__
+int rt_ssu_plugin_linked(const char *name) {
+    for (u32 i = 0; i < rt_nro_count; i++) {
+        const RtModule *mod = rt_nro_modules[i];
+        if (mod && mod->name && !strcmp(mod->name, name)) return 1;
+    }
+    return 0;
+}
+
 static void report_roster_bindings(void) {
     if (!getenv("SSBU_CSS_LOG")) return;
     u32 total = 0, missing = 0;

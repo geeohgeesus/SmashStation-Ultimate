@@ -129,7 +129,14 @@ def online():
     if not ACCOUNT:
         raise ValueError("Choose a local PS5 user to sign in.")
     if mode != "ready":
-        notice("Local play", "A PS5-only rule or an unverified mod is active. Disable it in Mods and reopen SSU. Check launch.log for details.")
+        import service_mods
+        book = service_mods.state()
+        limited = [e.get("title", "Mod") for k, e in book["installed"].items()
+                   if k in book["enabled"] and (e.get("skyline") or e.get("profile"))]
+        if limited:
+            notice("Local play", f"{limited[0][:48]} requires local play. Disable local mods and reopen SSU.")
+        else:
+            notice("Local play", "SSU could not verify the current mod selection. Reopen SSU and check launch.log.")
         return False
     saved = read_private("session")
     if saved:
@@ -270,6 +277,14 @@ def _size(file):
     return ("%.1f MB" % (size/(1 << 20))) if size >= 1 << 20 else ("%d KB" % ((size+1023)//1024))
 
 
+def _file_label(file):
+    # An author may publish both a skin and an Echo fighter in the same post.
+    # Keep their per-download description visible before the filename truncates.
+    description = " ".join(str(file.get("_sDescription") or "").split())
+    label = (description[:48] + "  /  ") if description else ""
+    return _size(file) + "   " + label + file["_sFile"]
+
+
 def _progress(stage, done=0, total=0):
     # MOD_WAIT returns immediately. Keep per-file calls bounded for large packs.
     unit = "folders" if stage == "Writing changed folders" else "files"
@@ -357,6 +372,15 @@ def mod_files(item, card):
         return True
 
     def confirm_profile(profile):
+        if profile in ("thevisitorluigiiceball", "ultimate_shadow"):
+            label = "Original Freeze Ball" if profile == "thevisitorluigiiceball" else "Shadow Echo Fighter"
+            result = browser(CONFIRM, "compatible", cards=[card], cursor=1,
+                             rows=["Install original plugin", "Cancel"],
+                             message=label + ". Local play only. Downloads support files and builds on next launch.")
+            if result[:2] != (X, 0):
+                return False
+            browser(WAIT, cards=[card], message="Checking original plugin")
+            return True
         if profile != "ice_ball_c01":
             raise ValueError("This mod version needs a newer player.")
         result = browser(CONFIRM, "compatible", cards=[card],
@@ -382,7 +406,7 @@ def mod_files(item, card):
     pages = (len(files)+4)//5
     while True:
         part = files[(page-1)*5:page*5]
-        names = [_size(f) + "   " + f["_sFile"] for f in part]
+        names = [_file_label(f) for f in part]
         press, cursor, _ = browser(FILES, page=page, pages=pages, cursor=cursor, cards=[card], rows=names,
                                    message=description[:260])
         if press == BACK:
@@ -396,7 +420,7 @@ def mod_files(item, card):
             continue
         chosen = part[cursor]
         press, answer, _ = browser(CONFIRM, cards=[card], rows=["Install  " + _size(chosen), "Cancel"],
-                                   message=chosen["_sFile"])
+                                   message=_file_label(chosen) if chosen.get("_sDescription") else chosen["_sFile"])
         if press != X or answer != 0:
             continue
         browser(WAIT, "download", message="Downloading mod")
@@ -421,7 +445,8 @@ def mod_files(item, card):
         entry = service_mods.state()["installed"][key]
         limited = entry.get("costume_only")
         native.log("Installed " + ref + (" as costume only" if limited else " " + entry.get("profile", "")))
-        browser(NOTICE, rows=["Back"], message="Costume only. Enable it in Installed." if limited else
+        browser(NOTICE, rows=["Back"], message="Local plugin installed. Enable it in Installed and restart SSU." if entry.get("skyline") else
+                "Costume only. Enable it in Installed." if limited else
                 "Installed. Enable it in Installed. Online players must run matching mods.")
         return
 
@@ -500,12 +525,16 @@ def toggle(key, card=None):
     book = service_mods.state()
     entry = book["installed"][key]
     active = key in book["enabled"]
-    action = "Disable" if active else ("Enable for local play" if entry.get("profile") else "Enable")
+    action = "Disable" if active else ("Enable for local play" if entry.get("profile") or entry.get("skyline") else "Enable")
     details = entry["file"]
-    if entry.get("costume_only"):
+    if entry.get("skyline"):
+        details = "Original plugin. Local play test. Restart SSU after changing this mod."
+    elif entry.get("costume_only"):
         details = "Costume only. No moveset or extra fighter. " + ", ".join(entry["slots"][:3])
     elif entry.get("profile") == "ice_ball_c01":
-        details = "Local Freeze Ball rule and ice tint for costume 2 only."
+        from mod_compat import plugin_build
+        details = ("Older copy. Disable, restart SSU and download again for the original plugin."
+                   if plugin_build() else "Local Freeze Ball rule and ice tint for costume 2 only.")
     if card is not None:
         if browser(MANAGE, cards=[card], rows=[action, "Back"], message=details)[:2] != (X, 0):
             return

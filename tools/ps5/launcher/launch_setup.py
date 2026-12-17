@@ -189,6 +189,17 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
         if full:
             import standalone
             if standalone.build(archive, root, selected, keys, native, folder):
+                import skyline_player
+                try:
+                    skyline_player.prepare(archive, root, selected, keys, native, folder)
+                except (Exception, SystemExit) as error:
+                    if os.environ.get("OPENSMASH_SESSION_MODE") != "local":
+                        raise
+                    os.environ.pop("SSU_SKYLINE_GENERATION", None)
+                    os.environ["SSU_PLAYER_DIR"] = os.path.join(folder, "player")
+                    os.environ["SSU_PLUGIN_RECOVERY"] = "1"
+                    report("Skyline startup failed. Using the verified local game without mods: %s" % error)
+                    native.progress("Plugin build failed. Opening without mods. See launch.log")
                 return "Console build verified", "Ready to play"
             raise ValueError("The full player was not linked")
         result = build_program(archive, folder, native, COMPILER_ABI, native.progress)
@@ -208,6 +219,8 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
 
 def console_player(base, update):
     import standalone
+    os.environ.pop("SSU_PLUGIN_RECOVERY", None)
+    os.environ.pop("SSU_SKYLINE_GENERATION", None)
     os.environ["SSU_PLAYER_DIR"] = os.path.join(standalone.ROOT, "player")
     os.makedirs(os.environ["SSU_PLAYER_DIR"], exist_ok=True)
     result, action = build_from_backup(base, update, folder=standalone.ROOT, full=True)

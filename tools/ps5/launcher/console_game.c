@@ -1,6 +1,6 @@
 /* OpenSmash's game DLL interface with BRPS64's PS5 guest library support.
- * The only input is SSU's own verified local link. Downloaded mod files
- * never participate in this link or supply host functions. */
+ * Only SSU's verified local links may load. A pinned guest plugin can never
+ * supply host functions or choose a file path. */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "game_dll.h"
+#include "../../../runtime/ps5/skyline_order.h"
 
 void opensmash_log(const char *, ...);
 extern int blob_elf_map(int, void *(*)(const char *,int,void *), void *, void **);
@@ -43,10 +44,13 @@ static void *player_import(const char *name, int weak, void *unused) {
     return NULL;
 }
 
+int ssu_plugin_player(void) { return ssu_skyline_active(); }
+
 RtGameEntry *ssu_game_library(const char *path) {
     static int opened;
     static RtGameEntry *entry;
     if (!path || strcmp(path, SSU_PLAYER_DIR "/game.so")) return NULL;
+    if (ssu_plugin_player()) path = SSU_PLAYER_DIR "/skyline/dump/modules/game.so";
     if (opened) return entry;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;

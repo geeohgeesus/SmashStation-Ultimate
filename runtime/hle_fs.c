@@ -20,6 +20,9 @@
 #include "host.h"
 #include "language.h"     /* (the save's text language) */
 #include "mod_refresh.h"
+#ifdef __PROSPERO__
+#include "ps5/skyline_order.h"   /* (ssu_skyline_active: the local original-plugin test) */
+#endif
 
 #ifndef _WIN32   /* (the save journal's few calls Windows has no stand-in for in runtime/linux) */
 #include <fcntl.h>
@@ -566,8 +569,114 @@ static u32 add_mount(const char *name, MountKind kind, const char *root, const c
 static char **mods_list;   /* (any number, any length: a big modpack has hundreds of folders) */
 static int mods_count = -1;
 
+#ifdef __PROSPERO__
+/* PS5 local original-plugin test: the enabled mods are the marketplace library's folders,
+ * /data/opensmash/marketplace/files/<key>/<sub>, never <data dir>/../../mods (a PC layout).
+ * <data dir>/../skyline/mods.txt (tools/ps5/launcher/skyline_player.py) lists them, one
+ * "<key>/<sub>" per line: <key> is <decimal>-<decimal>-<32 lowercase hex>, <sub> 3+ digits.
+ * Read once, in binary. Anything else - no file, an empty file, a blank line, CR, spaces,
+ * "..", extra slashes, NUL, a line over 127 bytes, over 4096 lines,
+ * a repeated line, a read error - fails closed: no mod is shown. */
+#define PS5_MODS_FILES "/data/opensmash/marketplace/files"
+#define PS5_MODS_NONE "/data/opensmash/marketplace/files/.ssu-no-mod"   /* (never a mod folder: not found) */
+#define PS5_MODS_LINE_MAX 127
+#define PS5_MODS_MAX 4096
+static int ps5_mods_ok;   /* the list was read and every line was valid */
+
+static int ps5_mod_line_ok(const char *s, size_t n) {
+    size_t i = 0, d;
+    for (d = 0; i < n && s[i] >= '0' && s[i] <= '9'; i++) d++;          /* <decimal> */
+    if (!d || i >= n || s[i++] != '-') return 0;
+    for (d = 0; i < n && s[i] >= '0' && s[i] <= '9'; i++) d++;          /* <decimal> */
+    if (!d || i >= n || s[i++] != '-') return 0;
+    for (d = 0; i < n && ((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')); i++) d++;
+    if (d != 32 || i >= n || s[i++] != '/') return 0;                    /* <32 lowercase hex> '/' */
+    for (d = 0; i < n && s[i] >= '0' && s[i] <= '9'; i++) d++;          /* <3+ digits> */
+    return d >= 3 && i == n;
+}
+
+static void ps5_load_mods_list(void) {
+    char path[1024];
+    char *buf = NULL;
+    long size = 0;
+    int ok = 0, cap = 0;
+    mods_count = 0;
+    ps5_mods_ok = 0;
+    if (!ssu_skyline_active()) return;
+    snprintf(path, sizeof path, "%s/../skyline/mods.txt", rt_data_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) goto done;
+    if (fseek(f, 0, SEEK_END) || (size = ftell(f)) <= 0 || size > (long)PS5_MODS_MAX * (PS5_MODS_LINE_MAX + 1) ||
+        fseek(f, 0, SEEK_SET) || !(buf = malloc((size_t)size)) || fread(buf, 1, (size_t)size, f) != (size_t)size ||
+        ferror(f) || memchr(buf, 0, (size_t)size) || memchr(buf, '\r', (size_t)size))
+        goto done;
+    for (long at = 0; at < size;) {
+        const char *nl = memchr(buf + at, '\n', (size_t)(size - at));
+        size_t len = nl ? (size_t)(nl - (buf + at)) : (size_t)(size - at);   /* (the last line may end at EOF) */
+        if (!len || len > PS5_MODS_LINE_MAX || !ps5_mod_line_ok(buf + at, len) || mods_count == PS5_MODS_MAX) goto done;
+        for (int k = 0; k < mods_count; k++) if (strlen(mods_list[k]) == len && !memcmp(mods_list[k], buf + at, len)) goto done;
+        if (mods_count == cap) {
+            char **more = realloc(mods_list, (size_t)(cap = cap ? cap * 2 : 64) * sizeof *mods_list);
+            if (!more) goto done;
+            mods_list = more;
+        }
+        char *copy = malloc(len + 1);
+        if (!copy) goto done;
+        memcpy(copy, buf + at, len);
+        copy[len] = 0;
+        mods_list[mods_count++] = copy;
+        at += (long)len + (nl ? 1 : 0);
+    }
+    ok = mods_count > 0;
+done:
+    if (f) fclose(f);
+    free(buf);
+    if (!ok) {
+        for (int k = 0; k < mods_count; k++) free(mods_list[k]);
+        free(mods_list);
+        mods_list = NULL;
+        mods_count = 0;
+        fprintf(stderr, "[fs] PS5 plugin test: no valid skyline/mods.txt, no mods shown at mods: or sd:/ultimate/mods\n");
+    } else
+        fprintf(stderr, "[fs] PS5 plugin test: %d enabled mod folder(s) from the marketplace library, read-only\n", mods_count);
+    ps5_mods_ok = ok;
+}
+
+/* A path inside a mod that climbs out with "..", or names a drive or stream with ':' or '\\',
+ * is not served (the PC layout leaves this to the host). */
+static int ps5_mod_rest_bad(const char *rest) {
+    if (strchr(rest, '\\') || strchr(rest, ':')) return 1;
+    for (const char *p = rest; *p;) {
+        while (*p == '/') p++;
+        const char *s = p;
+        while (*p && *p != '/') p++;
+        if (p - s == 2 && s[0] == '.' && s[1] == '.') return 1;
+    }
+    return 0;
+}
+
+/* "<root>/<rest>", or PS5_MODS_NONE if it does not fit. */
+static void ps5_mod_join(char *out, size_t n, const char *root, const char *rest) {
+    while (*rest == '/') rest++;
+    int len = *rest ? snprintf(out, n, "%s/%s", root, rest) : snprintf(out, n, "%s", root);
+    if (len < 0 || (size_t)len >= n) snprintf(out, n, "%s", PS5_MODS_NONE);
+}
+
+/* mods: and sd:/ultimate/mods (any case, leading slashes) are the plugin test's read-only areas. */
+static int ps5_mods_area(const struct Mount *m, const char *rest) {
+    if (!m || m->kind != M_HOST) return 0;
+    if (!strcmp(m->name, "mods")) return 1;
+    if (strcmp(m->name, "sd")) return 0;
+    rest += strspn(rest, "/");
+    return !_strnicmp(rest, "ultimate/mods", 13) && (!rest[13] || rest[13] == '/');
+}
+#endif
+
 static void load_mods_list(void) {
     if (mods_count < 0) {
+#ifdef __PROSPERO__
+        ps5_load_mods_list();
+#else
         char path[1024], line[4096];
         snprintf(path, sizeof path, "%s/../skyline/mods.txt", rt_data_dir);
         FILE *f = fopen(path, "r");
@@ -585,6 +694,7 @@ static void load_mods_list(void) {
             mods_count++;
         }
         if (f) fclose(f);
+#endif
     }
 }
 
@@ -638,22 +748,53 @@ static int hidden_from_arcropolis(const char *dir, const char *name) {
 static void mods_path(char *out, size_t n, const char *rest) {
     load_mods_list();
     for (int i = mods_count; i-- > 0;) {
+#ifdef __PROSPERO__
+        char root[256];
+        snprintf(root, sizeof root, PS5_MODS_FILES "/%s", mods_list[i]);
+        ps5_mod_join(out, n, root, rest);
+#else
         snprintf(out, n, "%s/../../mods/%s/%s", rt_data_dir, mods_list[i], rest);
+#endif
         if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) return;
     }
+#ifdef __PROSPERO__
+    ps5_mod_join(out, n, PS5_MODS_NONE, rest);
+#else
     snprintf(out, n, "%s/../skyline/sd/ultimate/no-mod/%s", rt_data_dir, rest);
+#endif
 }
 
 static void host_path(char *out, size_t n, struct Mount *m, const char *rest) {
     while (*rest == '/') rest++;
+#ifdef __PROSPERO__
+    if ((!strcmp(m->name, "mods") || (!strcmp(m->name, "sd") && ps5_mods_area(m, rest))) && ps5_mod_rest_bad(rest)) {
+        snprintf(out, n, "%s", PS5_MODS_NONE);
+        return;
+    }
+#endif
     if (!strcmp(m->name, "mods")) { mods_path(out, n, rest); return; }
     /* (Skyline plugins' SD card: its ultimate/mods is the mods folder, tools/mods.py's) */
     if (!strcmp(m->name, "sd") && !_strnicmp(rest, "ultimate/mods", 13) && (!rest[13] || rest[13] == '/')) {
         const char *sub = rest + 13 + (rest[13] == '/'), *end = strchr(sub, '/');
         size_t len = end ? (size_t)(end - sub) : strlen(sub);
         const char *root = len ? mod_root_named(sub, len) : NULL;
+#ifdef __PROSPERO__
+        if (root) {
+            char base[256];
+            snprintf(base, sizeof base, PS5_MODS_FILES "/%s", root);
+            ps5_mod_join(out, n, base, end ? end : "");
+        } else if (!len && ps5_mods_ok) {   /* sd:/ultimate/mods itself: a folder that is there */
+            snprintf(out, n, "%s", PS5_MODS_FILES);
+            for (int i = 0; i < mods_count; i++) {
+                snprintf(out, n, PS5_MODS_FILES "/%s", mods_list[i]);
+                if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) break;
+            }
+        } else   /* an unknown name, or no valid list: never the library root or another folder */
+            snprintf(out, n, "%s", PS5_MODS_NONE);
+#else
         if (root) snprintf(out, n, "%s/../../mods/%s%s", rt_data_dir, root, end ? end : "");
         else snprintf(out, n, "%s/../../mods%s", rt_data_dir, rest + 13);
+#endif
     } else
         snprintf(out, n, "%s/%s", m->root, rest);
     for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
@@ -1703,6 +1844,14 @@ HLE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {
         char path[1024];
         host_path(path, sizeof path, m, rest);
         DWORD a = GetFileAttributesA(path);
+#ifdef __PROSPERO__
+        if (!strcmp(m->name, "mods") && strstr(rest, ".marker")) {
+            static unsigned marker_checks;
+            if (__atomic_fetch_add(&marker_checks, 1, __ATOMIC_RELAXED) < 16)
+                fprintf(stderr, "[fs] plugin marker %s\n",
+                        a == INVALID_FILE_ATTRIBUTES ? "missing" : "found");
+        }
+#endif
         if (a == INVALID_FILE_ATTRIBUTES) { c->x[0] = R_PATH_NOT_FOUND; return; }
         st32(c->x[0], a & FILE_ATTRIBUTE_DIRECTORY ? DIR_ENTRY : FILE_ENTRY);
     }
@@ -1751,6 +1900,9 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
         c->x[0] = 0;
         return;
     } else {
+#ifdef __PROSPERO__
+        if (mode != OPEN_READ && ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }
+#endif
         char path[1024];
         host_path(path, sizeof path, m, rest);
         h.host = CreateFileA(path, GENERIC_READ | (mode & OPEN_WRITE ? GENERIC_WRITE : 0), SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
@@ -1882,6 +2034,9 @@ HLE(_ZN2nn2fs10CreateFileEPKcl) {   /* (path, size) */
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+#ifdef __PROSPERO__
+    if (ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }   /* (the plugin test's mods are read-only) */
+#endif
     if (!m || m->kind == M_ROM || m->kind == M_ARC) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
     if (m->kind == M_SAVE) {
         EnterCriticalSection(&jlock);
@@ -1904,6 +2059,9 @@ HLE(_ZN2nn2fs10DeleteFileEPKc) {
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+#ifdef __PROSPERO__
+    if (ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }   /* (the plugin test's mods are read-only) */
+#endif
     if (!m || m->kind == M_ROM || m->kind == M_ARC) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
     if (m->kind == M_SAVE) {
         EnterCriticalSection(&jlock);
@@ -1919,6 +2077,9 @@ HLE(_ZN2nn2fs15CreateDirectoryEPKc) {
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+#ifdef __PROSPERO__
+    if (ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }   /* (the plugin test's mods are read-only) */
+#endif
     if (!m || m->kind == M_ROM || m->kind == M_ARC) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
     if (m->kind == M_SAVE) {
         EnterCriticalSection(&jlock);
@@ -1947,6 +2108,9 @@ HLE(_ZN2nn2fs15DeleteDirectoryEPKc) {
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+#ifdef __PROSPERO__
+    if (ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }   /* (the plugin test's mods are read-only) */
+#endif
     if (!m || m->kind == M_ROM || m->kind == M_ARC) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
     if (m->kind == M_SAVE) {
         EnterCriticalSection(&jlock);
@@ -2023,12 +2187,21 @@ HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {   /* (handle*, path,
             listing_add(&h, flat, strlen(flat), DIR_ENTRY, 0);
         }
     } else if (!strcmp(m->name, "mods")) {
+#ifdef __PROSPERO__
+        if (ps5_mod_rest_bad(rest)) { c->x[0] = R_PATH_NOT_FOUND; return; }
+#endif
         /* every turned-on mod's files as one tree: a later mod's entry over an earlier one's */
         load_mods_list();
         int found = 0;
         for (int i = 0; i < mods_count && !h.list_failed; i++) {
             char path[4400];
+#ifdef __PROSPERO__
+            char root[256];
+            snprintf(root, sizeof root, PS5_MODS_FILES "/%s", mods_list[i]);
+            ps5_mod_join(path, sizeof path, root, rest);
+#else
             snprintf(path, sizeof path, "%s/../../mods/%s/%s", rt_data_dir, mods_list[i], rest + strspn(rest, "/"));
+#endif
             for (char *q = path; *q; q++) if (*q == '/') *q = '\\';
             strcat(path, "\\*");
             WIN32_FIND_DATAA fd;
@@ -2127,6 +2300,9 @@ static void rename_entry(Cpu *c) {   /* (from, to): a file or a directory */
     ready();
     struct Mount *a = find_mount(P(char, c->x[0]), &rest_a), *b = find_mount(P(char, c->x[1]), &rest_b);
     if (!a || !b || a->kind != M_HOST || b->kind != M_HOST) { c->x[0] = a && b ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
+#ifdef __PROSPERO__
+    if (ps5_mods_area(a, rest_a) || ps5_mods_area(b, rest_b)) { c->x[0] = R_UNSUPPORTED; return; }
+#endif
     char from[1024], to[1024];
     host_path(from, sizeof from, a, rest_a);
     host_path(to, sizeof to, b, rest_b);

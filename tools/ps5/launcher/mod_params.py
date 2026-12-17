@@ -9,6 +9,7 @@ import math
 import os
 import stat
 import paramconfig
+from mod_compat import entry_stat
 
 CONFIG_NAME = "config_param.toml"
 MAX_FOLDERS = 256
@@ -116,7 +117,7 @@ def _row(row):
 
 def _read_toml(path, log, label):
     try:
-        info = os.lstat(path)
+        info = entry_stat(path)
     except FileNotFoundError:
         return None
     except OSError as error:
@@ -170,7 +171,9 @@ def prepare(folders, output, log):
     found = False
     for root in roots:
         path = os.path.join(root, CONFIG_NAME)
-        if not os.path.lexists(path):
+        # lexists uses lstat, which a PS5 title may be denied even on its own
+        # config files. _read_toml also rejects links and non-regular files.
+        if not os.path.isfile(path):
             continue
         found = True
         if not _inside(root, path):

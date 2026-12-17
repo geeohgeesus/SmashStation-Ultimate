@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import time
+from mod_compat import entry_stat
 
 ROOT = "/data/opensmash/marketplace"
 MIB = 1 << 20
@@ -50,6 +51,12 @@ def change_patches(direction):
 
 
 def display_title(entry):
+    if entry.get("skyline") == "ultimate_shadow":
+        return "[Echo Fighter] " + entry["title"]
+    if entry.get("skyline") == "thevisitorluigiiceball":
+        return "[Original plugin] " + entry["title"]
+    if entry.get("file") == "fighter_sonic_c07_ultimate_shadow_c07_standalone_e630f.rar":
+        return "[Sonic c07] " + entry["title"]
     if entry.get("costume_only"):
         return "[Costume only] " + entry["title"]
     return entry["title"]
@@ -90,6 +97,8 @@ def _net_roots(book):
             labels[key, sub] = final
     for key in book["enabled"]:
         entry = book["installed"][key]
+        if entry.get("skyline"):
+            raise ValueError("Local-only Skyline plugin: " + entry["title"])
         if entry.get("profile"):
             raise ValueError("PS5-only gameplay rule")
         if not re.fullmatch(r"[0-9]+-[0-9]+-[0-9a-f]{32}", key) or not entry["folders"]:
@@ -98,7 +107,7 @@ def _net_roots(book):
             if not re.fullmatch(r"[0-9]{3,}", sub):
                 raise ValueError("Invalid mod folder")
             path = os.path.join(ROOT, "files", key, sub)
-            if not os.path.isdir(path) or os.path.islink(path) or os.path.islink(os.path.dirname(path)):
+            if not all(stat.S_ISDIR(entry_stat(p).st_mode) for p in (os.path.dirname(path), path)):
                 raise ValueError("Missing mod folder")
             paths.append(key + "/" + sub)
             roots.append((path, labels[key, sub]))
@@ -107,17 +116,39 @@ def _net_roots(book):
     return roots
 
 
+def _net_files(root):
+    """Use the same directory API as the PS5 installer. Never follow links or
+    silently omit a folder when computing the relay's view of the mount."""
+    pending = [(root, "", 0)]
+    while pending:
+        folder, prefix, depth = pending.pop()
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            rel = prefix + name
+            if len(os.fsencode(path)) >= 1024 or "\\" in name:
+                raise ValueError("Invalid online mod path")
+            entry = entry_stat(path)
+            if stat.S_ISDIR(entry.st_mode):
+                if depth >= 16:
+                    raise ValueError("Online mod directory is too deep")
+                pending.append((path, rel + "/", depth + 1))
+            elif stat.S_ISREG(entry.st_mode) and entry.st_size >= 0:
+                yield rel, entry.st_size
+            else:
+                raise ValueError("Unsupported online mod file: " + rel)
+
+
 def prepare_online(book, native):
     """Freeze the JOIN list before sign-in. Never advertise a failed scan as stock."""
     global _net_selection
     _net_selection = None
     try:
         roots = _net_roots(book)
-        if native.online_mods(roots, patches(book)) is not True:
+        if native.online_mods(roots, patches(book), _net_files) is not True:
             raise ValueError("Cannot verify the online mod list")
         _net_selection = (book["generation"], tuple(book["enabled"]), roots, patches(book))
         return True
-    except (KeyError, OSError, TypeError, ValueError, RuntimeError, MemoryError) as exc:
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError, MemoryError, OverflowError) as exc:
         native.log("Keeping this session local. Mod matching failed (%s)." % exc)
         return False
 
@@ -175,7 +206,7 @@ def _rar_extract(native, path, folder, members, planned, progress):
             dest.close()
 
 
-def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=None):
+def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=None, plugin=None):
     import zipfile
     import _opensmash_io as native
     import mod_compat
@@ -204,7 +235,7 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
                     native.unpack_member(archive, m, target)
             else:
                 raise ValueError("Choose a ZIP, 7z or RAR file.")
-        planned, names, total, plugins = [], set(), 0, 0
+        planned, names, total, plugins = [], set(), 0, []
         if len(members) > 16000:
             raise ValueError("Too many files in this mod.")
         for m, name, size in members:
@@ -215,12 +246,20 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
                 raise ValueError("Duplicate paths or mod archive exceeds the installation limit")
             names.add(norm)
             if norm.endswith(".nro"):
-                plugins += 1
+                plugins.append((m, parts))
             else:
                 planned.append((m, parts))
-        if plugins:
+        if plugin:
+            if (plugin not in mod_compat.PLUGINS or len(plugins) != 1 or
+                    plugins[0][1][-1] != "plugin.nro"):
+                raise ValueError("Unexpected plugin layout. Check the mod version.")
+            if not confirm_profile or not confirm_profile(plugin):
+                return None
+            planned.append(plugins[0])
+            info_out["skyline"] = plugin
+        elif plugins:
             profile = None
-            if confirm_profile is not None:
+            if confirm_profile is not None and not mod_compat.plugin_build():
                 profile = mod_compat.PROFILES.get(native.file_sha256(path).hex())
             if profile:
                 if not confirm_profile(profile):
@@ -243,6 +282,10 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
                 target = os.path.join(folder, *parts)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 extract(m, target)
+        if plugin:
+            source = os.path.join(folder, *plugins[0][1])
+            if native.file_sha256(source).hex() != mod_compat.PLUGINS[plugin]:
+                raise ValueError("Unsupported plugin version. No files were installed.")
         if progress:
             progress("Checking resource folders")
     return info_out
@@ -278,13 +321,21 @@ def download(file, dest, progress=None):
 
 def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=None):
     import mods
+    import mod_compat
     digest = str(file.get("_sMd5Checksum") or "").lower()
     if not re.fullmatch("[0-9a-f]{32}", digest):
         raise ValueError("Missing download checksum")
     key = "%d-%d-%s" % (int(mod["_idRow"]), int(file["_idRow"]), digest)
     book = state()
-    if key in book["installed"]:
+    plugin = mod_compat.PACKAGES.get(key) if mod_compat.plugin_build() else None
+    existing = book["installed"].get(key)
+    if existing and (not plugin or existing.get("skyline") == plugin):
+        if plugin:
+            import skyline_deps
+            skyline_deps.ensure(ROOT, progress)
         return key
+    if existing and key in book["enabled"]:
+        raise ValueError("Disable the older copy and restart SSU before upgrading this mod.")
     library = os.path.join(ROOT, "files")
     os.makedirs(library, exist_ok=True)
     tmp = os.path.join(ROOT, ".install-%d" % time.monotonic_ns())
@@ -294,7 +345,7 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         download(file, archive, progress)
         unpacked = os.path.join(tmp, "unpacked")
         os.mkdir(unpacked)
-        info = unpack(archive, unpacked, confirm_costume, confirm_profile, progress)
+        info = unpack(archive, unpacked, confirm_costume, confirm_profile, progress, plugin)
         if info is None:
             return None
         roots = set(mods.find_roots(unpacked))
@@ -309,17 +360,32 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         pack = os.path.join(tmp, "pack")
         os.mkdir(pack)
         folders = []
+        # Avoid replacing the files of an older resource-only copy until the
+        # new plugin pack and its library entry are both ready.
+        offset = 1000 if existing else 0
         leaves = {}
         for i, root in reversed(list(enumerate(roots))):
-            folder = "%03d" % i
+            folder = "%03d" % (i + offset)
             leaves[folder] = "x" if root == unpacked else os.path.basename(root)
             os.rename(root, os.path.join(pack, folder))
             folders.append(folder)
+        if plugin:
+            found = [f for f in folders if os.path.isfile(os.path.join(pack, f, "plugin.nro"))]
+            if len(found) != 1:
+                raise ValueError("The plugin does not belong to a mod root.")
+            info["plugin_folder"] = found[0]
+            import skyline_deps
+            skyline_deps.ensure(ROOT, progress)
         if progress:
             progress("Saving to Installed")
         final = os.path.join(library, key)
-        if not os.path.isdir(final):
+        if existing:
+            for sub in folders:
+                os.rename(os.path.join(pack, sub), os.path.join(final, sub))
+        elif not os.path.isdir(final):
             os.rename(pack, final)
+        else:
+            raise ValueError("Mod folder already exists without a library entry.")
         book["installed"][key] = {"title": mod["_sName"], "file": file["_sFile"],
                                   "folders": sorted(folders), "leaves": leaves, **info}
         book["installed"][key]["author"] = (mod.get("_aSubmitter") or {}).get("_sName") or ""
@@ -474,6 +540,13 @@ def mount(base):
     for var in ("SSU_LOCAL_MOD_SET", "SSU_ONLINE_MOD_SET", "SSU_MOD_RULES"):
         os.environ.pop(var, None)
     online = os.environ.get("OPENSMASH_SESSION_MODE") in ("online", "ready")
+    if not online and os.environ.get("SSU_PLUGIN_RECOVERY") == "1":
+        yield base
+        return
+    plugin_set = os.environ.get("SSU_SKYLINE_GENERATION")
+    needs_plugins = any(book["installed"][k].get("skyline") for k in book["enabled"])
+    if (needs_plugins or plugin_set) and (online or not needs_plugins or plugin_set != generation):
+        raise ValueError("Plugin selection changed. Restart SSU to load the correct player.")
     if online and _net_selection != (generation, tuple(book["enabled"]), _net_roots(book), patches(book)):
         raise ValueError("The mod selection changed during startup. Reopen SSU.")
     if not _mounted and os.path.isdir(ROOT):
@@ -493,7 +566,8 @@ def mount(base):
     try:
         # Only the currently mounted generation supplies runtime rules.
         os.environ["SSU_ONLINE_MOD_SET" if online else "SSU_LOCAL_MOD_SET"] = generation
-        if not online and "ice_ball_c01" in rules:
+        from mod_compat import plugin_build
+        if not online and "ice_ball_c01" in rules and not plugin_build():
             os.environ["SSU_MOD_RULES"] = "ice_ball_c01"
         yield image
     finally:
@@ -514,7 +588,7 @@ def _texture_paths(book):
     paths = set()
     for key in set(_at_boot) ^ set(enabled):
         info = book["installed"][key]
-        if info.get("profile") or not info["folders"]:
+        if info.get("profile") or info.get("skyline") or not info["folders"]:
             return None
         for sub in info["folders"]:
             folder = os.path.join(ROOT, "files", key, sub)
@@ -590,15 +664,26 @@ def _try_live(book, native, progress=None):
 
 
 def enable(key, turn_on, progress=None):
+    book = state()
+    enabled = [k for k in book["enabled"] if k != key]
+    if turn_on:
+        enabled.append(key)
+    return apply_enabled(book, enabled, progress)
+
+
+def apply_enabled(book, enabled, progress=None, *, at_start=False):
     import mods
     from launch_setup import player_filesystem
     from nca import write_layers
     import _opensmash_io as native
-    book = state()
     previous = book["generation"]
-    enabled = [k for k in book["enabled"] if k != key]
-    if turn_on:
-        enabled.append(key)
+    plugins = [book["installed"][k]["skyline"] for k in enabled if book["installed"][k].get("skyline")]
+    if plugins and any(book["installed"][k].get("profile") for k in enabled):
+        raise ValueError("Disable the old local rule before enabling an original plugin.")
+    if plugins:
+        from mod_compat import plugin_build
+        if not plugin_build():
+            raise ValueError("This mod needs SSU with Skyline plugin support.")
     generation = ""
     if enabled:
         generation = "set-%d" % time.monotonic_ns()
@@ -609,6 +694,9 @@ def enable(key, turn_on, progress=None):
             tree.mods = os.path.join(ROOT, "files")
             tree.work = tree.modules = folder
             tree.cfg = os.path.join(folder, "romfs.cfg")
+            if plugins:
+                from skyline_player import copy_entries
+                copy_entries(plugins, folder)
             names = [k + "/" + sub for k in enabled for sub in book["installed"][k]["folders"]]
             if progress:
                 progress("Checking enabled mods")
@@ -626,8 +714,13 @@ def enable(key, turn_on, progress=None):
             base_map = os.path.join(folder, "base.layers")
             with player_filesystem(with_mods=False) as base:
                 write_layers(base_map, base.size, [(0, 0, 0)])
-                summary = mods._apply(tree, base, ["layered", base_map, "@backup"], {}, names,
-                                      native.log, lambda _: ModImage(base, folder), progress=progress)
+                previous_effects = mods.ONE_SLOT_PLUGIN
+                try:
+                    mods.ONE_SLOT_PLUGIN = bool(plugins)
+                    summary = mods._apply(tree, base, ["layered", base_map, "@backup"], {}, names,
+                                          native.log, lambda _: ModImage(base, folder), progress=progress)
+                finally:
+                    mods.ONE_SLOT_PLUGIN = previous_effects
             if not summary["files"] and not params and not any(summary.get("merged", {}).values()):
                 raise ValueError("No resources in this mod apply to this game")
         except BaseException:
@@ -644,6 +737,8 @@ def enable(key, turn_on, progress=None):
         raise
     if previous != _mounted and re.fullmatch(r"set-[0-9]+", previous):
         shutil.rmtree(os.path.join(ROOT, previous), ignore_errors=True)
+    if at_start:
+        return False
     # Publication is optional. The durable selection has already succeeded.
     try:
         return _try_live(book, native, progress)
