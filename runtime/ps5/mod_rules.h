@@ -3,12 +3,24 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline const char *ssu_local_set(void) {
-    const char *mode = getenv("OPENSMASH_SESSION_MODE");
-    const char *name = getenv("SSU_LOCAL_MOD_SET");
-    if (!mode || strcmp(mode,"local") || !name || strncmp(name,"set-",4)) return NULL;
+static inline const char *ssu_checked_set(const char *name) {
+    if (!name || strncmp(name,"set-",4)) return NULL;
     size_t n = strspn(name+4,"0123456789");
     return n && n <= 20 && !name[n+4] ? name : NULL;
+}
+
+static inline const char *ssu_local_set(void) {
+    const char *mode = getenv("OPENSMASH_SESSION_MODE");
+    return mode && !strcmp(mode,"local") ? ssu_checked_set(getenv("SSU_LOCAL_MOD_SET")) : NULL;
+}
+
+/* Only data generated for the mounted overlay. Keep PS5-only rules and live
+ * texture switching behind the stricter local-only gate. */
+static inline const char *ssu_resource_set(void) {
+    const char *mode = getenv("OPENSMASH_SESSION_MODE");
+    if (mode && (!strcmp(mode, "online") || !strcmp(mode, "ready")))
+        return ssu_checked_set(getenv("SSU_ONLINE_MOD_SET"));
+    return ssu_local_set();
 }
 
 static inline int ssu_rule_module(const char *module) {

@@ -747,7 +747,7 @@ static void mods_rows(int fresh)
     (void)fresh;
     Ps5ModList list;
     ps5_read_mods(&list);
-    Row *r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods", "Local resource mods on this PS5.");
+    Row *r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods", "Online players need matching mods. Check Lobby > Rooms for differences.");
     snprintf(r->value, sizeof r->value, "%d installed, %d on, %d running now", list.installed, list.enabled, list.running);
     r = add(R_PS5_BROWSE, K_ACTION, W_NOW, "Browse GameBanana",
             "Find and download compatible resource mods. New downloads start switched off.");
@@ -759,10 +759,10 @@ static void mods_rows(int fresh)
         snprintf(r->value, sizeof r->value, "%s", list.mods[i].enabled ? "On" : "Off");
         if (list.mods[i].enabled != list.mods[i].running)
             snprintf(r->note, sizeof r->note, "%s", list.mods[i].running ? "Running" : "Next launch");
-        help_set(r, "%s\nCompatible local textures update live. A pending change applies when you reopen SSU.", list.mods[i].title);
+        help_set(r, "%s\nReopen SSU to change online mods. Players need the same running mods and code patches.", list.mods[i].title);
     }
     r = add(R_MOD_CODE, K_CHOICE, W_RESTART, MOD_SWITCH_CODE_TITLE,
-            "Auto enables extra costume slots while mods run. On forces local play. Select Auto or Off and disable mods to go online.");
+            "Auto enables extra costume slots while mods run. Other players must match the active patch state. Reopen SSU to apply.");
     snprintf(r->value, sizeof r->value, "%s", list.patches < 0 ? "Auto" : list.patches ? "On" : "Off");
     snprintf(r->note, sizeof r->note, "Now %s", rt_code_patches_on() ? "on" : "off");
 }

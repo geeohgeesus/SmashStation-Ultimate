@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import platform
@@ -57,6 +58,8 @@ class PlayerServices(unittest.TestCase):
         self.enterContext(patch.object(mods, "ROOT", str(self.root)))
         self.enterContext(patch.dict(os.environ, {}, clear=True))
         self.native = Mock()
+        self.native.online_mods.return_value = True
+        self.enterContext(patch.object(mods, "_net_selection", None))
         self.enterContext(patch.dict(sys.modules, {
             "_opensmash_io": self.native,
             "account_service_config": SimpleNamespace(KEY="fixture"),
@@ -160,17 +163,85 @@ class PlayerServices(unittest.TestCase):
         self.assertTrue(self.s.in_game("online"))
         self.s.signin.assert_called_once()
 
-    def test_forced_patches_and_selected_mods_remain_local(self):
+    def test_forced_patches_without_mods_are_reported_to_the_lobby(self):
         self.s.read_private.return_value = "saved"
         mods.change_patches(1)
-        self.assertEqual(self.s.home(4), "local")
-        self.assertFalse(self.s.in_game("online"))
+        self.assertEqual(self.s.home(4), "online")
+        self.native.online_mods.assert_called_once_with([], 1)
+
+    def test_unverified_set_remains_local(self):
+        self.s.read_private.return_value = "saved"
         self.book.update(enabled=["one"], generation="set-123")
         mods.save(self.book)
         self.assertEqual(self.s.home(4), "local")
         self.assertFalse(self.s.in_game("online"))
         self.s.get_ticket.assert_not_called()
         self.s.signin.assert_not_called()
+
+    def online_pack(self, paths=("pack/fighter/test.bin",)):
+        key = mods.install({"_idRow": 4, "_sName": "Sky: blue"}, self.archive(paths))
+        book = mods.state()
+        book.update(enabled=[key], generation="set-123")
+        mods.save(book)
+        folder = self.root / "set-123"
+        folder.mkdir()
+        (folder / "applied.json").write_text(json.dumps({"mods": [
+            key + "/" + part for part in book["installed"][key]["folders"]]}))
+        return book, key
+
+    def test_same_overlay_for_late_login_and_next_start_changes(self):
+        book, key = self.online_pack(("pack/Body/fighter/body.bin", "pack/HUD/ui/icon.bin"))
+        self.assertEqual(self.s.home(4), "ready")
+        self.native.online_mods.assert_called_once_with([
+            (str(self.root / "files" / key / "000"), "Sky_ blue - Body"),
+            (str(self.root / "files" / key / "001"), "Sky_ blue - HUD")], -1)
+        image = Mock()
+        with patch.object(mods, "ModImage", return_value=image), mods.mount(None) as mounted:
+            self.assertIs(mounted, image)
+            self.assertTrue(self.s.in_game("online"))
+            self.assertEqual(os.environ["SSU_ONLINE_MOD_SET"], "set-123")
+            self.assertNotIn("SSU_LOCAL_MOD_SET", os.environ)
+            self.assertNotIn("SSU_MOD_RULES", os.environ)
+            book.update(enabled=[], generation="")
+            mods.save(book)
+            self.assertFalse(mods._try_live(book, self.native))
+            self.assertEqual(mods.snapshot()[1][-1], ("Sky: blue", False, True))
+            self.native.online_mods.assert_called_once()
+        self.assertNotIn("SSU_ONLINE_MOD_SET", os.environ)
+        image.close.assert_called_once()
+
+    def test_existing_reskin_and_boot_selection_check(self):
+        book, key = self.online_pack()
+        book["installed"][key].pop("leaves")
+        book["code_patches"] = False
+        mods.save(book)
+        self.s.read_private.return_value = "saved"
+        self.assertEqual(self.s.home(4), "online")
+        self.native.online_mods.assert_called_once_with([(str(self.root / "files" / key / "000"), "Sky_ blue")], 0)
+        with patch.object(mods, "ModImage", return_value=Mock()), mods.mount(None):
+            self.assertEqual(mods.snapshot()[1][-1], ("Sky: blue", True, True))
+        mods.change_patches(1)
+        with self.assertRaisesRegex(ValueError, "selection changed"), mods.mount(None):
+            self.fail("mounted a different patch selection")
+
+    def test_failed_scan_and_local_rules_never_join_vanilla(self):
+        book, key = self.online_pack()
+        self.s.read_private.return_value = "saved"
+        self.native.online_mods.return_value = False
+        self.assertEqual(self.s.home(4), "local")
+        self.native.online_mods.return_value = True
+        book["installed"][key]["profile"] = "ice_ball_c01"
+        mods.save(book)
+        self.assertEqual(self.s.home(4), "local")
+        with patch.object(mods, "ModImage", return_value=Mock()), mods.mount(None):
+            self.assertEqual(os.environ["SSU_MOD_RULES"], "ice_ball_c01")
+            self.assertNotIn("SSU_ONLINE_MOD_SET", os.environ)
+        book["installed"][key].pop("profile")
+        mods.save(book)
+        (self.root / "set-123/applied.json").write_text('{"mods":[]}')
+        self.assertEqual(self.s.home(4), "local")
+        self.s.get_ticket.assert_not_called()
+        self.native.online_mods.assert_called_once()
 
     def test_changes_keep_mounted_overlay_alive_until_relaunch(self):
         self.book.update(enabled=["one"], generation="set-123")
@@ -303,6 +374,44 @@ class PlayerServices(unittest.TestCase):
         self.assertEqual(len(mods.state()["installed"]), 2)
         path = self.root / "files" / key / "000/fighter/sample/model/body/c01/test.nutexb"
         self.assertEqual(path.read_bytes(), b"test resource")
+
+    def test_description_and_return_to_chosen_file(self):
+        s = self.s
+        post = {"_idRow": 2, "_sName": "Sky"}
+        files = [{"_sFile": "test.zip"}, {"_sFile": "alternate.rar"}]
+        profile = {"_aGame": {"_idRow": 6498}, "_aFiles": files,
+                   "_sText": "<h1>Sky &amp; stars</h1><script>ignore</script><p>" + "Sky ☀ " * 230 + "</p>"}
+        s.public_json = Mock(return_value=profile)
+        self.native.mod_view.side_effect = [(0, 0, ""), (s.INSTALLED, 1, ""),
+                                            (s.NEXT, 0, ""), (s.BACK, 0, ""), (s.BACK, 1, "")]
+        s.mod_files(post, (2, "Sky"))
+        views = [c.args for c in self.native.mod_view.call_args_list]
+        self.assertEqual([v[0] for v in views], [s.WAIT, s.FILES, s.ABOUT, s.ABOUT, s.FILES])
+        self.assertTrue(views[1][-1].startswith("Sky & stars Sky"))
+        self.assertNotIn("ignore", views[1][-1])
+        self.assertEqual(views[3][2], 2)
+        self.assertTrue(all(len(row.encode()) < 192 for v in views[2:4] for row in v[6]))
+        self.assertEqual(views[-1][4], 1)
+        self.assertEqual(s._description({"_sText": None, "_sDescription": "Simple"}), "Simple")
+        self.assertEqual(s._description({}), "")
+        self.native.download.assert_not_called()
+
+    def test_cancel_discards_partial_file_and_returns_to_files(self):
+        s = self.s
+        file = self.archive(["fighter/skin.bin"])
+        s.public_json = Mock(return_value={"_aGame": {"_idRow": 6498}, "_aFiles": [file]})
+        def download(url, path, limit):
+            Path(path).write_bytes(b"partial")
+            raise InterruptedError("Cancelled")
+        def choose(kind, *_):
+            return (s.BACK if kind == s.FILES and self.native.download.called else s.X), 0, ""
+        self.native.download.side_effect = download
+        self.native.mod_view.side_effect = choose
+        s.mod_files({"_idRow": 2, "_sName": "Test"}, (2, "Test"))
+        self.assertEqual([c.args[0] for c in self.native.mod_view.call_args_list if c.args[0] != s.WAIT],
+                         [s.FILES, s.CONFIRM, s.FILES])
+        self.assertEqual(mods.state(), self.book)
+        self.assertFalse(list(self.root.glob(".install-*")))
 
     def test_download_timeout_allows_retry_from_file_list(self):
         post = {"_idRow": 2, "_sName": "Retry costume"}

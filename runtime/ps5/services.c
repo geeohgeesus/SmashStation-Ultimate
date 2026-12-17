@@ -13,6 +13,10 @@ static char page[32];
 static int argument, answer, armed, last_buttons;
 static ULONGLONG repeat_at;
 static volatile LONG active, authenticated;
+/* One cancel request spans redirects. Only the download screen arms it. */
+enum { DL_IDLE, DL_ACTIVE, DL_CANCEL };
+static int dl_phase;
+static int dl_screen(void) { return view.kind == MOD_WAIT && !strcmp(view.query, "download"); }
 enum { SERVICE_OTHER = 1, SERVICE_MOD_DIALOG = 2, SERVICE_SETTINGS_MOD = 3 };
 void menu_toast(const char *);
 
@@ -68,6 +72,9 @@ static DWORD WINAPI service_thread(void *unused) {
     if (ok && !strcmp(page, "patch"))
         menu_toast("Saved. Close and reopen SmashStation Ultimate from PS5 Home to apply.");
     fprintf(stderr, "[ps5] service %s %s\n", page, ok ? "complete" : "cancelled or unavailable");
+    AcquireSRWLockExclusive(&lock);
+    dl_phase = DL_IDLE;
+    ReleaseSRWLockExclusive(&lock);
     InterlockedExchange(&active, 0);
     return 0;
 }
@@ -84,6 +91,7 @@ int ps5_service_open(const char *name, int index) {
     memset(&view, 0, sizeof view);
     label(view.title, sizeof view.title, "SmashStation Ultimate");
     label(view.hint, sizeof view.hint, "Opening...");
+    dl_phase = DL_IDLE;
     int modal = !strcmp(page, "mods") || !strcmp(page, "browse") ||
                 !strcmp(page, "library") || !strcmp(page, "toggle");
     InterlockedExchange(&active, !modal ? SERVICE_OTHER :
@@ -107,6 +115,30 @@ void ps5_mod_progress(size_t done, size_t total) {
         view.total = total;
     }
     ReleaseSRWLockExclusive(&lock);
+}
+
+int ps5_mod_download_cancel_state(void) {
+    AcquireSRWLockShared(&lock);
+    int state = dl_phase;
+    ReleaseSRWLockShared(&lock);
+    return state;
+}
+
+int ps5_mod_download_cancelled(void) { return ps5_mod_download_cancel_state() == 2; }
+
+/* Re-arming for a redirect never loses a pending request. */
+void ps5_mod_download_begin(void) {
+    AcquireSRWLockExclusive(&lock);
+    if (dl_phase == DL_IDLE && dl_screen()) dl_phase = DL_ACTIVE;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+int ps5_mod_download_finish(int redirect) {
+    AcquireSRWLockExclusive(&lock);
+    int cancelled = dl_phase == DL_CANCEL;
+    if (!redirect && !cancelled) dl_phase = DL_IDLE;
+    ReleaseSRWLockExclusive(&lock);
+    return cancelled;
 }
 
 int ps5_service_view(Ps5ServiceView *out) {
@@ -141,7 +173,10 @@ static void mod_input(int press) {
             return;
         }
     } else {
-        if (grid && (press & PS5_LIBRARY)) { answer = PS5_LIBRARY; return; }
+        if ((grid || (view.kind == MOD_FILES && view.hint[0])) && (press & PS5_LIBRARY)) {
+            answer = PS5_LIBRARY;
+            return;
+        }
         if (grid && (press & PS5_SEARCH)) { answer = PS5_SEARCH; return; }
         if ((press & PS5_PREV) && view.page > 1) { answer = PS5_PREV; return; }
         if ((press & PS5_NEXT) && view.page < view.pages) { answer = PS5_NEXT; return; }
@@ -179,6 +214,10 @@ void ps5_service_input(int buttons) {
     last_buttons = buttons;
     if (!buttons) armed = 1;
     if (view.kind) {
+        /* Only X (PS5_BACK) on an armed press cancels an active download. MOD_WAIT
+         * screens reset armed, so a held X never cancels or leaks to the next page. */
+        if (armed && (pressed & PS5_BACK) && dl_phase == DL_ACTIVE)
+            dl_phase = DL_CANCEL;
         if (armed && view.kind != MOD_WAIT && !answer && pressed) mod_input(pressed);
     } else if (armed && view.count && !answer) {
         if (pressed & (PS5_UP | PS5_DOWN))
@@ -199,6 +238,8 @@ int ps5_mod_choose(Ps5ServiceView *screen) {
     if (view.kind == MOD_LIBRARY || view.kind == MOD_CATALOG) view.count = view.card_count;
     if (view.index < 0 || view.index >= view.count) view.index = 0;
     answer = armed = last_buttons = 0;
+    if (!dl_screen()) dl_phase = DL_IDLE;
+    else if (dl_phase == DL_IDLE) dl_phase = DL_ACTIVE;
     ReleaseSRWLockExclusive(&lock);
     if (screen->kind == MOD_WAIT) return 0;
     for (;;) {

@@ -372,6 +372,25 @@ PyObject *smash_mod_view(PyObject *, PyObject *);
 PyObject *smash_mod_image(PyObject *, PyObject *);
 #include "../../../runtime/ps5/live_skins.h"
 #include "../../../runtime/ps5/mod_rules.h"
+#include "../../../runtime/ps5/net_mods.h"
+static PyObject *online_mods(PyObject *self, PyObject *args) {
+    PyObject *entries;
+    int patches;
+    if (!PyArg_ParseTuple(args, "O!i", &PyList_Type, &entries, &patches)) return NULL;
+    Py_ssize_t n = PyList_GET_SIZE(entries);
+    if (n > 4096) Py_RETURN_FALSE;
+    SsuNetMod *roots = calloc((size_t)n + 1, sizeof *roots);
+    if (!roots) return PyErr_NoMemory();
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (!PyArg_ParseTuple(PyList_GET_ITEM(entries, i), "ss", &roots[i].path, &roots[i].name)) {
+            free(roots);
+            return NULL;
+        }
+    }
+    int ok = ssu_prepare_net_mods(roots, (int)n, patches);
+    free(roots);
+    return PyBool_FromLong(ok);
+}
 static PyObject *local_skins(PyObject *self, PyObject *arg) {
     if (!ssu_local_set() || !PyList_Check(arg) || PyList_GET_SIZE(arg) > SSU_MAX_SKINS) Py_RETURN_FALSE;
     Ps5Skin pairs[SSU_MAX_SKINS];
@@ -416,6 +435,7 @@ static PyMethodDef functions[] = {
 #ifdef OPENSMASH_GAME_PLAYER
     {"mod_view",smash_mod_view,METH_VARARGS,NULL}, {"mod_image",smash_mod_image,METH_VARARGS,NULL},
     {"local_skins",local_skins,METH_O,NULL},
+    {"online_mods",online_mods,METH_VARARGS,NULL},
 #endif
     {"choose",smash_choose,METH_VARARGS,NULL}, {"http",smash_get_json,METH_VARARGS,NULL},
     {"zstd_compress",compress_mod,METH_VARARGS,NULL}, {"zstd_decompress",decompress_mod,METH_VARARGS,NULL},

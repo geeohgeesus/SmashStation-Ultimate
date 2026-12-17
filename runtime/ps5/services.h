@@ -10,7 +10,7 @@ enum {
     PS5_ACCEPT = 0x4000, PS5_BACK = 0x2000,
     PS5_PREV = 0x400, PS5_NEXT = 0x800, PS5_SEARCH = 0x1000, PS5_LIBRARY = 0x8000, PS5_DONE = 8
 };
-enum { MOD_CATALOG = 1, MOD_LIBRARY, MOD_FILES, MOD_KEYBOARD, MOD_WAIT, MOD_CONFIRM, MOD_MANAGE, MOD_NOTICE };
+enum { MOD_CATALOG = 1, MOD_LIBRARY, MOD_FILES, MOD_KEYBOARD, MOD_WAIT, MOD_CONFIRM, MOD_MANAGE, MOD_NOTICE, MOD_ABOUT };
 #define MOD_COLUMNS 4
 #define MOD_CARDS 8
 #define MOD_KEY_COLS 10
@@ -49,5 +49,12 @@ int ps5_mod_choose(Ps5ServiceView *screen);
 int ps5_mod_preview(int id, const unsigned char *data, size_t length);
 int ps5_mod_cached(int id);
 void ps5_mod_progress(size_t done, size_t total);
+/* GameBanana download cancel. State: 0 no active download, 1 downloading (X
+ * cancels), 2 cancel requested. download_begin/finish bracket each native
+ * download hop; a redirect hop keeps a cancel requested before or during it. */
+int ps5_mod_download_cancel_state(void);
+void ps5_mod_download_begin(void);
+int ps5_mod_download_cancelled(void);
+int ps5_mod_download_finish(int redirect);
 void ps5_mod_draw(const Ps5ServiceView *screen, float w, float h);
 void ps5_online_request(void);

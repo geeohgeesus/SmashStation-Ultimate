@@ -129,7 +129,7 @@ def online():
     if not ACCOUNT:
         raise ValueError("Choose a local PS5 user to sign in.")
     if mode != "ready":
-        notice("Local play", "Turn off local mods and set ARCropolis patches to Auto or Off. Close the game and reopen it from PS5 Home to play online.")
+        notice("Local play", "A PS5-only rule or an unverified mod is active. Disable it in Mods and reopen SSU. Check launch.log for details.")
         return False
     saved = read_private("session")
     if saved:
@@ -181,7 +181,7 @@ def lobby_status():
 # The native browser keeps input and drawing on the game's frame loop.
 # Catalog and file requests run on the service worker. A single replaceable
 # preview queue avoids a pile-up of requests when paging quickly.
-CATALOG, LIBRARY, FILES, KEYBOARD, WAIT, CONFIRM, MANAGE, NOTICE = range(1, 9)
+CATALOG, LIBRARY, FILES, KEYBOARD, WAIT, CONFIRM, MANAGE, NOTICE, ABOUT = range(1, 10)
 PREV, NEXT, SEARCH, INSTALLED, DONE = 0x400, 0x800, 0x1000, 0x8000, 8
 PER_PAGE = 8
 API = "https://gamebanana.com/apiv12/Mod/"
@@ -276,6 +276,73 @@ def _progress(stage, done=0, total=0):
     browser(WAIT, unit if total else "", page=done, pages=total, message=stage)
 
 
+def _description(mod):
+    """Read the author's profile text without loading links or embedded media."""
+    from html.parser import HTMLParser
+
+    class PlainText(HTMLParser):
+        hidden = None
+
+        def handle_starttag(self, tag, attrs):
+            if self.hidden:
+                return
+            if tag in ("script", "style", "iframe", "template"):
+                self.hidden = tag
+            elif tag == "li":
+                parts.append(" - ")
+            elif tag in ("br", "p", "div", "hr", "tr", "h1", "h2", "h3", "h4"):
+                parts.append(" ")
+
+        def handle_endtag(self, tag):
+            if self.hidden == tag:
+                self.hidden = None
+            if tag in ("p", "div", "li", "td", "h1", "h2", "h3", "h4"):
+                parts.append(" ")
+
+        def handle_data(self, text):
+            if not self.hidden:
+                parts.append(text)
+
+    for field in ("_sText", "_sDescription", "_sBlurb"):
+        value = mod.get(field)
+        if not isinstance(value, str) or not value:
+            continue
+        parts = []
+        try:
+            parser = PlainText()
+            parser.feed(value[:65536])
+            parser.close()
+        except (AssertionError, ValueError):
+            continue
+        text = " ".join("".join(parts).replace("\0", " ").split())
+        if text:
+            return text
+    return ""
+
+
+def _about(card, text):
+    # Each native row has 192 bytes. Keep words together when possible, never
+    # split a UTF-8 character, and bound the number of pages for huge posts.
+    raw = text.encode("utf-8", "replace")[:32768]
+    chunks = []
+    while raw:
+        end = min(len(raw), 138)
+        if end < len(raw):
+            space = raw.rfind(b" ", end//2, end+1)
+            if space >= 0:
+                end = space
+            while raw[end] & 0xc0 == 0x80:
+                end -= 1
+        chunks.append(raw[:end].decode("utf-8", "ignore"))
+        raw = raw[end:].lstrip()
+    page, pages = 1, (len(chunks)+3)//4
+    while chunks:
+        press, _, _ = browser(ABOUT, page=page, pages=pages, cards=[card], rows=chunks[4*page-4:4*page])
+        if press not in (PREV, NEXT):
+            return
+        page = min(pages, max(1, page+(1 if press == NEXT else -1)))
+
+
 def mod_files(item, card):
     import service_mods
 
@@ -297,12 +364,13 @@ def mod_files(item, card):
                          message="Luigi, costume 2 (c01). SSU handles the freeze effect locally. The Switch plugin stays out.")
         if result[:2] != (X, 0):
             return False
-        browser(WAIT, cards=[card], message="Installing resources for local play")
+        browser(WAIT, cards=[card], message="Installing mod resources")
         return True
     browser(WAIT, cards=[card], message="Checking available files")
     mod = public_json(API + "%d/ProfilePage" % card[0])
     if int(mod["_aGame"]["_idRow"]) != 6498 or int(mod.get("_idRow", card[0])) != card[0]:
         raise ValueError("This submission does not match the selected mod.")
+    description = _description(mod)
     files = [f for f in (mod.get("_aFiles") or []) if str(f.get("_sFile", "")).lower().endswith((".zip", ".7z", ".rar"))]
     if not files:
         types = sorted({os.path.splitext(str(f.get("_sFile", "")))[1].lower()[:10]
@@ -315,9 +383,13 @@ def mod_files(item, card):
     while True:
         part = files[(page-1)*5:page*5]
         names = [_size(f) + "   " + f["_sFile"] for f in part]
-        press, cursor, _ = browser(FILES, page=page, pages=pages, cursor=cursor, cards=[card], rows=names)
+        press, cursor, _ = browser(FILES, page=page, pages=pages, cursor=cursor, cards=[card], rows=names,
+                                   message=description[:260])
         if press == BACK:
             return
+        if press == INSTALLED and description:
+            _about(card, description)
+            continue
         if press in (PREV, NEXT):
             page = min(pages, max(1, page+(1 if press == NEXT else -1)))
             cursor = 0
@@ -327,12 +399,15 @@ def mod_files(item, card):
                                    message=chosen["_sFile"])
         if press != X or answer != 0:
             continue
-        _progress("Downloading mod")
+        browser(WAIT, "download", message="Downloading mod")
         ref = "GameBanana submission %d, file %d" % (card[0], chosen["_idRow"])
         native.log("Checking " + ref)
         try:
             key = service_mods.install(item, chosen, confirm_costume=confirm_costume, confirm_profile=confirm_profile,
                                        progress=_progress)
+        except InterruptedError:
+            native.log("Cancelled " + ref)
+            continue
         except TimeoutError as exc:
             native.log("Timed out " + ref)
             browser(NOTICE, rows=["Back"], message=str(exc))
@@ -347,7 +422,7 @@ def mod_files(item, card):
         limited = entry.get("costume_only")
         native.log("Installed " + ref + (" as costume only" if limited else " " + entry.get("profile", "")))
         browser(NOTICE, rows=["Back"], message="Costume only. Enable it in Installed." if limited else
-                "Installed. Open Installed to enable this mod for local play.")
+                "Installed. Enable it in Installed. Online players must run matching mods.")
         return
 
 
@@ -425,7 +500,7 @@ def toggle(key, card=None):
     book = service_mods.state()
     entry = book["installed"][key]
     active = key in book["enabled"]
-    action = "Disable" if active else "Enable for local play"
+    action = "Disable" if active else ("Enable for local play" if entry.get("profile") else "Enable")
     details = entry["file"]
     if entry.get("costume_only"):
         details = "Costume only. No moveset or extra fighter. " + ", ".join(entry["slots"][:3])
@@ -439,7 +514,7 @@ def toggle(key, card=None):
             return
     _progress("Disabling mod" if active else "Enabling mod")
     live = service_mods.enable(key, not active, progress=_progress)
-    native.log("Updated local mod selection")
+    native.log("Updated mod selection for next start")
     text = "Close and reopen SmashStation Ultimate from PS5 Home to apply this change."
     if live:
         text = "Local selection updated. Textures change when drawn again."
@@ -480,7 +555,7 @@ def home(user=-1):
     ACCOUNT = "/data/opensmash/account/%08x" % user if user >= 0 else None
     os.environ["OPENSMASH_SESSION_MODE"] = "local"
     book = service_mods.state()
-    if not ACCOUNT or book["enabled"] or service_mods.patches(book) == 1:
+    if not ACCOUNT or not service_mods.prepare_online(book, native):
         return "local"
     # Configure the relay before it reads settings once. No join until a fresh
     # ticket has been issued for this launch, even if an old ticket still exists.

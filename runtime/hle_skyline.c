@@ -1917,7 +1917,7 @@ void skyline_load_plugins(Cpu *c) {
     if (done++) return;
 #ifdef __PROSPERO__
     /* Configure the mounted data mods even without a desktop plugin list. */
-    const char *set = ssu_local_set();
+    const char *set = ssu_resource_set();
     if (set) {
         char list_path[256];
         paramconfig_install(c);

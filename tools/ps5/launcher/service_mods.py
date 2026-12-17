@@ -13,6 +13,7 @@ MIB = 1 << 20
 _mounted = ""
 _running = ()
 _at_boot = ()
+_net_selection = None
 
 
 def state():
@@ -58,6 +59,67 @@ def snapshot():
     book = state()
     return (patches(book), [(display_title(entry), k in book["enabled"], k in _running)
                             for k, entry in book["installed"].items()])
+
+
+def _net_roots(book):
+    """Map the applied overlay back to its original mod folders, in PC display names."""
+    if not book["enabled"]:
+        return []
+    import mods
+    generation = book["generation"]
+    if not re.fullmatch(r"set-[0-9]{1,20}", generation):
+        raise ValueError("Missing mod generation")
+    with open(os.path.join(ROOT, generation, "applied.json"), encoding="utf-8") as f:
+        applied = json.load(f)["mods"]
+    paths, roots, taken = [], [], set()
+    enabled = set(book["enabled"])
+    if len(enabled) != len(book["enabled"]):
+        raise ValueError("Duplicate mod entry")
+    # Allocate names in installation order, including disabled copies, as mods.install does.
+    labels = {}
+    for key, entry in book["installed"].items():
+        folders = entry["folders"]
+        base = mods.safe_name(entry["title"] or entry["file"])
+        for sub in folders:
+            leaf = entry.get("leaves", {}).get(sub, sub)
+            label = base if len(folders) == 1 else base + " - " + mods.safe_name(leaf)
+            final, index = label, 2
+            while final.casefold() in taken:
+                final, index = f"{label} ({index})", index + 1
+            taken.add(final.casefold())
+            labels[key, sub] = final
+    for key in book["enabled"]:
+        entry = book["installed"][key]
+        if entry.get("profile"):
+            raise ValueError("PS5-only gameplay rule")
+        if not re.fullmatch(r"[0-9]+-[0-9]+-[0-9a-f]{32}", key) or not entry["folders"]:
+            raise ValueError("Invalid mod key or empty pack")
+        for sub in entry["folders"]:
+            if not re.fullmatch(r"[0-9]{3,}", sub):
+                raise ValueError("Invalid mod folder")
+            path = os.path.join(ROOT, "files", key, sub)
+            if not os.path.isdir(path) or os.path.islink(path) or os.path.islink(os.path.dirname(path)):
+                raise ValueError("Missing mod folder")
+            paths.append(key + "/" + sub)
+            roots.append((path, labels[key, sub]))
+    if paths != applied or len(set(paths)) != len(paths) or len(paths) > 4096:
+        raise ValueError("Mounted mods do not match the last apply")
+    return roots
+
+
+def prepare_online(book, native):
+    """Freeze the JOIN list before sign-in. Never advertise a failed scan as stock."""
+    global _net_selection
+    _net_selection = None
+    try:
+        roots = _net_roots(book)
+        if native.online_mods(roots, patches(book)) is not True:
+            raise ValueError("Cannot verify the online mod list")
+        _net_selection = (book["generation"], tuple(book["enabled"]), roots, patches(book))
+        return True
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError, MemoryError) as exc:
+        native.log("Keeping this session local. Mod matching failed (%s)." % exc)
+        return False
 
 
 def archive_path(name, *, inspect_plugins=False):
@@ -247,8 +309,10 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         pack = os.path.join(tmp, "pack")
         os.mkdir(pack)
         folders = []
+        leaves = {}
         for i, root in reversed(list(enumerate(roots))):
             folder = "%03d" % i
+            leaves[folder] = "x" if root == unpacked else os.path.basename(root)
             os.rename(root, os.path.join(pack, folder))
             folders.append(folder)
         if progress:
@@ -256,7 +320,8 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         final = os.path.join(library, key)
         if not os.path.isdir(final):
             os.rename(pack, final)
-        book["installed"][key] = {"title": mod["_sName"], "file": file["_sFile"], "folders": sorted(folders), **info}
+        book["installed"][key] = {"title": mod["_sName"], "file": file["_sFile"],
+                                  "folders": sorted(folders), "leaves": leaves, **info}
         book["installed"][key]["author"] = (mod.get("_aSubmitter") or {}).get("_sName") or ""
         book["installed"][key]["category"] = (mod.get("_aRootCategory") or {}).get("_sName") or ""
         save(book)
@@ -406,14 +471,17 @@ def mount(base):
     global _mounted, _running, _at_boot
     book = state()
     generation = book["generation"]
-    for var in ("SSU_LOCAL_MOD_SET", "SSU_MOD_RULES"):
+    for var in ("SSU_LOCAL_MOD_SET", "SSU_ONLINE_MOD_SET", "SSU_MOD_RULES"):
         os.environ.pop(var, None)
+    online = os.environ.get("OPENSMASH_SESSION_MODE") in ("online", "ready")
+    if online and _net_selection != (generation, tuple(book["enabled"]), _net_roots(book), patches(book)):
+        raise ValueError("The mod selection changed during startup. Reopen SSU.")
     if not _mounted and os.path.isdir(ROOT):
         # The old process may have closed with its generation still mounted.
         for name in os.listdir(ROOT):
             if name != generation and re.fullmatch(r"set-[0-9]+", name):
                 shutil.rmtree(os.path.join(ROOT, name), ignore_errors=True)
-    if not book["enabled"] or os.environ.get("OPENSMASH_SESSION_MODE") in ("online", "ready"):
+    if not book["enabled"]:
         yield base
         return
     if not re.fullmatch(r"set-[0-9]+", generation):
@@ -424,13 +492,14 @@ def mount(base):
     _at_boot = _running
     try:
         # Only the currently mounted generation supplies runtime rules.
-        os.environ["SSU_LOCAL_MOD_SET"] = generation
-        if "ice_ball_c01" in rules:
+        os.environ["SSU_ONLINE_MOD_SET" if online else "SSU_LOCAL_MOD_SET"] = generation
+        if not online and "ice_ball_c01" in rules:
             os.environ["SSU_MOD_RULES"] = "ice_ball_c01"
         yield image
     finally:
         os.environ.pop("SSU_MOD_RULES", None)
         os.environ.pop("SSU_LOCAL_MOD_SET", None)
+        os.environ.pop("SSU_ONLINE_MOD_SET", None)
         _mounted, _running = "", ()
         _at_boot = ()
         image.close()

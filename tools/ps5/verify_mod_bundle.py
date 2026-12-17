@@ -50,6 +50,7 @@ import arc, services, service_mods, mods, mod_compat, mod_params, css_layout, cs
 import zipfile, io, xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 print("resource imports ready",len(table))
+assert services._description({"_sText": "<b>Skin</b> &amp; sound"}) == "Skin & sound"
 assert paramconfig.tomllib, "tomllib absent"
 values = paramconfig.tomllib.loads('kind="luigi"\nslots=[1]\n[[param_int]]\nparam="jump_count"\nvalue=3\n')
 entries = paramconfig.entries_from_toml(values)

@@ -32,6 +32,7 @@ def frozen_modules(work, sdk, source, console=False):
     modules = {f.relative_to(sdk/"cpython/Lib").as_posix():f for f in (sdk/"cpython/Lib").rglob("*.py")}
     for name in ("copy","contextlib","linecache","token","tokenize","_compression","datetime","_pydatetime","typing","string","__future__",
                  "argparse","base64","filecmp","fnmatch","gettext","glob","ipaddress","ntpath","pathlib",
+                 "_markupbase","html/__init__","html/entities","html/parser",
                  "shutil","threading","urllib/__init__","urllib/parse","zipfile/__init__",
                  "zipfile/_path/__init__","zipfile/_path/glob","importlib/__init__","importlib/util","importlib/_abc"):
         modules[name+".py"] = lib/(name+".py")
@@ -125,7 +126,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     (title/"sce_module").mkdir(exist_ok=True)
     meta = json.loads((kit/"title/sce_sys/param.json").read_text())
     meta.update(titleId=TITLE_ID, conceptId=TITLE_ID[4:], contentId=f"UP9000-{TITLE_ID}_00-OPENSMASHPS50001",
-                contentVersion="01.000.001")
+                contentVersion="01.000.002")
     meta["localizedParameters"] = {"defaultLanguage":"en-US","en-US":{"titleName":TITLE_NAME}}
     (title/"sce_sys/param.json").write_text(json.dumps(meta,indent=2)+"\n")
     shutil.copyfile(kit/"title/sce_module/libc.prx", title/"sce_module/libc.prx")

@@ -99,7 +99,7 @@ PyObject *smash_mod_view(PyObject *self, PyObject *args) {
     const char *query, *hint;
     if (!PyArg_ParseTuple(args, "isiiiO!O!s", &v.kind, &query, &v.page, &v.pages, &v.index,
                           &PyList_Type, &cards, &PyList_Type, &rows, &hint)) return NULL;
-    if (v.kind < MOD_CATALOG || v.kind > MOD_NOTICE || PyList_GET_SIZE(cards) > MOD_CARDS ||
+    if (v.kind < MOD_CATALOG || v.kind > MOD_ABOUT || PyList_GET_SIZE(cards) > MOD_CARDS ||
         PyList_GET_SIZE(rows) > PS5_SERVICE_ROWS)
         return PyErr_Format(PyExc_ValueError, "Invalid mod page");
     mod_text(v.query, sizeof v.query, query);
@@ -188,6 +188,9 @@ PyObject *smash_post_account(PyObject *self, PyObject *args) {
 typedef struct { FILE *file; Hacl_Hash_MD5_state_t *hash; size_t written, limit; } Download;
 static int save_chunk(void *ctx, const void *bytes, size_t size) {
     Download *d = ctx;
+#ifdef OPENSMASH_GAME_PLAYER
+    if (ps5_mod_download_cancelled()) return 0;
+#endif
     size_t wrote = fwrite(bytes, 1, size, d->file);
     d->written += wrote;
 #ifdef OPENSMASH_GAME_PLAYER
@@ -196,6 +199,10 @@ static int save_chunk(void *ctx, const void *bytes, size_t size) {
 #endif
     if (wrote != size) return 0;
     Hacl_Hash_MD5_update(d->hash, (uint8_t *)bytes, (uint32_t)size);
+#ifdef OPENSMASH_GAME_PLAYER
+    /* Also catch a cancel that arrived while writing the final chunk. */
+    if (ps5_mod_download_cancelled()) return 0;
+#endif
     return 1;
 }
 
@@ -207,16 +214,37 @@ PyObject *smash_download(PyObject *self, PyObject *args) {
     Download d = {0};
     d.limit = (size_t)limit;
 #ifdef OPENSMASH_GAME_PLAYER
+    int cancelled;
+    ps5_mod_download_begin();
     ps5_mod_progress(0, d.limit);
 #endif
     d.file = fopen(path, "wb");
-    if (!d.file) return PyErr_SetFromErrno(PyExc_OSError);
+    if (!d.file) {
+#ifdef OPENSMASH_GAME_PLAYER
+        ps5_mod_download_finish(0);
+#endif
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
     d.hash = Hacl_Hash_MD5_malloc();
-    if (!d.hash) { fclose(d.file); return PyErr_NoMemory(); }
+    if (!d.hash) {
+        fclose(d.file);
+#ifdef OPENSMASH_GAME_PLAYER
+        ps5_mod_download_finish(0);
+#endif
+        return PyErr_NoMemory();
+    }
     SmashHttpResult r;
     int ok;
     uint8_t hash[16];
     Py_BEGIN_ALLOW_THREADS
+#ifdef OPENSMASH_GAME_PLAYER
+    if (ps5_mod_download_cancelled()) {
+        /* Cancelled before this hop started (for example between redirects). */
+        memset(&r, 0, sizeof r);
+        r.step = "download cancelled";
+        ok = 0;
+    } else
+#endif
     ok = smash_http_download(url, d.limit, save_chunk, &d, &r);
     if (fclose(d.file) && ok) { r.step = "save download"; r.error = errno; ok = 0; }
 #ifdef OPENSMASH_GAME_PLAYER
@@ -226,7 +254,20 @@ PyObject *smash_download(PyObject *self, PyObject *args) {
 #endif
     Hacl_Hash_MD5_digest(d.hash, hash);
     Hacl_Hash_MD5_free(d.hash);
+#ifdef OPENSMASH_GAME_PLAYER
+    /* Checked after the transfer and close, so a cancel at the last byte
+     * still fails. Redirect hops keep a pending cancel for the next hop. */
+    int redirect = ok && (r.status == 301 || r.status == 302 || r.status == 303 ||
+                          r.status == 307 || r.status == 308);
+    cancelled = ps5_mod_download_finish(redirect);
+#endif
     Py_END_ALLOW_THREADS
+#ifdef OPENSMASH_GAME_PLAYER
+    if (cancelled) {
+        opensmash_log("Mod download: cancelled, %zu of %zu bytes", r.received, d.limit);
+        return PyErr_Format(PyExc_InterruptedError, "Download cancelled");
+    }
+#endif
     if (!ok) {
         opensmash_log("Mod download: %s failed (0x%x), %zu of %zu bytes",
                       r.step, (unsigned)r.error, r.received, d.limit);

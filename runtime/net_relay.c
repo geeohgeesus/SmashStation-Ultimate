@@ -94,6 +94,7 @@ typedef int SOCKET;
 #define closesocket close
 #endif
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,6 +105,10 @@ typedef int SOCKET;
 #include "host.h"
 #include "mod_diff.h"
 #include "net.h"
+#include "ps5/net_mods.h"
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+#include "mod_switch.h"
+#endif
 #ifdef __PROSPERO__
 #include "ps5/services.h"
 #endif
@@ -1882,7 +1887,7 @@ static int mod_file_hashed(const char *name) {
 }
 /* The sum over the files below dir (rel: their path in the mod, '/' between) of FNV-1a 64 of the path
  * in lower case, then of the size (8 bytes, little-endian): ssbu-recomp's tree_hash. */
-static u64 mod_tree_hash(const char *dir, const char *rel, int depth, int *files) {
+static u64 mod_tree_hash(const char *dir, const char *rel, int depth, int *files, int *ok) {
     u64 sum = 0;
     char sub[1024], r[1024];
 #ifdef _WIN32
@@ -1898,19 +1903,28 @@ static u64 mod_tree_hash(const char *dir, const char *rel, int depth, int *files
         snprintf(sub, sizeof sub, "%s/%s", dir, nm);
 #else
     DIR *dp = opendir(dir);
-    if (!dp) return 0;
-    for (struct dirent *de; (de = readdir(dp));) {
+    if (!dp) { *ok = 0; return 0; }
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dp);
+        if (!de) { if (errno) *ok = 0; break; }
         const char *nm = de->d_name;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
         struct stat st;
-        snprintf(sub, sizeof sub, "%s/%s", dir, nm);
-        if (stat(sub, &st)) continue;   /* (stat: a mod that is a link is read through it) */
+        if (snprintf(sub, sizeof sub, "%s/%s", dir, nm) >= (int)sizeof sub) { *ok = 0; continue; }
+#ifdef __PROSPERO__
+        if (lstat(sub, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) { *ok = 0; continue; }
+#else
+        if (stat(sub, &st)) { *ok = 0; continue; }   /* PC installs can be links. */
+#endif
         int isdir = S_ISDIR(st.st_mode);
         u64 size = (u64)st.st_size;
 #endif
         if (strcmp(nm, ".") && strcmp(nm, "..")) {
             snprintf(r, sizeof r, "%s%s%s", rel, *rel ? "/" : "", nm);
             if (isdir) {
-                if (depth < 16) sum += mod_tree_hash(sub, r, depth + 1, files);
+                if (depth < 16) sum += mod_tree_hash(sub, r, depth + 1, files, ok);
+                else *ok = 0;
             } else if (mod_file_hashed(nm)) {
                 u8 le[8];
                 for (char *s = r; *s; s++) *s = (char)tolower((unsigned char)*s);
@@ -1972,16 +1986,12 @@ static int applied_mods(const char *js, char (*out)[256], int max) {
 }
 typedef struct ModSum { char name[MOD_NAME + 1]; u32 hash; } ModSum;
 static int modsum_cmp(const void *a, const void *b) { return _stricmp(((const ModSum *)a)->name, ((const ModSum *)b)->name); }
-/* mod_set from the last apply's mods, once (a game started before an apply keeps the set it started with) */
-static void mod_set_make(void) {
-    static int done;
-    if (done) return;
-    done = 1;
-    const char *data = rt_data_dir ? rt_data_dir : "dump/modules";
+/* Both launchers use the same hash, sorting, patch marker and overflow entry.
+ * A PS5 overlay has physical paths separate from the PC install names. */
+static int pc_mod_roots(const char *data, char names[][256]) {
     char path[1024];
     static char js[1 << 20];
-    static char names[4096][256];
-    int count = 0, code = rt_code_patches_on();
+    int count = 0;
     snprintf(path, sizeof path, "%s/../mods/applied.json", data);
     FILE *f = fopen(path, "rb");
     js[0] = 0;
@@ -1996,10 +2006,17 @@ static void mod_set_make(void) {
         if ((f = fopen(path, "rb"))) { cfg[fread(cfg, 1, sizeof cfg - 1, f)] = 0; fclose(f); }
         if (strstr(cfg, "romfs_mods.layers") || strstr(js, "\"arcropolis\": true")) count = applied_mods(js, names, 4096);
     }
+    return count;
+}
+static int mod_set_build(const SsuNetMod *roots, int count, int code) {
+    const char *data = rt_data_dir ? rt_data_dir : "dump/modules";
+    static char names[4096][256];
+    if (!roots) count = pc_mod_roots(data, names);
+    if (!count && !code) { mod_set[0] = 0; mod_set_len = 1; return 1; }
     /* ARCropolis' code patches, on (rt_code_patches_on): an entry of their own, so a game with them and
      * one without are parted, and the room browser says so (mod_diff.h) */
     ModSum *m = count + code ? calloc((size_t)(count + code), sizeof *m) : NULL;
-    if (!m) return;
+    if (!m) return 0;
     if (code) {
         snprintf(m[count].name, sizeof m[count].name, "%s", MOD_CODE_PATCHES);
         u64 h = fnv64(FNV0, "WindowSmash: ARCropolis code patches, 13.0.5", 45);
@@ -2009,11 +2026,13 @@ static void mod_set_make(void) {
     count += code;
     for (int i = 0; i < applied; i++) {
         char dir[1024];
-        int files = 0;
-        snprintf(dir, sizeof dir, "%s/../../mods/%s", data, names[i]);
-        u64 h = mod_tree_hash(dir, "", 0, &files);
+        int files = 0, ok = 1;
+        const char *label = roots ? roots[i].name : names[i];
+        if (!roots) snprintf(dir, sizeof dir, "%s/../../mods/%s", data, label);
+        u64 h = mod_tree_hash(roots ? roots[i].path : dir, "", 0, &files, &ok);
+        if (roots && (!ok || !files || !label[0])) { free(m); return 0; }
         size_t k = 0;
-        for (const char *s = names[i]; *s && k < MOD_NAME; s++) m[i].name[k++] = (u8)*s >= 0x20 && *s != ',' ? *s : ' ';
+        for (const char *s = label; *s && k < MOD_NAME; s++) m[i].name[k++] = (u8)*s >= 0x20 && *s != ',' ? *s : ' ';
         m[i].name[k] = 0;
         m[i].hash = (u32)(h ^ h >> 32);
     }
@@ -2044,9 +2063,28 @@ static void mod_set_make(void) {
         w += 5 + l;
     }
     mod_set_len = (int)(w - mod_set);
-    fprintf(stderr, "[online] mods: %d applied (dump/mods/applied.json)%s: a mod set of %d entr%s\n", applied, code ? ", code patches on" : "",
+    fprintf(stderr, "[online] mods: %d applied%s: a mod set of %d entr%s\n", applied, code ? ", code patches on" : "",
            mod_set[0], mod_set[0] == 1 ? "y" : "ies");
     free(m);
+    return 1;
+}
+
+/* Prepare before any network thread starts. Pending in-game changes must never
+ * change what this process advertises in Rooms, JOIN or Battle Arenas. */
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+int ssu_prepare_net_mods(const SsuNetMod *roots, int count, int patches) {
+    if (!roots || count < 0 || count > 4096 || patches < -1 || patches > 1) return 0;
+    return mod_set_build(roots, count, mod_switch_code_patches(patches, count));
+}
+#endif
+
+static void mod_set_make(void) {
+#ifndef __PROSPERO__
+    static int done;
+    if (done) return;
+    done = 1;
+    mod_set_build(NULL, 0, rt_code_patches_on());
+#endif
 }
 
 /* (the in-game NEX server's gatherings, hle_online.c) who may meet whom, as one short key: the game build, the lobby

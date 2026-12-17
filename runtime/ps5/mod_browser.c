@@ -27,6 +27,7 @@ static void background(const Ps5ServiceView *v) {
     const char *tab=v->kind==MOD_KEYBOARD ? "SEARCH" :
                     v->kind==MOD_LIBRARY ? "INSTALLED" :
                     v->kind==MOD_FILES ? "MOD DETAILS" :
+                    v->kind==MOD_ABOUT ? "DESCRIPTION" :
                     v->kind==MOD_MANAGE ? "MANAGE MOD" :
                     v->kind==MOD_CONFIRM ? "INSTALL MOD" : "GAMEBANANA";
     text(596,57,39,314,YELLOW,1,tab);
@@ -123,15 +124,24 @@ static void keyboard(const Ps5ServiceView *v) {
 
 static void files(const Ps5ServiceView *v) {
     const Ps5ModCard *c=v->cards;
-    box(94,206,886,502,INK);
-    picture(c->id,99,211,876,492,1);
-    wrap(96,738,36,879,WHITE,2,c->name);
+    int pick=v->kind==MOD_FILES;
+    int preview=pick && v->hint[0];
+    if (preview) {
+        box(100,180,778,442,INK);
+        picture(c->id,105,185,768,432,1);
+        wrap(100,642,34,872,WHITE,2,c->name);
+        wrap(100,774,27,870,PAPER,5,v->hint);
+        hint(510,'S',"Description");
+    } else {
+        box(94,206,886,502,INK);
+        picture(c->id,99,211,876,492,1);
+        wrap(96,738,36,879,WHITE,2,c->name);
+    }
     if (c->author[0]) {
         char by[156];
         snprintf(by,sizeof by,"by %s",c->author);
-        text(96,841,28,867,BLUE,0,by);
+        text(100,preview?729:841,28,867,BLUE,0,by);
     }
-    int pick=v->kind==MOD_FILES;
     text(1044,205,40,775,YELLOW,1,pick?"SELECT A FILE":v->kind==MOD_MANAGE?"INSTALLED FILE":
         !strcmp(v->query,"costume")?"COSTUME ONLY":!strcmp(v->query,"compatible")?"LOCAL GAMEPLAY":"CONFIRM DOWNLOAD");
     if (!pick) wrap(1045,304,29,765,WHITE,3,v->hint);
@@ -144,7 +154,7 @@ static void files(const Ps5ServiceView *v) {
     if (pick && v->count) wrap(1042,815,25,773,WHITE,3,v->rows[v->index]);
     if (!pick) wrap(1042,755,28,758,WHITE,3,v->kind==MOD_MANAGE ?
         "Changes apply after you close and reopen the game." :
-        "New mods start disabled. Enable them in Installed for local play.");
+        "Enable mods in Installed. Online players need matching mods.");
     hint(114,'O',"Select");
     hint(1472,'X',"Back");
 }
@@ -193,7 +203,22 @@ void ps5_mod_draw(const Ps5ServiceView *v, float w, float h) {
     case MOD_LIBRARY: case MOD_CATALOG: grid(v); break;
     case MOD_KEYBOARD: keyboard(v); break;
     case MOD_FILES: case MOD_MANAGE: case MOD_CONFIRM: files(v); break;
-    case MOD_WAIT: waiting(v,(unsigned)(GetTickCount64()%1200)); break;
+    case MOD_ABOUT:
+        box(91,190,1738,708,INK);
+        box(91,190,10,708,YELLOW);
+        text(149,232,42,1614,YELLOW,1,v->cards[0].name);
+        text(149,292,27,1614,BLUE,0,v->cards[0].author);
+        for (int i=0;i<v->count && i<4;++i)
+            wrap(149,356+i*131,29,1614,PAPER,3,v->rows[i]);
+        hint(114,'X',"Back to files");
+        break;
+    case MOD_WAIT: {
+        waiting(v,(unsigned)(GetTickCount64()%1200));
+        int state=ps5_mod_download_cancel_state();
+        if (state==1) hint(1472,'X',"Cancel");
+        else if (state==2) text(1472,990,28,300,WHITE,0,"Cancelling...");
+        break;
+    }
     default:
         for (int j=0;j<3;++j) slash(890+j*43,417,30,61,26,j==1?YELLOW:RED);
         centered(960,523,39,1650,WHITE,0,v->hint);

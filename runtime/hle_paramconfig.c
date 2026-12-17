@@ -265,7 +265,7 @@ static void skip_ws(const char **pp) {
 static void load_dump(void) {
     char path[1200];
 #ifdef __PROSPERO__
-    const char *set = ssu_local_set();
+    const char *set = ssu_resource_set();
     if (!set) return;
     snprintf(path, sizeof path, "/data/opensmash/marketplace/%s/paramconfig.json", set);
 #else

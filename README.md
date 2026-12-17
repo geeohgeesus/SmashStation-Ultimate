@@ -4,7 +4,7 @@
 
 <h1 align="center">SmashStation Ultimate (SSU)</h1>
 
-<p align="center"><strong>V1.0.1</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
+<p align="center"><strong>V1.0.2</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
 
 SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Put your own game backup and 13.0.5 update in the app folder and open **SmashStation Ultimate** from Home. The PS5 builds the game, prepares the fighter roster and saves the result. After that, the same tile starts the game. The entire build runs on the console.
 
@@ -36,7 +36,7 @@ The download contains the PS5 app and build tools. You supply the game, update, 
 
 ## Install and play
 
-**Updating from 1.0.0?** Version 1.0.1 fixes a GameBanana timeout that could appear at 100%. Close SSU, extract [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.1/PPSA96505.zip) and copy `eboot.bin` and `sce_sys/param.json` into the same locations in your existing `PPSA96505` folder. Keep the app on its current drive and leave your game files and `/data/opensmash/` in place. SSU reuses a valid compiled game. Test 1 users already have the same executable.
+**Updating from 1.0.0 or 1.0.1?** Close SSU from PS5 Home, extract [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.2/PPSA96505.zip) and copy `eboot.bin`, `opensmash-player.a` and `sce_sys/param.json` into the same locations in your existing `PPSA96505` folder. Keep your game files and `/data/opensmash/` in place. SSU reuses a valid compiled game.
 
 ### New installation
 
@@ -86,6 +86,8 @@ The PS5 compiles the main program, two SDK modules and 98 fighter and shared mod
 | Settings | D-pad left / right | Change a value |
 | Mod browser | Triangle / Square | Search / switch between GameBanana and Installed |
 | GameBanana | L1 / R1 | Previous / next page |
+| Mod file list | Square | Read the author's description. Use L1 / R1 to turn pages and X to return. |
+| Mod download | X | Cancel and return to the file list |
 
 ## Debug menu
 
@@ -109,16 +111,22 @@ Choose **Online** on the game’s main menu. SSU uses the same OpenSmash account
 - **Local Wireless** also shows rooms through OpenSmash. The PS5 test confirmed room discovery.
 - **Settings → Online** has account controls, regional lobby information and sign-out. Sign-out takes effect on the next launch.
 
-**Switching back from mods** — Disable all local mods, set **ARCropolis code patches** to **Auto** or **Off**, then close the app from PS5 Home and reopen it. SSU keeps modded sessions local. OpenSmash runs these services independently of Nintendo Switch Online and PlayStation Network.
+### Playing with the same mods
+
+1. Both players should install the **same files** and enable the same mods, including reskins. Leave **ARCropolis code patches** on **Auto** on both systems unless a mod requires another setting. The active patch state must match.
+2. Close SSU from PS5 Home and reopen it. PC players should also restart after changes. **Settings → Mods → Running now** shows what the current session is using. Changes for the next launch leave the current online session unchanged.
+3. Check **Settings → Lobby → Rooms** for missing or different mods. A costume-only install can differ from a PC install with the full plugin. If a mod uses an SSU-only gameplay rule or SSU cannot verify its files, the session stays local.
+
+For an unmodded room, disable all mods, set code patches to **Auto** or **Off**, then restart. OpenSmash runs these services independently of Nintendo Switch Online and PlayStation Network.
 
 ## Mods
 
 Select the **GameBanana** shopping bag beside **Online** on the main menu. It replaces the Nintendo eShop shortcut and opens a grid of mod previews. **Settings → Mods** opens the same library.
 
-1. Browse the picture grid or press **Triangle** to search. **L1 / R1** changes pages. Select a mod with **Circle** to preview it and choose a download.
-2. SSU checks the download, unpacks compatible files and adds the mod to **Installed**. New downloads start **off**.
-3. Press **Square** to open **Installed**, select the mod and choose **Enable for local play**. For a costume, select the fighter and color listed by the author. Slot `c00` is the first color, `c01` the second.
-4. Some matching texture swaps apply when the game next draws them. If SSU says **Next launch**, finish the match, close the app from Home and reopen it. To undo the change, choose **Disable** in the same library.
+1. Browse the picture grid or press **Triangle** to search. Select a mod with **Circle** to see its files. When a description is available, press **Square** to read it and **X** to return to your selected file.
+2. Choose a file and confirm. Press **X** during the download to cancel. A stalled transfer may take until the current network read returns. SSU removes the partial file. Completed downloads are checked, unpacked and added to **Installed** with the new mod switched **off**.
+3. From the grid, press **Square** to open **Installed**, select the mod and choose **Enable**. For a costume, select the fighter and color listed by the author. Slot `c00` is the first color, `c01` the second.
+4. If SSU says **Next launch**, finish the match, close the app from Home and reopen it. To undo the change, choose **Disable** in the same library. Mods marked **Enable for local play** use a PS5-specific rule.
 
 If a download stalls, SSU waits up to 30 seconds for more data. If it times out, note the percentage, dismiss the message and select the same file to retry. SSU checks the expected size and checksum before unpacking.
 
@@ -136,7 +144,7 @@ These results cover development builds on a base PS5 running firmware 13.60.
 | Frame rate | SSU targets 60 fps. On Big Battlefield, active gameplay averaged 60 fps in a 1v1, 59.9 with four fighters and 48.1 with eight. These are single local matches with CPU opponents. Large fights, interactive stages and first-time effects can still stutter. |
 | Loading | Large modules can appear idle during the build. Custom costumes and mod file checks can also pause the game briefly. |
 | Graphics | Some stages and effects can appear late. A costume-specific projectile tint can still show part of the original effect. |
-| Online | Sign-in, arena discovery, joining a room and a private match were tested. Service availability depends on OpenSmash. |
+| Online | Sign-in, room discovery and an unmodded private PS5-to-PC match were tested. Version 1.0.2 passed local relay tests for matching mods and refusal of different mods or patch settings. A live modded PS5-to-PC match still needs confirmation. |
 | Mods | A successful download confirms the archive passed the installer checks. Individual costumes, effects and dependencies still vary by mod. |
 
 ### Untested
