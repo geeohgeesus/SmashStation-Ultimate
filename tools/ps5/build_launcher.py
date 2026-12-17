@@ -125,7 +125,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     (title/"sce_module").mkdir(exist_ok=True)
     meta = json.loads((kit/"title/sce_sys/param.json").read_text())
     meta.update(titleId=TITLE_ID, conceptId=TITLE_ID[4:], contentId=f"UP9000-{TITLE_ID}_00-OPENSMASHPS50001",
-                contentVersion="01.000.000")
+                contentVersion="01.000.001")
     meta["localizedParameters"] = {"defaultLanguage":"en-US","en-US":{"titleName":TITLE_NAME}}
     (title/"sce_sys/param.json").write_text(json.dumps(meta,indent=2)+"\n")
     shutil.copyfile(kit/"title/sce_module/libc.prx", title/"sce_module/libc.prx")

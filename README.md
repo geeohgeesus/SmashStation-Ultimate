@@ -4,7 +4,7 @@
 
 <h1 align="center">SmashStation Ultimate (SSU)</h1>
 
-<p align="center"><strong>V1.0.0</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
+<p align="center"><strong>V1.0.1</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
 
 SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Put your own game backup and 13.0.5 update in the app folder and open **SmashStation Ultimate** from Home. The PS5 builds the game, prepares the fighter roster and saves the result. After that, the same tile starts the game. The entire build runs on the console.
 
@@ -35,6 +35,10 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
 The download contains the PS5 app and build tools. You supply the game, update, DLC and any required keys. Keep these files private.
 
 ## Install and play
+
+**Updating from 1.0.0?** Version 1.0.1 fixes a GameBanana timeout that could appear at 100%. Close SSU, extract [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.1/PPSA96505.zip) and copy `eboot.bin` and `sce_sys/param.json` into the same locations in your existing `PPSA96505` folder. Keep the app on its current drive and leave your game files and `/data/opensmash/` in place. SSU reuses a valid compiled game. Test 1 users already have the same executable.
+
+### New installation
 
 1. Start **ShadowMount**. Extract **`PPSA96505.zip`** once. The ZIP already contains the `PPSA96505` folder.
 2. Open that folder and find **`eboot.bin`**. Put your extracted `.xci`, 13.0.5 update `.nsp`, individual DLC `.nsp` files and any required `prod.keys` **right beside it**. Keep all the app files from the ZIP.
@@ -115,6 +119,8 @@ Select the **GameBanana** shopping bag beside **Online** on the main menu. It re
 2. SSU checks the download, unpacks compatible files and adds the mod to **Installed**. New downloads start **off**.
 3. Press **Square** to open **Installed**, select the mod and choose **Enable for local play**. For a costume, select the fighter and color listed by the author. Slot `c00` is the first color, `c01` the second.
 4. Some matching texture swaps apply when the game next draws them. If SSU says **Next launch**, finish the match, close the app from Home and reopen it. To undo the change, choose **Disable** in the same library.
+
+If a download stalls, SSU waits up to 30 seconds for more data. If it times out, note the percentage, dismiss the message and select the same file to retry. SSU checks the expected size and checksum before unpacking.
 
 **Installed** counts downloads. **On** counts mods selected for the next launch. **Running now** shows what the current game has loaded. Leave **ARCropolis code patches** on **Auto** for extra costume slots when playing with mods.
 
