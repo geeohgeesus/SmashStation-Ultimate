@@ -52,8 +52,17 @@ python -m unittest \
   test_ps5_cache_compat test_ps5_link_window test_ps5_services test_ps5_mod_params \
   test_ps5_launcher test_ps5_fighter_outline test_ps5_game_card test_ps5_revisions \
   test_mod_switch.Headers test_ps5_full_program test_ps5_unit_queue \
-  test_ps5_standalone test_gpu_hotpaths test_ps5_texture_samples
+  test_ps5_standalone test_gpu_hotpaths test_ps5_texture_samples \
+  test_ps5_skyline test_ps5_net_mods test_ps5_stages
+cc -std=c11 -Wall -Werror tests/test_stage_routes.c -o "$out/test_stage_routes"
+"$out/test_stage_routes"
 ```
+
+## Added stages
+
+For local play, `tools/stage_mods.py` parses compatible CSK stage definitions. The mod installer validates the clone and resource entries, applies stage and series rows to the overlay, and writes the three form mappings to `stages.bin` in the same mod set. Each record maps a UI stage and a stage place to resource hashes. The PS5 loader checks the active set before reading the file. SSU keeps added slots out of online sessions.
+
+On hardware, check the `[stages]` messages in `player.log`. Registration confirms that the runtime read the mappings. Test the added tile in each form, then choose the original stage in the same form and confirm the original resources return. Also try a replacement-only pack and check that it uses its existing tile.
 
 ## Local plugin builds
 

@@ -68,6 +68,19 @@ def snapshot():
                             for k, entry in book["installed"].items()])
 
 
+def stage_routes(book):
+    gen = book.get("generation", "")
+    if not book["enabled"] or not re.fullmatch(r"set-[0-9]{1,20}", gen):
+        return False
+    try:
+        st = entry_stat(os.path.join(ROOT, gen, "stages.bin"))
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or not 72 <= st.st_size <= 6152 or st.st_size % 64 != 8:
+        raise ValueError("Invalid stage resources. Re-enable your stage mod.")
+    return True
+
+
 def _net_roots(book):
     """Map the applied overlay back to its original mod folders, in PC display names."""
     if not book["enabled"]:
@@ -76,6 +89,8 @@ def _net_roots(book):
     generation = book["generation"]
     if not re.fullmatch(r"set-[0-9]{1,20}", generation):
         raise ValueError("Missing mod generation")
+    if stage_routes(book):
+        raise ValueError("Added stage slots require local play")
     with open(os.path.join(ROOT, generation, "applied.json"), encoding="utf-8") as f:
         applied = json.load(f)["mods"]
     paths, roots, taken = [], [], set()
@@ -545,7 +560,12 @@ def mount(base):
         return
     plugin_set = os.environ.get("SSU_SKYLINE_GENERATION")
     needs_plugins = any(book["installed"][k].get("skyline") for k in book["enabled"])
-    if (needs_plugins or plugin_set) and (online or not needs_plugins or plugin_set != generation):
+    stages = stage_routes(book)
+    if (stages or os.environ.get("SSU_STAGE_GENERATION")) and (
+            online or not stages or os.environ.get("SSU_STAGE_GENERATION") != generation or
+            (os.environ.get("SSU_STAGE_ONLY") == "1") != (not needs_plugins)):
+        raise ValueError("Stage selection changed. Restart SSU to load the right stage files.")
+    if (needs_plugins or stages or plugin_set) and (online or not (needs_plugins or stages) or plugin_set != generation):
         raise ValueError("Plugin selection changed. Restart SSU to load the correct player.")
     if online and _net_selection != (generation, tuple(book["enabled"]), _net_roots(book), patches(book)):
         raise ValueError("The mod selection changed during startup. Reopen SSU.")
@@ -714,13 +734,14 @@ def apply_enabled(book, enabled, progress=None, *, at_start=False):
             base_map = os.path.join(folder, "base.layers")
             with player_filesystem(with_mods=False) as base:
                 write_layers(base_map, base.size, [(0, 0, 0)])
-                previous_effects = mods.ONE_SLOT_PLUGIN
+                previous_effects, previous_stages = mods.ONE_SLOT_PLUGIN, mods.STAGES
                 try:
                     mods.ONE_SLOT_PLUGIN = bool(plugins)
+                    mods.STAGES = True
                     summary = mods._apply(tree, base, ["layered", base_map, "@backup"], {}, names,
                                           native.log, lambda _: ModImage(base, folder), progress=progress)
                 finally:
-                    mods.ONE_SLOT_PLUGIN = previous_effects
+                    mods.ONE_SLOT_PLUGIN, mods.STAGES = previous_effects, previous_stages
             if not summary["files"] and not params and not any(summary.get("merged", {}).values()):
                 raise ValueError("No resources in this mod apply to this game")
         except BaseException:

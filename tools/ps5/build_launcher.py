@@ -42,7 +42,7 @@ def frozen_modules(work, sdk, source, console=False):
     for path in (lib/"tomllib").glob("*.py"):
         modules["tomllib/"+path.name] = path
     for name in ("paramconfig","paramconfig_kinds","game_version","lift","a64","lift_simd","regcache","partition_table","nso","funcs","nca","boot_layout",
-                 "recomp","eh","arc_header","arc_index","romfs_patch","unlock_all","arc","mods","csk","msbt","prc","css_layout"):
+                 "recomp","eh","arc_header","arc_index","romfs_patch","unlock_all","arc","mods","stage_mods","csk","msbt","prc","css_layout"):
         modules[name+".py"] = ROOT/"tools"/(name+".py")
     modules["patch_metadata.py"] = HERE/"patch_metadata.py"
     config = json.loads((ROOT/"OpenSmash.Core/account_service.json").read_text())
@@ -145,7 +145,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     (title/"sce_module").mkdir(exist_ok=True)
     meta = json.loads((kit/"title/sce_sys/param.json").read_text())
     meta.update(titleId=TITLE_ID, conceptId=TITLE_ID[4:], contentId=f"UP9000-{TITLE_ID}_00-OPENSMASHPS50001",
-                contentVersion="01.000.003")
+                contentVersion="01.000.004")
     meta["localizedParameters"] = {"defaultLanguage":"en-US","en-US":{"titleName":TITLE_NAME}}
     (title/"sce_sys/param.json").write_text(json.dumps(meta,indent=2)+"\n")
     shutil.copyfile(kit/"title/sce_module/libc.prx", title/"sce_module/libc.prx")

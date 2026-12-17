@@ -710,6 +710,43 @@ static Agent agent_of(u64 object, int kind) {
 #include "ps5/skyline_order.h"
 int rt_ssu_plugin_linked(const char *name);
 
+#include "ps5/stage_routes.h"
+static SsuStageRoutes ssu_stages;
+
+static void ssu_stage_selected(Cpu *c, u64 unused) {
+    (void)unused;
+    ssu_stage_pick(&ssu_stages, (u32)c->x[23], c->x[8]);
+}
+
+static void ssu_stage_requested(Cpu *c, u64 unused) {
+    (void)unused;
+    u64 slot = c->x[0];
+    u32 index = (u32)c->x[1];
+    int change = ssu_stage_load(&ssu_stages, P(SsuStageRow, MAIN_BASE + SSU_STAGE_TABLE), slot, index);
+    if (change)
+        fprintf(stderr, "[stages] slot %u, row %u, UI %llx: %s\n", (unsigned)slot, index,
+                (unsigned long long)ssu_stages.picks[slot], change > 0 ? "redirected" : "stock restored");
+}
+
+static void ssu_install_stages(void) {
+    const char *set = ssu_local_set();
+    const char *ready = getenv("SSU_STAGE_GENERATION");
+    if (!set || !ready || strcmp(set, ready)) return;
+    char path[256];
+    snprintf(path, sizeof path, "/data/opensmash/marketplace/%s/stages.bin", set);
+    FILE *file = fopen(path, "rb");
+    int valid = file && ssu_stage_read(&ssu_stages, file, P(SsuStageRow, MAIN_BASE + SSU_STAGE_TABLE));
+    if (file) fclose(file);
+    if (!valid) {
+        fprintf(stderr, "[stages] invalid stage table. No resources redirected.\n");
+        return;
+    }
+    add_inline_hook(MAIN_BASE + SSU_STAGE_PICK, 0, ssu_stage_selected, 0);
+    add_inline_hook(MAIN_BASE + SSU_STAGE_LOAD, 0, ssu_stage_requested, 0);
+    fprintf(stderr, "[stages] registered %u local routes\n", ssu_stages.count);
+}
+
+
 /* Keep the script's timing, damage and hit boxes. Change only its elemental
  * tag on a temporary value. No downloaded code is mapped or called. */
 static GuestFn *ssu_push_original, *ssu_clear_original, *ssu_follow_original;
@@ -1920,10 +1957,11 @@ void skyline_load_plugins(Cpu *c) {
     /* Configure the mounted data mods even without a desktop plugin list. */
     const char *set = ssu_resource_set();
     if (!set) return;
+    ssu_install_stages();
     const char *plugin_list[64];
     int plugin_count = ssu_skyline_order(plugin_list, rt_ssu_plugin_linked);
     if (!plugin_count) {
-        if (ssu_skyline_active()) rt_fatal("Incomplete SSU plugin table");
+        if (ssu_skyline_active() && !ssu_stage_only()) rt_fatal("Incomplete SSU plugin table");
         char list_path[256];
         paramconfig_install(c);
         snprintf(list_path, sizeof list_path,

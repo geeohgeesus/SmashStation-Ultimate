@@ -100,6 +100,7 @@ from nca import RomfsImage, read_layers, write_layers  # noqa: E402
 import msbt  # noqa: E402
 import prc  # noqa: E402
 import csk  # noqa: E402
+import stage_mods  # noqa: E402   (added stages: database/*.json)
 
 try:
     from compression.zstd import CompressionParameter, compress as zstd_compress   # Python 3.14
@@ -701,6 +702,10 @@ LINKED = [("eflame", "elight", "element"), ("ptrainer", "pzenigame", "pfushigiso
 # directory), the game stops loading the fighter - so they are left out, the fighter's own effects used
 ONE_SLOT_PLUGIN = False   # (apply: the One Slot Effects plugin is among the standard plugins, <tree>/skyline/plugins, so
                           # a costume's own effect file goes in as a new file, as ARCropolis adds it on the console)
+STAGES = False   # (apply: added stages - a mod's database/*.json, the CSK Collection's - become rows of ui_stage_db and
+                 # ui_series_db and <work>/stages.bin for the runtime: tools/stage_mods.py. Set by tools/ps5/launcher/
+                 # service_mods.py for a runtime that reads stages.bin; off, a database/*.json is left out as before)
+STAGE_MARK = "(added stages)"   # (the patch entry that puts them into the databases)
 ONE_SLOT_EFFECT = re.compile(r"^effect/fighter/[^/]+/ef_[^/]+_c\d+\.eff$", re.I)   # a costume slot in a directory's path (fighter/mario/c08, .../c08/camera)
 
 
@@ -1884,6 +1889,15 @@ def mod_config(tree, names):
                 cfg = json.load(f)
         except (OSError, ValueError) as e:
             raise Error(f"{name}: its config.json can't be read ({e})")
+        # Some ARCropolis maps spell the share keys with underscores.
+        # Resolve aliases before Table.use_config builds the actual archive, not just during validation.
+        if STAGES and os.path.isdir(os.path.join(tree.mods, name, "database")):
+            for key in ("share-to-vanilla", "share-to-added", "new-dir-infos", "new-dir-files", "new-dir-infos-base"):
+                alias = key.replace("-", "_")
+                if alias in cfg:
+                    if key in cfg and cfg[alias] != cfg[key]:
+                        raise Error(f"{name}: ambiguous {key} entries")
+                    cfg[key] = cfg[alias]
         out["new-dir-infos"] += [d for d in cfg.get("new-dir-infos", []) if d not in out["new-dir-infos"]]
         out["unshare-blacklist"] += [p for p in cfg.get("unshare-blacklist", []) if p not in out["unshare-blacklist"]]
         out["new-dir-infos-base"].update(cfg.get("new-dir-infos-base", {}))
@@ -2151,6 +2165,80 @@ def apply(tree, log=print):
         close_image(image)
     sync_plugins(tree, log)
     return result
+
+
+def stage_prepare(table, config, added, stage_files, log):
+    """The turned-on mods' database/*.json (added stages) as one checked plan (tools/stage_mods.py), or
+    None without any. Anything wrong stops the apply (Error): never a tile that loads another stage."""
+    if not stage_files:
+        return None
+    parsed = []
+    try:
+        for name, path, src in stage_files:
+            with open(src, "rb") as f:
+                raw = f.read(stage_mods.MAX_JSON + 1)
+            one = stage_mods.parse(raw, f"{name}: {path}")
+            if one is None:
+                log(f"{name}: {path}: not an added stage (another plugin's database file): left alone")
+                continue
+            parsed.append((name, path, one))
+        if not parsed:
+            return None
+        plan = stage_mods.combine(parsed)
+        stock = []
+        for db, field in ((stage_mods.STAGE_DB, "ui_stage_id"), (stage_mods.SERIES_DB, "ui_series_id")):
+            targets = table.file_targets(db)
+            if not targets:
+                raise stage_mods.StageError(f"the game has no {db}")
+            stock.append(stage_mods.db_ids(table.original(*targets[0]), field))
+        stage_mods.check_stock(plan, *stock)
+        new = stage_new_files(table, config, added)
+        new_hashes = {stage_mods.hash40(p) for p in new}
+        stage_mods.check_assets(plan, lambda p: table.dir_index(stage_mods.hash40(p)) is not None,
+                                lambda p: p in new or table.path_index(p) is not None,
+                                lambda h, want: (table.dir_index(h) is not None if want == "dir" else
+                                                 h in new_hashes or table.path_index_of(h) is not None))
+        stage_mods.rows(plan)
+        if console is not None and hasattr(console, "progress"):
+            import standalone
+            stage_mods.verify_resource_rows(plan, os.path.join(standalone.ROOT, "player", "main.reloc.bin"))
+    except (OSError, stage_mods.StageError, prc.Error, struct.error) as e:
+        raise Error(f"added stages: {e}")
+    log(f"added stages: {', '.join(e['ui_stage_id'] for e in plan['stages'])} ({len(plan['redirects'])} redirected "
+        f"forms; local play only)")
+    return plan
+
+
+def stage_new_files(table, config, added):
+    """The paths (lower case) this apply gives the game that its table can't find yet (new files go in at
+    commit_files): the files the mods added, and config.json's shares whose source is there - share-to-vanilla
+    a file of the game's, share-to-added one the mods added. A share given as a bare hash makes no path
+    (Table.use_config), and new-dir-files only lists files (one the mod lacks is left out), so neither counts."""
+    new = {p.lower() for v in added.values() for p in v}
+    added_now = set(new)
+    for key in ("share-to-vanilla", "share-to-added"):
+        for source, targets in (config or {}).get(key, {}).items():
+            sh, sp = config_hash(source)
+            there = (table.path_index_of(sh) is not None) if key == "share-to-vanilla" else (sp is not None and sp.lower() in added_now)
+            if not there:
+                continue
+            for target in [targets] if isinstance(targets, str) else targets:
+                _th, tp = config_hash(target)
+                if tp:
+                    new.add(tp.lower())
+    return new
+
+
+def write_stages(tree, plan):
+    """<work>/stages.bin (tools/stage_mods.py's format) for a plan; without one, none (a stale one removed)."""
+    path = os.path.join(tree.work, "stages.bin")
+    if not plan:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    with open(path + ".tmp", "wb") as f:
+        f.write(stage_mods.stages_bin(plan))
+    replace_file(path + ".tmp", path)
 
 
 def plugin_file_callbacks(tree, table, log):
@@ -2572,11 +2660,15 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
     chosen = {}
     patches = {}
     regional = {}   # path -> {region: (path, file, mod)}: whole files for one region (a later mod wins)
+    stage_files = []   # (mod, path, file): database/*.json, read by stage_prepare (STAGES only)
     for name in on:
         for plugin in plugins(os.path.join(tree.mods, name)):
             log(f"{name}: {plugin} is a Skyline code plugin (a moveset, a new character...): recompiled into the game "
                 "(tools/skyline.py)")
         for path, src in mod_files(os.path.join(tree.mods, name)):
+            if STAGES and stage_mods.is_database(path):
+                stage_files.append((name, path, src))
+                continue
             base, region = strip_region(path)
             stem, ext = os.path.splitext(base)
             if ext.lower() in PATCHES:
@@ -2702,6 +2794,13 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             for folder, d in targets:
                 table.replace(folder, d, data)
             changed += 1
+        # added stages (database/*.json): checked against the game's databases and the files now in the
+        # table, else the whole apply stops (no tile without its stage, no stage without its tile)
+        stage_plan = stage_prepare(table, config, added, stage_files, log) if STAGES else None
+        if stage_plan:
+            patches.setdefault(stage_mods.STAGE_DB, []).append((STAGE_MARK, None, "added stages", None))
+            if stage_plan["series"]:
+                patches.setdefault(stage_mods.SERIES_DB, []).append((STAGE_MARK, None, "added stages", None))
         # patches, and whole files for one region, by the file they are for: each data entry (a regional
         # file: each region's own text) gets the patches for every region or for its own, over the mod's
         # whole file for its region, else the mod's whole file, else the game's own
@@ -2712,6 +2811,8 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             targets = [(f, d, rs) for f, d, rs in table.region_targets(whole[0] if whole else key)
                        if table.entry("datas", d, "<4I")[2]]
             if not targets:
+                if any(p[0] == STAGE_MARK for p in plist):
+                    raise Error(f"Missing stage database target: {key}")
                 for path, _src, name, _region in plist:
                     skipped.setdefault(name, []).append(path)
                     log(f"{name}: {path} not merged: the game has no {key}")
@@ -2737,6 +2838,12 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
                 else:
                     data = whole_data if whole else table.original(folder, d)
                 for path, src, name, _region in todo:
+                    if src is None and path == STAGE_MARK:   # (added stages: tools/stage_mods.py)
+                        try:
+                            data = stage_mods.apply_db(data, stage_plan, "stage" if key == stage_mods.STAGE_DB else "series")
+                        except (stage_mods.StageError, prc.Error, ValueError, KeyError, struct.error) as e:
+                            raise Error(f"added stages can't be put into {key}: {e}")
+                        continue
                     if src is None:   # (csk.json: the plugins' characters)
                         try:
                             data, notes = csk.apply(data, csk_entries, "ui_layout_db" if key == csk.LAYOUT_DB else "ui_chara_db")
@@ -2878,8 +2985,9 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
         f.write(cfg_text)
     replace_file(tree.cfg + ".tmp", tree.cfg)
     written = disk_size(overlay_path)
+    write_stages(tree, stage_plan if STAGES else None)
     summary = {"mods": on, "files": changed, "added": added, "merged": merged, "skipped": skipped, "kept_shared": kept_shared,
-               "bytes": written}
+               "bytes": written, "stages": [e["ui_stage_id"] for e in (stage_plan or {}).get("stages", [])]}
     with open(os.path.join(tree.work, "applied.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=1)
     log(f"{len(on)} mod(s), {changed} files changed ({unshared} unshared, {reshared} reshared), {sum(len(v) for v in added.values())} added, "

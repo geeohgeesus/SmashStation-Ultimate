@@ -4,7 +4,7 @@
 
 <h1 align="center">SmashStation Ultimate (SSU)</h1>
 
-<p align="center"><strong>V1.0.3</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
+<p align="center"><strong>V1.0.4</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
 
 SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Put your own game backup and 13.0.5 update in the app folder and open **SmashStation Ultimate** from Home. The PS5 builds the game, prepares the fighter roster and saves the result. After that, the same tile starts the game. The entire build runs on the console.
 
@@ -36,7 +36,7 @@ The download contains the PS5 app and build tools. You supply the game, update, 
 
 ## Install and play
 
-**Updating from 1.0.0 through 1.0.2?** Close SSU from PS5 Home, extract [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.3/PPSA96505.zip) and copy `eboot.bin`, `opensmash-player.a` and `sce_sys/param.json` into the same locations in your existing `PPSA96505` folder. Keep your game files and `/data/opensmash/` in place. SSU reuses a valid compiled game.
+**Updating from 1.0.0 through 1.0.3?** Close SSU from PS5 Home, extract [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.4/PPSA96505.zip) and copy `eboot.bin`, `opensmash-player.a` and `sce_sys/param.json` into the same locations in your existing `PPSA96505` folder. Keep your game files and `/data/opensmash/` in place. SSU reuses a valid compiled game.
 
 ### New installation
 
@@ -113,7 +113,7 @@ Choose **Online** on the game’s main menu. SSU uses the same OpenSmash account
 
 ### Playing with the same mods
 
-These steps apply to [compatible resource mods](#mod-compatibility). **Mods that run custom code stay local**, even when everyone has the same files.
+These steps apply to [compatible resource mods](#mod-compatibility). **Added stage slots and mods that run custom code stay local**, even when everyone has the same files.
 
 1. Both players should install the **same files** and enable the same mods, including reskins. Leave **ARCropolis code patches** on **Auto** on both systems unless a mod requires another setting. The active patch state must match.
 2. Close SSU from PS5 Home and reopen it. PC players should also restart after changes. **Settings → Mods → Running now** shows what the current session is using. Changes for the next launch leave the current online session unchanged.
@@ -127,17 +127,26 @@ For an unmodded room, disable all mods, set code patches to **Auto** or **Off**,
 
 **Check the file you choose.** A single GameBanana page can offer both a costume and a version with custom moves. The browser lists files for other platforms too.
 
-| Mod type | What works in v1.0.3 |
+| Mod type | What works in v1.0.4 |
 | --- | --- |
 | Skins, costumes and portraits | Compatible replacements use the fighter and color listed by the author. A mod marked **Costume only** changes the appearance and leaves the original moveset in place. |
 | Effects, UI, sound and music | SSU can replace existing resources. Some costume-specific effects require [One Slot Effects](#plugin-support-for-local-play). |
 | Stage replacements | Select the **original stage tile**. For example, [Mushroom Kingdom (Super Mario Bros. 3)](https://gamebanana.com/mods/482508) uses the Mushroom Kingdom tile. |
-| Extra stage slots | **Unavailable in v1.0.3.** [Granny’s House](https://gamebanana.com/mods/739916) needs its own tile. Added slots are in private testing for 1.0.4. |
+| Extra stage slots | **Experimental, local play only.** Compatible packs can add their own tile to Stage Select. See [added stages](#added-stages). |
 | Parameter edits | SSU reads compatible `config_param.toml` overrides and PRC patches. A pack that also needs custom code may work only in part. |
 | Fighters and custom movesets | **Local play only** for mods that run custom code. See [plugin support](#plugin-support-for-local-play) and [tested mod examples](#tested-mod-examples). |
-| Other Switch plugins and overhauls | Unrecognized `.nro` files and full overhauls such as HDR are unsupported in v1.0.3. |
+| Other Switch plugins and overhauls | Unrecognized `.nro` files and full overhauls such as HDR are unsupported in v1.0.4. |
 
 **Online play** requires matching enabled resource mods and active patch settings. Disable local-only mods and restart before joining a room. See [playing with the same mods](#playing-with-the-same-mods).
+
+### Added stages
+
+Enable the **added slot** download in **Installed**, close SSU from PS5 Home and reopen it. Allow time for SSU to update the mod files and prepare the local player. You can use an added stage without installing a fighter mod. Keep your existing compiled game.
+
+- **Already enabled in 1.0.3?** SSU checks for skipped stage entries on the next local launch. If the tile is still missing, disable and re-enable the mod, then restart SSU.
+- **Tested on PS5.** [Granny’s House](https://gamebanana.com/mods/739916) (Celeste Prologue, file `1915315`) appeared as a separate tile in Stage Select. We played a local match on it.
+- **Pack requirements.** SSU checks the stage entries, selection images and resource mappings for Normal, Battlefield and Ω forms. Packs with missing files, conflicting IDs or unsupported database fields may fail to enable.
+- **Going online?** Disable added stages and other local-only mods, then restart SSU. A stage replacement that uses an existing tile follows the regular resource matching rules.
 
 ### Installing mods
 
@@ -163,9 +172,9 @@ Some mods include a `plugin.nro` file that runs custom code. When you install a 
 | NRO Hook | Lets plugins respond when the game loads a module. |
 | One Slot Effects | Applies effects to individual costume slots. |
 | Smashline | Runs custom fighter and attack scripts. |
-| The CSK Collection | SSU uses OpenSmash’s native CSK support to register characters and their roster layouts. Extra stage slots remain unavailable in v1.0.3. |
+| The CSK Collection | OpenSmash handles character and layout registration. SSU also reads compatible stage and series entries from a mod’s `database/*.json` files. |
 
-**Version limits.** SSU checks both the download and the mod’s `plugin.nro` against a [list of verified versions](tools/ps5/launcher/mod_compat.py). In v1.0.3, only the two files below pass those checks for custom code. Resource-only mods do not need to be on that list.
+**Version limits.** SSU checks both the download and the mod’s `plugin.nro` against a [list of verified versions](tools/ps5/launcher/mod_compat.py). In v1.0.4, only the two files below pass those checks for custom code. Resource-only mods and added stage packs without custom code do not need to be on that list.
 
 ### Tested mod examples
 
@@ -179,7 +188,7 @@ Some mods include a `plugin.nro` file that runs custom code. When you install a 
 1. Disable any older costume-only or local-rule copy, close SSU from Home and reopen it. Select the tested download and choose **Install original plugin** when prompted.
 2. After SSU verifies the support files, choose **Enable** in **Installed**, close SSU and reopen it.
 3. Allow several minutes for the PS5 to build a separate player for mods with custom code. It reuses your existing fighter libraries. If a new portrait is missing after the first launch, reopen SSU once more to apply the roster entries.
-4. To play online, disable mods that run custom code and restart SSU. Matching resource mods still work under the [online rules](#playing-with-the-same-mods).
+4. To play online, disable mods that run custom code and added stage slots, then restart SSU. Matching resource mods still work under the [online rules](#playing-with-the-same-mods).
 
 ## Performance and known issues
 
