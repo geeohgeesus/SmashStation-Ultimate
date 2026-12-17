@@ -14,7 +14,7 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
   <a href="#controls">Controls</a> ·
   <a href="#debug-menu">Debug menu</a> ·
   <a href="#online">Online</a> ·
-  <a href="#mods">Mods</a> ·
+  <a href="#mods">Mods and compatibility</a> ·
   <a href="#performance-and-known-issues">Performance</a> ·
   <a href="#report-a-bug">Report a bug</a> ·
   <a href="#credits-and-license">Credits</a>
@@ -113,6 +113,8 @@ Choose **Online** on the game’s main menu. SSU uses the same OpenSmash account
 
 ### Playing with the same mods
 
+These steps apply to [compatible resource mods](#mod-compatibility). **The original Shadow Echo and Blue Metal Luigi plugins are local-only**, even if both players install the same file. The Sonic c07 costume is a separate download.
+
 1. Both players should install the **same files** and enable the same mods, including reskins. Leave **ARCropolis code patches** on **Auto** on both systems unless a mod requires another setting. The active patch state must match.
 2. Close SSU from PS5 Home and reopen it. PC players should also restart after changes. **Settings → Mods → Running now** shows what the current session is using. Changes for the next launch leave the current online session unchanged.
 3. Check **Settings → Lobby → Rooms** for missing or different mods. A costume-only install can differ from a PC install with the full plugin. If a mod uses an SSU-only gameplay rule or SSU cannot verify its files, the session stays local.
@@ -120,6 +122,26 @@ Choose **Online** on the game’s main menu. SSU uses the same OpenSmash account
 For an unmodded room, disable all mods, set code patches to **Auto** or **Off**, then restart. OpenSmash runs these services independently of Nintendo Switch Online and PlayStation Network.
 
 ## Mods
+
+### Mod compatibility
+
+**In v1.0.3, check the individual download.** The GameBanana browser also shows files that require features SSU doesn’t support. For example, Shadow’s Echo Fighter download adds a fighter, while the Sonic c07 download changes a costume.
+
+| Mod type | What works in v1.0.3 |
+| --- | --- |
+| Skins, costumes and portraits | Compatible replacements use the fighter and color listed by the author. A mod marked **Costume only** changes the appearance and leaves the original moveset in place. |
+| Effects, UI, sound and music | SSU can replace existing resources. Results vary by file. Costume-specific effects may need One Slot Effects, which runs with the local plugin player. |
+| Stage replacements | Select the **original stage tile**. For example, [Mushroom Kingdom (Super Mario Bros. 3)](https://gamebanana.com/mods/482508) uses the Mushroom Kingdom tile. |
+| Extra stage slots | **Unavailable in v1.0.3.** [Granny’s House](https://gamebanana.com/mods/739916) needs its own tile. Added slots are in private testing for 1.0.4. |
+| Parameter edits | SSU reads compatible `config_param.toml` overrides and PRC patches. A pack that also needs custom code may work only in part. |
+| Fighter and moveset plugins | **Local play only.** The two verified downloads are Shadow Echo and Blue Metal Luigi. See the [exact files below](#original-plugins-for-local-play). |
+| Other Switch plugins and overhauls | SSU only runs the two verified mod plugins listed below. Other versions, unrecognized `.nro` plugins and full overhauls such as HDR are unsupported. Some packs still offer **Costume only**. |
+
+**Online play** requires matching enabled resource mods and active patch settings. Disable local-only plugins and restart before joining a room. See [playing with the same mods](#playing-with-the-same-mods).
+
+### Installing mods
+
+The browser accepts ZIP, 7z and single-file RAR archives, including RAR5. Check the author’s slot and dependency notes before downloading.
 
 Select the **GameBanana** shopping bag beside **Online** on the main menu. It replaces the Nintendo eShop shortcut and opens a grid of mod previews. **Settings → Mods** opens the same library.
 
@@ -132,23 +154,21 @@ If a download stalls, SSU waits up to 30 seconds for more data. If it times out,
 
 **Installed** counts downloads. **On** counts mods selected for the next launch. **Running now** shows what the current game has loaded. Leave **ARCropolis code patches** on **Auto** for extra costume slots when playing with mods.
 
-SSU supports compatible resource mods in ZIP, 7z and single-file RAR archives, including costumes, portraits and effects. When a mixed package offers **Costume only**, that installs the compatible appearance without its custom code. Mods that require a Switch plugin, a new fighter runtime or a custom moveset may be unavailable or incomplete. Check each author’s slot and dependency notes.
-
 ### Original plugins for local play
 
 Two specific downloads have been tested on PS5. Choose **Install original plugin** when prompted.
 
 | GameBanana mod | File to choose | What to expect |
 | --- | --- | --- |
-| [Ultimate Shadow the Hedgehog](https://gamebanana.com/mods/425829) | **Echo Fighter Version** (1181016) | Shadow gets his own selectable fighter portrait. The smaller Sonic c07 download changes Sonic’s eighth costume. |
-| [Blue Metal Luigi](https://gamebanana.com/mods/748285) | File 1911601 | The author's attack script can freeze opponents. Try Luigi’s second color first. |
+| [Ultimate Shadow the Hedgehog](https://gamebanana.com/mods/425829) | **Echo Fighter Version** (file `1181016`) | Shadow gets his own selectable fighter portrait. The smaller Sonic c07 download changes Sonic’s eighth costume. |
+| [Blue Metal Luigi](https://gamebanana.com/mods/748285) | File `1911601` | The author's attack script can freeze opponents. Try Luigi’s second color first. |
 
 1. If you have an older costume-only or local-rule copy, disable it, close SSU from Home and reopen it before downloading the plugin version.
 2. SSU downloads the required support files from the original projects and checks their SHA-256 hashes. Choose **Enable** in **Installed**, close SSU and reopen it.
 3. Allow time for the PS5 to build the plugin version. It reuses your stock fighter libraries and compiles the parts that need hooks separately. Your regular build stays available. If Shadow’s portrait is missing after the first launch, close and reopen SSU once more to apply the roster entries.
 4. To play online, disable the original plugins and restart SSU. Matching resource mods still work under the [online rules](#playing-with-the-same-mods).
 
-Other plugin versions and arbitrary Switch code are unsupported. A replacement stage uses its original tile. **Added stage slots** that require new stage database entries, including Granny’s House, do not appear in this release.
+**Support files.** SSU fetches NRO Hook, One Slot Effects, Smashline and The CSK Collection for the two verified plugins. SSU uses OpenSmash’s native CSK support for character and layout entries. Installing these dependencies does not enable arbitrary Switch plugins.
 
 ## Performance and known issues
 
@@ -169,7 +189,7 @@ The hardware tests do not cover every mode, stage, character combination or DLC 
 
 ## Report a bug
 
-[Open a bug report](https://github.com/geeohgeesus/SmashStation-Ultimate/issues/new?template=bug_report.yml). Include your SSU version, PS5 model and firmware, the last thing on screen and steps to reproduce it. For a mod issue, include the GameBanana page and selected file, fighter and color.
+[Open a bug report](https://github.com/geeohgeesus/SmashStation-Ultimate/issues/new?template=bug_report.yml). Include your SSU version, PS5 model and firmware, the last thing on screen and steps to reproduce it. For a mod issue, include the GameBanana link, file ID or filename, and whether you chose the full plugin or **Costume only**. Mention the fighter and color or the stage tile you selected.
 
 **Copy the relevant log before reopening SSU.** Each launch replaces the previous logs. Use your PS5 file manager or FTP client to copy the log to a device where you can review it.
 
