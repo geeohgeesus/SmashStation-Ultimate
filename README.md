@@ -23,7 +23,7 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
 
 ## What's new in 1.0.5
 
-We tested SSU on a **base PS5 running 13.60** and a **PS5 Pro running 14.42**. [See average FPS on both consoles](#average-gameplay-fps).
+SSU was tested on a **base PS5 running 13.60** and a **PS5 Pro running 14.42**. [See average FPS on both consoles](#average-gameplay-fps).
 
 - **Performance.** SSU prepares more shaders before the fight and spends less time holding frames during stage entry. Turn on the [FPS counter](#fps-counter) to see how your match runs.
 - **Mods.** Resume interrupted downloads, change several mods at once, choose variants and load order, check conflicts and share OpenSmash mod lists.
@@ -176,7 +176,7 @@ For **online play**, see [playing with the same mods](#playing-with-the-same-mod
 Choose the **added slot** download in **Installed**, enable it and select **Apply changes**. Close SSU from PS5 Home and reopen it. SSU prepares the stage files using the existing base build. You can use an added stage without installing a fighter mod.
 
 - **Missing tile after updating?** Disable and re-enable the pack, apply the changes and restart SSU.
-- **Tested on PS5.** [Granny’s House](https://gamebanana.com/mods/739916) (Celeste Prologue, file `1915315`) appeared as a separate tile in Stage Select. We played a local match on it.
+- **Tested on PS5.** [Granny’s House](https://gamebanana.com/mods/739916) (Celeste Prologue, file `1915315`) appeared as a separate tile in Stage Select and loaded for a local match.
 - **Pack requirements.** SSU checks the stage entries, selection images and resource mappings for Normal, Battlefield and Ω forms. Packs with missing files, conflicting IDs or unsupported database fields may fail to enable.
 - **Going online?** Enable the same stage pack and variants as the other players, then restart.
 
@@ -248,7 +248,7 @@ Some plugins register file changes or character data on their first launch. Reop
 | Base PS5 | 13.60 | **55.1** | 25 minutes across two eight-fighter matches |
 | PS5 Pro | 14.42 | **57.0** | 4 hours 30 minutes of one eight-CPU match |
 
-We divided the frames logged during fights by active gameplay time, excluding menus and stage loading. The Pro ran an earlier build in this release cycle.
+Average FPS is the total number of frames logged during fights divided by active gameplay time in seconds. Menus and stage loading are excluded. The Pro ran an earlier build in this release cycle.
 
 SSU targets **60 FPS**. Stage layout, fighter count, mods and shaders encountered for the first time can all affect performance.
 
@@ -256,7 +256,7 @@ SSU targets **60 FPS**. Stage layout, fighter count, mods and shaders encountere
 
 | Area | PS5 testing |
 | --- | --- |
-| Frame pacing | A base PS5 playtest reached 60 FPS on a stage where we previously saw drops into the 20s and 30s. Some matches still hitch during stage entry or when new effects appear. |
+| Frame pacing | In a base PS5 playtest, SSU reached 60 FPS on a stage where frame rates had previously dropped into the 20s and 30s. Some matches still hitch during stage entry or when new effects appear. |
 | Startup | One base PS5 test crashed during the intro or title screen. The next launch reached a match. If this happens, [save the logs](#report-a-bug) before retrying. |
 | Graphics | Some stages and effects can appear late. A costume-specific projectile tint can still show part of the original effect. |
 | Online | PS5 uses delay-based netplay. Check [mod selections](#playing-with-the-same-mods) if a room reports a mismatch. |
