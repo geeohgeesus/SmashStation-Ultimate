@@ -41,7 +41,7 @@ We tested SSU on a **base PS5 running 13.60** and a **PS5 Pro running 14.42**. [
 | Player | [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.5/PPSA96505.zip) · [SHA256SUMS.txt](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.5/SHA256SUMS.txt) |
 | Game | Your own extracted **`.xci`** game card backup and **one 13.0.5 update `.nsp`**. A 13.0.4 backup works with the separate 13.0.5 update. SSU targets 13.0.5 only. The update package must include its original `.cnmt.xml` metadata and program. SSU reads both inside the NSP. |
 | Encrypted files | Your own Switch’s **`prod.keys`** if the game, update or DLC is encrypted. Extracting a ZIP or 7z archive can still leave encrypted game files inside. |
-| Optional DLC | Loose `.nsp` or `.nsz` packages, or a ZIP or 7z containing them. |
+| Optional DLC | Extracted packages (`.nsp` or `.nsz`), ZIP archives or 7z archives. |
 | Online and mods | An internet connection for OpenSmash services and GameBanana downloads. Online play requires an OpenSmash account. |
 
 The download contains the PS5 app and build tools. You supply the game, update, DLC and any required keys. Keep these files private.
@@ -72,9 +72,7 @@ Your existing DLC can stay beside `eboot.bin`. Use the included `dlc/` folder fo
 ├── Smash Ultimate Update 13.0.5.nsp
 ├── dlc/                          (included)
 │   ├── SSU - DLC.txt
-│   ├── Fighter Pack 01.nsp
-│   ├── More fighters.zip
-│   └── Extra packs.7z
+│   └── Fighter Pack 01.nsp        (example)
 ├── SSU Log/                      (created at launch)
 ├── prod.keys                     (required for encrypted files)
 └── …other files from the SSU ZIP

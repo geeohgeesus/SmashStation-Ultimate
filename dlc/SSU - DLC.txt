@@ -1,8 +1,13 @@
 Put your DLC here
 
-Drop your loose .nsp or .nsz DLC packages here, or leave them in a ZIP or 7z.
-Subfolders are fine. You can mix loose packages and archives. Keep the
-original extensions. You do not need to rename your files.
+Supported DLC formats
+
+- Extracted packages (.nsp or .nsz)
+- ZIP archives
+- 7z archives
+
+Subfolders are fine. Keep the original extensions. You do not need to
+rename your files.
 
 Keep your extracted base game and 13.0.5 update beside eboot.bin.
 Leave your DLC in place after setup. SSU checks this folder at launch.
