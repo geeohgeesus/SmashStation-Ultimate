@@ -9,8 +9,7 @@
 SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Open SSU from Home to build the game from your own backup and 13.0.5 update. The PS5 compiles the game and saves the result. After that, the same tile starts the game.
 
 <p align="center">
-  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.5/PPSA96505.zip"><strong>Download 1.0.5</strong></a> ·
-  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5">Release notes</a> ·
+  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5"><strong>SSU 1.0.5 release</strong></a> ·
   <a href="#install-and-play">Install and play</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#debug-menu">Debug menu</a> ·
@@ -38,7 +37,7 @@ SSU was tested on a **base PS5 running 13.60** and a **PS5 Pro running 14.42**. 
 | --- | --- |
 | Console | A PS5 that can launch folder-based homebrew. Tested on **base PS5 13.60** and **PS5 Pro 14.42**. |
 | Required launcher | Run **ShadowMount** to register the Home tile and mount the app. See [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus). |
-| Player | [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.5/PPSA96505.zip) · [SHA256SUMS.txt](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.5/SHA256SUMS.txt) |
+| Player | The [SSU 1.0.5 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5) has `PPSA96505.zip` and `SHA256SUMS.txt`. |
 | Game | Your own extracted **`.xci`** game card backup and **one 13.0.5 update `.nsp`**. A 13.0.4 backup works with the separate 13.0.5 update. SSU targets 13.0.5 only. The update package must include its original `.cnmt.xml` metadata and program. SSU reads both inside the NSP. |
 | Encrypted files | Your own Switch’s **`prod.keys`** if the game, update or DLC is encrypted. Extracting a ZIP or 7z archive can still leave encrypted game files inside. |
 | Optional DLC | Extracted packages (`.nsp` or `.nsz`), ZIP archives or 7z archives. |
@@ -50,7 +49,7 @@ The download contains the PS5 app and build tools. You supply the game, update, 
 
 ### Update an existing installation
 
-1. Close SSU from PS5 Home. Download [PPSA96505.zip](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/download/v1.0.5/PPSA96505.zip) and extract it once.
+1. Close SSU from PS5 Home. Download `PPSA96505.zip` from the [1.0.5 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5) and extract it once.
 2. **Merge** the contents of the extracted `PPSA96505` folder into `/data/homebrew/PPSA96505/`. Overwrite matching app files. Keep your game files, DLC, keys and everything under `/data/opensmash/`, including saves, settings, mods and the compiled game.
 3. Open the same Home tile. SSU checks and reuses a valid 1.0.4 base build. If you use plugins, the first launch can take several minutes while SSU rebuilds the modded player. Leave SSU open until it finishes.
 
@@ -58,7 +57,7 @@ Your existing DLC can stay beside `eboot.bin`. Use the included `dlc/` folder fo
 
 ### New installation
 
-1. Start **ShadowMount**. Extract **`PPSA96505.zip`** once. The ZIP already contains the `PPSA96505` folder.
+1. Start **ShadowMount**. Download `PPSA96505.zip` from the [1.0.5 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5) and extract it once. The ZIP already contains the `PPSA96505` folder.
 2. Open that folder and find **`eboot.bin`**. Put your extracted `.xci`, the extracted 13.0.5 update `.nsp` and any required `prod.keys` **right beside it**. Drop optional DLC into the included **`dlc/`** folder. Keep all the app files from the ZIP.
 3. Copy the whole **`PPSA96505`** folder to **`/data/homebrew/`** on the PS5. If the app is already there, copy only your own files into `/data/homebrew/PPSA96505/`.
 4. Open **SmashStation Ultimate** from Home. SSU checks the update, scans the supplied DLC and starts compiling automatically. Leave the app open through the final link and verification. The game starts automatically when the build passes.
