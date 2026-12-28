@@ -22,7 +22,7 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
 
 ## What's new in 1.0.5
 
-SSU was tested on a **base PS5 running 13.60** and a **PS5 Pro running 14.42**. [See average FPS on both consoles](#average-gameplay-fps).
+SSU was tested on a **base PS5 running 13.60** and a **PS5 Pro running 14.42**. [See eight-hour stress test results and average FPS](#average-gameplay-fps).
 
 - **Performance.** SSU prepares more shaders before the fight and spends less time holding frames during stage entry. Turn on the [FPS counter](#fps-counter) to see how your match runs.
 - **Mods.** Resume interrupted downloads, change several mods at once, choose variants and load order, check conflicts and share OpenSmash mod lists.
@@ -242,12 +242,14 @@ Some plugins register file changes or character data on their first launch. Reop
 
 ### Average gameplay FPS
 
-| Console | Firmware | Average FPS | Gameplay sampled |
-| --- | --- | ---: | --- |
-| Base PS5 | 13.60 | **55.1** | 25 minutes across two eight-fighter matches |
-| PS5 Pro | 14.42 | **57.0** | 4 hours 30 minutes of one eight-CPU match |
+Both consoles passed the **eight-hour stress test** without a crash, freeze or restart. Each match ran on one stage with eight CPU fighters.
 
-Average FPS is the total number of frames logged during fights divided by active gameplay time in seconds. Menus and stage loading are excluded. The Pro ran an earlier build in this release cycle.
+| Console | Firmware | Continuous gameplay | Average FPS |
+| --- | --- | ---: | ---: |
+| Base PS5 | 13.60 | 8h 42m | **54.89** |
+| PS5 Pro | 14.42 | 9h 04m | **57.69** |
+
+The base PS5 ran a development build of SSU 1.0.5. The PS5 Pro ran the public release. Each average covers the full gameplay time shown, excluding menus and stage loading.
 
 SSU targets **60 FPS**. Stage layout, fighter count, mods and shaders encountered for the first time can all affect performance.
 
