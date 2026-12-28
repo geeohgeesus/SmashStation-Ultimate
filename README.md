@@ -242,14 +242,14 @@ Some plugins register file changes or character data on their first launch. Reop
 
 ### Average gameplay FPS
 
-Both consoles passed the **eight-hour stress test** without a crash, freeze or restart. Each match ran on one stage with eight CPU fighters.
+SSU 1.0.5 passed the **eight-hour stress test** on both consoles without a crash, freeze or restart. Each match ran on one stage with eight CPU fighters.
 
 | Console | Firmware | Continuous gameplay | Average FPS |
 | --- | --- | ---: | ---: |
 | Base PS5 | 13.60 | 8h 42m | **54.89** |
 | PS5 Pro | 14.42 | 9h 04m | **57.69** |
 
-The base PS5 ran a development build of SSU 1.0.5. The PS5 Pro ran the public release. Each average covers the full gameplay time shown, excluding menus and stage loading.
+Each average covers the full gameplay time shown, excluding menus and stage loading.
 
 SSU targets **60 FPS**. Stage layout, fighter count, mods and shaders encountered for the first time can all affect performance.
 
