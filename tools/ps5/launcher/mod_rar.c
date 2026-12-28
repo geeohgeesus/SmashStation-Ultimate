@@ -7,7 +7,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-typedef struct { FILE *fp; unsigned char in[65536], out[65536]; } RarStream;
+enum { READ_SIZE = 256 * 1024, WRITE_SIZE = 512 * 1024 };
+typedef struct { FILE *fp; long end; unsigned char in[READ_SIZE]; } RarStream;
 
 static la_ssize_t rar_read(struct archive *a, void *opaque, const void **p) {
     RarStream *s = opaque;
@@ -17,23 +18,50 @@ static la_ssize_t rar_read(struct archive *a, void *opaque, const void **p) {
     return ferror(s->fp) ? -1 : (la_ssize_t)n;
 }
 
-static int copy_entry(struct archive *a, RarStream *s, int64_t left, PyObject *dst) {
+/* During the manifest pass, skip contiguous packed data instead of reading
+ * it through the callback twice. libarchive still decodes solid streams
+ * when a later header depends on the current dictionary. */
+static la_int64_t rar_skip(struct archive *a, void *opaque, la_int64_t bytes) {
+    RarStream *s = opaque;
+    (void)a;
+    if (bytes < READ_SIZE || s->end < 0) return 0;
+    long at = ftell(s->fp);
+    if (at < 0 || bytes > s->end - at) return 0;
+    return fseek(s->fp, (long)bytes, SEEK_CUR) == 0 ? bytes : -1;
+}
+
+static int copy_entry(struct archive *a, int64_t size, PyObject *dst) {
+    int64_t done = 0;
     for (;;) {
-        la_ssize_t n = archive_read_data(a, s->out, sizeof s->out);
-        if (n < 0 || n > left || (!n && left)) {
+        const void *block;
+        size_t len;
+        la_int64_t at;
+        int rc;
+        /* Consume each decoder block once, including the final checksum.
+         * Keep no pointer into libarchive across the next decoder call. */
+        Py_BEGIN_ALLOW_THREADS
+        rc = archive_read_data_block(a, &block, &len, &at);
+        Py_END_ALLOW_THREADS
+        if (rc == ARCHIVE_EOF && done == size) return 1;
+        if (rc != ARCHIVE_OK || (len && (!block || at != done || len > (uint64_t)(size - done)))) {
             PyErr_SetString(PyExc_ValueError, "RAR member is damaged or has an unexpected size.");
             return 0;
         }
-        if (!n) return 1;
-        PyObject *w = PyObject_CallMethod(dst, "write", "y#", (char *)s->out, (Py_ssize_t)n);
-        if (!w) return 0;
-        Py_ssize_t count = PyLong_AsSsize_t(w);
-        Py_DECREF(w);
-        if (count != n) {
-            if (!PyErr_Occurred()) PyErr_SetString(PyExc_OSError, "Could not save a RAR member.");
-            return 0;
+        const char *p = block;
+        while (len) {
+            Py_ssize_t n = (Py_ssize_t)(len > WRITE_SIZE ? WRITE_SIZE : len);
+            PyObject *w = PyObject_CallMethod(dst, "write", "y#", p, n);
+            if (!w) return 0;
+            Py_ssize_t count = PyLong_AsSsize_t(w);
+            Py_DECREF(w);
+            if (count != n) {
+                if (!PyErr_Occurred()) PyErr_SetString(PyExc_OSError, "Could not save a RAR member.");
+                return 0;
+            }
+            p += n;
+            len -= n;
+            done += n;
         }
-        left -= n;
     }
 }
 
@@ -51,13 +79,23 @@ PyObject *smash_rar_visit(PyObject *self, PyObject *args) {
         PyMem_Free(s);
         return PyErr_SetFromErrno(PyExc_OSError);
     }
+    s->end = -1;
+    if (fseek(s->fp, 0, SEEK_END) == 0) {
+        s->end = ftell(s->fp);
+        if (fseek(s->fp, 0, SEEK_SET)) {
+            PyErr_SetFromErrno(PyExc_OSError);
+            fclose(s->fp);
+            PyMem_Free(s);
+            return NULL;
+        }
+    }
     struct archive *a = archive_read_new();
     struct archive_entry *e;
     int count = 0, ok = 0, rc;
     int64_t total = 0;
     if (!a || archive_read_support_format_rar(a) != ARCHIVE_OK ||
         archive_read_support_format_rar5(a) != ARCHIVE_OK ||
-        archive_read_open(a, s, NULL, rar_read, NULL) != ARCHIVE_OK) goto done;
+        archive_read_open2(a, s, NULL, rar_read, rar_skip, NULL) != ARCHIVE_OK) goto done;
     while ((rc = archive_read_next_header(a, &e)) == ARCHIVE_OK) {
         if (++count > 16000 || archive_entry_is_encrypted(e) ||
             archive_entry_hardlink(e) || archive_entry_symlink(e)) goto done;
@@ -70,8 +108,14 @@ PyObject *smash_rar_visit(PyObject *self, PyObject *args) {
         if (!name || !*name) goto done;
         PyObject *dst = PyObject_CallFunction(visit, "sL", name, (long long)size);
         if (!dst) goto done;
-        int copied = dst == Py_None ? archive_read_data_skip(a) == ARCHIVE_OK :
-                                     copy_entry(a, s, size, dst);
+        int copied;
+        if (dst == Py_None) {
+            Py_BEGIN_ALLOW_THREADS
+            copied = archive_read_data_skip(a) == ARCHIVE_OK;
+            Py_END_ALLOW_THREADS
+        } else {
+            copied = copy_entry(a, size, dst);
+        }
         Py_DECREF(dst);
         if (!copied) goto done;
     }

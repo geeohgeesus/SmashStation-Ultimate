@@ -36,7 +36,11 @@ int main(void) {
     path[0] = header[0] = payload[0] = 'z';
     Sleep(25);
     assert(!started);
+    ps5_hold_fight_cache(1);
     ps5_defer_shader_writes(0);
+    Sleep(35);
+    assert(!started);
+    ps5_hold_fight_cache(0);
     for (int i = 0; i < 1500 && !started; ++i) Sleep(1);
     assert(started == 1);
     assert(ps5_cache_shader("b.spv", NULL, 0, "SPV!", 4));
@@ -71,6 +75,7 @@ int main(void) {
     while (count < 32 && ps5_cache_shader("bounded", NULL, 0, blob, 1024 * 1024)) ++count;
     assert(count > 0 && count < 24);
     free(blob);
+    ps5_hold_fight_cache(1); /* Closing mid-battle releases both holds. */
     assert(ps5_shader_writes_drain(2500));
     assert(finished == count + 3);
     return 0;

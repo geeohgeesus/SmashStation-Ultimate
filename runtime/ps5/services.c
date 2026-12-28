@@ -93,7 +93,7 @@ int ps5_service_open(const char *name, int index) {
     label(view.hint, sizeof view.hint, "Opening...");
     dl_phase = DL_IDLE;
     int modal = !strcmp(page, "mods") || !strcmp(page, "browse") ||
-                !strcmp(page, "library") || !strcmp(page, "toggle");
+                !strcmp(page, "library") || !strcmp(page, "toggle") || !strcmp(page, "tools");
     InterlockedExchange(&active, !modal ? SERVICE_OTHER :
                         !strcmp(page, "mods") ? SERVICE_MOD_DIALOG : SERVICE_SETTINGS_MOD);
     ReleaseSRWLockExclusive(&lock);
@@ -109,8 +109,19 @@ int ps5_service_open(const char *name, int index) {
 }
 
 void ps5_mod_progress(size_t done, size_t total) {
+    static size_t previous;
+    ULONGLONG now = GetTickCount64();
     AcquireSRWLockExclusive(&lock);
     if (view.kind == MOD_WAIT) {
+        if (!done || done < view.completed || view.total != total) {
+            previous = done;
+            view.download_sample_ms = now;
+            view.download_mbps = 0;
+        } else if (now - view.download_sample_ms >= 500) {
+            view.download_mbps = (done - previous) / ((now - view.download_sample_ms) * 1000.);
+            previous = done;
+            view.download_sample_ms = now;
+        }
         view.completed = done;
         view.total = total;
     }
@@ -139,6 +150,39 @@ int ps5_mod_download_finish(int redirect) {
     if (!redirect && !cancelled) dl_phase = DL_IDLE;
     ReleaseSRWLockExclusive(&lock);
     return cancelled;
+}
+
+/* The network workers are idle. Keep the archive open on the service thread
+ * until the player resumes or discards it, without blocking the renderer. */
+int ps5_mod_retry_transfer(size_t done, size_t total) {
+    Ps5ServiceView dl;
+    AcquireSRWLockExclusive(&lock);
+    if (!dl_screen() || dl_phase != DL_ACTIVE) {
+        ReleaseSRWLockExclusive(&lock);
+        return 0;
+    }
+    dl_phase = DL_IDLE;
+    dl = view;
+    ReleaseSRWLockExclusive(&lock);
+    Ps5ServiceView choice = {.kind=MOD_CONFIRM,.count=2,.card_count=dl.card_count};
+    memcpy(choice.cards, dl.cards, sizeof choice.cards);
+    strcpy(choice.query, "resume");
+    strcpy(choice.rows[0], "Resume download");
+    strcpy(choice.rows[1], "Cancel and discard");
+    snprintf(choice.hint, sizeof choice.hint, "Download interrupted. %.1f of %.1f MB saved. Resume to fetch only the missing data.",
+             done / 1e6, total / 1e6);
+    int resume = ps5_mod_choose(&choice) == PS5_ACCEPT && !choice.index;
+    if (resume) {
+        dl.completed = dl.total = 0;
+        dl.download_mbps = 0;
+        ps5_mod_choose(&dl);
+        ps5_mod_progress(done, total);
+    } else {
+        AcquireSRWLockExclusive(&lock);
+        dl_phase = DL_CANCEL;
+        ReleaseSRWLockExclusive(&lock);
+    }
+    return resume;
 }
 
 int ps5_service_view(Ps5ServiceView *out) {

@@ -30,6 +30,8 @@ typedef struct {
     char query[46];
     Ps5ModCard cards[MOD_CARDS];
     size_t completed, total;
+    double download_mbps; /* decimal megabytes per second */
+    unsigned long long download_sample_ms;
 } Ps5ServiceView;
 typedef int (*Ps5Service)(const char *page, int index);
 
@@ -49,6 +51,7 @@ int ps5_mod_choose(Ps5ServiceView *screen);
 int ps5_mod_preview(int id, const unsigned char *data, size_t length);
 int ps5_mod_cached(int id);
 void ps5_mod_progress(size_t done, size_t total);
+int ps5_mod_retry_transfer(size_t done, size_t total);
 /* GameBanana download cancel. State: 0 no active download, 1 downloading (X
  * cancels), 2 cancel requested. download_begin/finish bracket each native
  * download hop; a redirect hop keeps a cancel requested before or during it. */

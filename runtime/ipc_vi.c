@@ -18,6 +18,9 @@
 #include "present.h"
 #include "display.h"
 #include "gpu.h"   /* (gpu_queue_mark / gpu_queue_wait) */
+#ifdef __PROSPERO__
+#include "ps5/frame_profile.h"
+#endif
 #include "input_seq.h"
 #include "frame_hooks.h"   /* (SSBU_LAT_TRACE: the game's frame ends) */
 
@@ -209,36 +212,87 @@ static int vi_ready_active(void) {
     if (ready_grace > 0) { ready_grace--; return 1; }
     return 0;
 }
+#ifdef __PROSPERO__
+/* A battle frame can miss the first queue check by a fraction of a tick.
+ * Only wait for a buffer the game has already taken. The producer signals
+ * under queue.lock. This time comes out of the existing readiness budget. */
+static int ps5_waiting_for_buffer;
+static int ps5_late_arrival;
+static int ps5_late_buffer(int allowed, LARGE_INTEGER *start) {
+    if (!allowed || ready_poll_ms < 2.0) return -1;
+    int drawing = 0;
+    for (int i = 0; i < SLOTS; ++i) {
+        if (queue.slots[i].state == QUEUED) return -1;
+        if (queue.slots[i].state == DEQUEUED) drawing = 1;
+    }
+    if (!drawing) return -1;
+    ps5_waiting_for_buffer = 1;
+    QueryPerformanceCounter(start);
+    queue_holder = 0;
+    SleepConditionVariableSRW(&queue.queued, &queue.lock, 2, 0);
+    queue_held_since = GetTickCount64();
+    queue_holder = GetCurrentThreadId();
+    ps5_waiting_for_buffer = 0;
+    int oldest = -1;
+    for (int i = 0; i < SLOTS; ++i)
+        if (queue.slots[i].state == QUEUED && (oldest < 0 || queue.slots[i].queued_at < queue.slots[oldest].queued_at)) oldest = i;
+    return oldest;
+}
+#endif
 static int vi_ready_skip(void) {
     vi_ready_waited = 0;
     ready_init();
     if (!ready_on) return 0;
     if (!vi_ready_active()) return 0;
+#ifdef __PROSPERO__
+    int game_fight_on(void);
+    int battle_frame = rb_fast <= 0 && game_fight_on();
+    LARGE_INTEGER arrival = {0};
+#endif
     queue_lock();
     int oldest = -1;
     for (int i = 0; i < SLOTS; i++)
         if (queue.slots[i].state == QUEUED && (oldest < 0 || queue.slots[i].queued_at < queue.slots[oldest].queued_at)) oldest = i;
+#ifdef __PROSPERO__
+    if (oldest < 0) oldest = ps5_late_buffer(battle_frame, &arrival);
+    ps5_late_arrival = oldest >= 0 && arrival.QuadPart;
+#endif
     u64 at = oldest >= 0 ? queue.slots[oldest].queued_at : 0;
     queue_unlock();
     if (oldest < 0) return 0;
     if (vi_slot_drawn(oldest)) return 0;
     LARGE_INTEGER f, q0, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
+#ifdef __PROSPERO__
+    if (arrival.QuadPart) q0 = arrival;
+#endif
     for (;;) {
         if (vi_slot_drawn(oldest)) {
             QueryPerformanceCounter(&q);
             vi_ready_waited = q.QuadPart - q0.QuadPart;
             return 0;
         }
-        if (rt_now_ns() - at > 50000000ull) {
+        u64 age = rt_now_ns() - at;
+        if (age > 50000000ull) {
             QueryPerformanceCounter(&q);
             vi_ready_waited = q.QuadPart - q0.QuadPart;
             return 0;   /* (never hold a picture back for long) */
         }
         QueryPerformanceCounter(&q);
-        if ((double)(q.QuadPart - q0.QuadPart) * 1000.0 / (double)f.QuadPart >= ready_poll_ms) {
+        double waited_ms = (double)(q.QuadPart - q0.QuadPart) * 1000.0 / (double)f.QuadPart;
+        if (waited_ms >= ready_poll_ms) {
             vi_ready_waited = q.QuadPart - q0.QuadPart;
             return 1;
         }
+#ifdef __PROSPERO__
+        /* Polling the queue lock constantly contends with the worker that
+         * must publish the frame. Sleep only for a known, pending job. */
+        u64 mark = ready_mark[oldest];
+        u32 ms = ps5_progress_wait_ms(ready_poll_ms - waited_ms, age);
+        if (mark && ms) {
+            gpu_queue_wait_progress(mark, ms);
+            continue;
+        }
+#endif
         SwitchToThread();
     }
 }
@@ -706,6 +760,13 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
             if (woken) { queue_unlock(); continue; }
         }
         queue_unlock();
+#ifdef __PROSPERO__
+        if (!fast && oldest >= 0 && ps5_late_arrival) ps5_display_late_frame();
+        ps5_late_arrival = 0;
+        if (!fast && (oldest < 0 || vi_ready_waited > 0))
+            ps5_display_wait(oldest < 0 && !not_drawn, not_drawn,
+                             vi_ready_waited > 0 && ll_freq ? (uint64_t)vi_ready_waited * 1000000ull / ll_freq : 0);
+#endif
         if (ll_prev_release && draw_mark && ll_freq && ready_on > 0) {
             i64 dq = gpu_queue_done_qpc(draw_mark);
             if (dq > ll_prev_release && dq - ll_prev_release < ll_freq) {
@@ -1018,7 +1079,11 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
                 queue.slots[slot].state = FREE;
                 queue.frames++;
                 fast_freed = 1;
-            } else if (speed_mode || rb_fast > 0) WakeConditionVariable(&queue.queued);
+            } else if (speed_mode || rb_fast > 0
+#ifdef __PROSPERO__
+                       || ps5_waiting_for_buffer
+#endif
+                      ) WakeConditionVariable(&queue.queued);
         }
         queue_output(out);
         w32(out, 0);

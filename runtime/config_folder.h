@@ -24,6 +24,10 @@ enum ConfigFile {
     CONFIG_ONLINE_PROTOCOL, /* online_protocol.txt (net_relay.c: the netplay version) */
     CONFIG_ONLINE_ROLLBACK, /* online_rollback.txt (net_relay.c: "on" turns rollback netplay on) */
     CONFIG_ONLINE_DELAY,    /* online_delay.txt (hle_online_delay.c: the game's own netcode's input delay, "auto" or 0-25) */
+#if defined(__PROSPERO__) || defined(OPENSMASH_PS5_STARTUP)
+    CONFIG_REGION,
+    CONFIG_REGION_AUTO,
+#endif
     CONFIG_FILES
 };
 

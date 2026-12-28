@@ -1,10 +1,12 @@
-"""Offline PS5 compiler for pinned OpenSmash dependencies and mod plugins.
+"""Offline PS5 compiler for pinned OpenSmash dependencies and selected guest plugins.
 
 The caller provides the already checked standard releases, including OpenSmash's
 13.0.5 conversion of CSK 6.0.1. Never accept an executable by filename alone.
 Use a separate output directory so a failed experiment cannot replace a player.
 """
 import os
+import re
+import struct
 
 import lift
 import plugin_eh
@@ -15,6 +17,7 @@ from fighter_build import build_fighter, source_groups
 from full_program import unit_text
 from funcs import functions, plugin_like
 from launch_io import reader, file_digest
+from mod_compat import MAX_GUEST_IMAGE
 from nso import Module
 from startup_build import compile_cached, object_symbols, write_atomic
 from stock_roster import STOCK_MODULES
@@ -28,24 +31,43 @@ RELEASES = {
 }
 
 
-def verified_sources(folder, native, plugins=()):
-    from mod_compat import PLUGINS
-    files = {}
+def _verified_modules(folder, native, plugins=()):
+    from mod_compat import check_guest, guest_digest, MAX_GUEST_MODS
+    if len(plugins) > MAX_GUEST_MODS:
+        raise ValueError("Too many guest plugins for one player")
     for name, (filename, digest) in RELEASES.items():
         with reader(os.path.join(folder, filename)) as stream:
             raw = stream.read(NRO_SLOT + 1)
         if len(raw) > NRO_SLOT or raw[16:20] != b"NRO0" or native.sha256(raw).hex() != digest:
             raise ValueError("Unsupported standard plugin version: " + name)
-        files[name] = raw
+        yield name, raw
+        del raw
+    seen = set()
     for name, path in plugins:
-        if name not in PLUGINS or name in files or name in STOCK_MODULES:
+        digest = guest_digest(name)
+        if digest in seen or name in RELEASES or name in STOCK_MODULES:
             raise ValueError("Unknown or duplicate Skyline plugin")
+        seen.add(digest)
         with reader(path) as stream:
-            raw = stream.read(NRO_SLOT + 1)
-        if len(raw) > NRO_SLOT or raw[16:20] != b"NRO0" or native.sha256(raw).hex() != PLUGINS[name]:
+            raw = stream.read(MAX_GUEST_IMAGE + 1)
+        if len(raw) > MAX_GUEST_IMAGE or raw[16:20] != b"NRO0" or native.sha256(raw).hex() != digest:
             raise ValueError("Mod plugin changed: " + name)
-        files[name] = raw
-    return files
+        if name.startswith("gb_"):
+            check_guest(raw)
+        yield name, raw
+        del raw
+
+
+def verified_sources(folder, native, plugins=()):
+    return dict(_verified_modules(folder, native, plugins))
+
+
+def _next_base(base, size):
+    """OpenSmash modcache.place for the console's contiguous, ordered registry."""
+    if (base < NRO_BASE or base % NRO_SLOT or not 0 < size <= MAX_GUEST_IMAGE or
+            base + size > NRO_LIMIT):
+        raise ValueError("Insufficient guest address space for the plugin image")
+    return (base + size + NRO_SLOT - 1) // NRO_SLOT * NRO_SLOT
 
 
 def _prepare(name, raw, base):
@@ -85,7 +107,7 @@ def _prepare(name, raw, base):
     image, _ = recomp.relocated_image(mod, base)
     at, data, hdr = plugin_eh.tables(mod, ranges)
     offset, patch = plugin_eh.mod0_patch(mod, at, hdr)
-    if at + len(data) > NRO_SLOT or offset + len(patch) > len(image):
+    if at + len(data) > MAX_GUEST_IMAGE or offset + len(patch) > len(image):
         raise ValueError("Skyline image exceeds its slot: " + name)
     image = image.ljust(at, b"\0") + data
     image[offset:offset + len(patch)] = patch
@@ -97,6 +119,10 @@ def _prepare(name, raw, base):
 
 
 def registry_source(plugins=RELEASES):
+    from mod_compat import guest_digest
+    for name in plugins:
+        if name not in RELEASES:
+            guest_digest(name)
     names = (*STOCK_MODULES, *plugins)
     lines = ['#include "module.h"']
     lines.extend("extern const RtModule rt_module_" + name + ";" for name in names)
@@ -106,16 +132,47 @@ def registry_source(plugins=RELEASES):
     return "\n".join(lines) + "\n"
 
 
-def build_dependencies(folder, output, native, abi, plugins=()):
-    sources = verified_sources(folder, native, plugins)
+def _moveset_copy(name, raw, label, taken):
+    """Port tools/skyline.py's template naming to the in-memory build copy.
+
+    Smashline reads the embedded name. A unique linker symbol alone cannot
+    distinguish two unrelated movesets still named smashline_test.
+    """
+    module = Module(name, raw=raw)
+    current = module.module_name()
+    if not label or (current != "smashline_test" and not current.startswith("smashline_test_")):
+        taken.add(current)
+        return raw
+    start = module.rodata.mem + 4
+    size = struct.unpack_from("<I", raw, start)[0]
+    if size > module.rodata.size - 8 or len(current.encode("ascii", "ignore")) != size:
+        raise ValueError("Invalid moveset name")
+    words = re.findall(r"[A-Za-z0-9]+", label)
+    slug = (words[-1] if words else "plugin").lower()
+    base = (slug if slug[0].isalpha() else "n_" + slug)[:size]
+    chosen = base
+    for i in range(1, size+1):
+        if chosen not in taken:
+            break
+        chosen = base[:size-i] + "_" * i
+    taken.add(chosen)
+    data = chosen.encode("ascii")
+    return raw[:start] + struct.pack("<I", len(data)) + data.ljust(size, b"\0") + raw[start+4+size:]
+
+
+def build_dependencies(folder, output, native, abi, plugins=(), *, owners=None):
+    sources = []
     objects, images = [], {}
+    taken = set(STOCK_MODULES) | set(RELEASES)
     os.makedirs(output, exist_ok=True)
-    for i, (name, raw) in enumerate(sources.items()):
-        base = NRO_BASE + (len(STOCK_MODULES) + i) * NRO_SLOT
-        if base + NRO_SLOT > NRO_LIMIT:
-            raise ValueError("Insufficient guest address space for " + name)
+    base = NRO_BASE + len(STOCK_MODULES) * NRO_SLOT
+    for name, raw in _verified_modules(folder, native, plugins):
+        sources.append(name)
+        if name not in RELEASES and owners:
+            raw = _moveset_copy(name, raw, owners[name], taken)
         native.progress("Compiling Skyline plugin " + name)
         image, prepared = _prepare(name, raw, base)
+        following = _next_base(base, len(image))
         work = os.path.join(output, name)
         result = build_fighter(name, raw, base, "skyline-v1", {}, work, native, abi, prepared=prepared)
         obj = os.path.join(work, name + ".o")
@@ -127,7 +184,8 @@ def build_dependencies(folder, output, native, abi, plugins=()):
         if file_digest(path) != native.sha256(image).hex():
             raise ValueError("Skyline image changed: " + name)
         images[name] = path
-        del image, prepared
+        base = following
+        del image, prepared, raw
     table = compile_cached(output, "skyline-registry", registry_source(sources), False, native, abi)
     defined, missing = object_symbols(table)
     expected = {"rt_module_" + name for name in (*STOCK_MODULES, *sources)}

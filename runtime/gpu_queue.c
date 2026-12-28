@@ -161,6 +161,9 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
             interp_probe_job_done(number);
             void motion_job_done(u64 jobs_done);   /* (gpu_motion.c: the pictures whose submissions have all run) */
             motion_job_done(number); }
+#ifdef __PROSPERO__
+        ps5_command_begin();
+#endif
         u64 q0 = rt_now_ns();
         gpu_job_hidden = j->hide;
         gpu_lat_job_tick = j->tick;   /* (SSBU_LAT_TRACE: the logic frame it was submitted in, gpu.c) */
@@ -248,6 +251,18 @@ void gpu_queue_wait(u64 mark) {
 }
 
 void gpu_queue_drain(void) { gpu_queue_wait(gpu_queue_mark()); }
+
+#ifdef __PROSPERO__
+/* The display thread owns the deadline. Wake on any progress and let it
+ * recheck the slot, including after a spurious wake or a changed mark. */
+void gpu_queue_wait_progress(u64 mark, u32 milliseconds) {
+    if (enabled != 1 || !mark || !milliseconds) return;
+    AcquireSRWLockExclusive(&lock);
+    if ((i64)(mark - done) > 0)
+        SleepConditionVariableSRW(&progress, &lock, milliseconds, 0);
+    ReleaseSRWLockExclusive(&lock);
+}
+#endif
 
 /* SSBU_SEQ's draw count (input_seq.h): the draw calls run once the first `mark` submissions had
  * run. Without the GPU thread, those run so far: submissions run as they come, so the frames the

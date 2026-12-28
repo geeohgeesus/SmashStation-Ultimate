@@ -182,10 +182,11 @@ def identity(m, prefer, p):
     taken = set()
     bases = os.path.join(p.nro, "bases.txt")
     if os.path.isfile(bases):
-        for line in open(bases, encoding="utf-8"):
-            row = line.split()
-            if len(row) == 4 and row[3] != m.build_id:
-                taken.add(row[0])
+        with open(bases, encoding="utf-8") as existing:
+            for line in existing:
+                row = line.split()
+                if len(row) == 4 and row[3] != m.build_id:
+                    taken.add(row[0])
     # (the copy's name slot holds no more than the template's name: cut before choosing, so two long
     # names stay two names; with_module_name would otherwise cut them back to the same one)
     limit = max(1, len(m.module_name().encode("ascii", "ignore")))

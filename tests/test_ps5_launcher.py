@@ -1,12 +1,16 @@
 """Hardware setup regressions, using generated files without game data."""
 import os
 import hashlib
+import ctypes
+import shutil
+import subprocess
 from io import BytesIO
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -105,25 +109,28 @@ class LauncherTests(unittest.TestCase):
             self.assertTrue(all(saved[flags + n * 8] == 1 for n in range(74)))
             self.assertFalse(Path(roster_pending(root)).exists())
 
+    @staticmethod
+    def addon_package(owner, index, version=0):
+        from test_nca_containers import partition
+        title = owner + 0x1000 + index
+        cnmt = bytearray(0x2c)
+        struct.pack_into("<QIB", cnmt, 0, title, version, 0x82)
+        struct.pack_into("<QI", cnmt, 0x20, owner, UPDATE_TITLE_VERSION)
+        directory = partition([("meta.cnmt", bytes(cnmt))], False)
+        nca = bytearray(0xe00)
+        nca[0x200:0x204] = b"NCA3"
+        nca[0x205] = 1
+        struct.pack_into("<QQ", nca, 0x208, len(nca), title)
+        struct.pack_into("<II", nca, 0x240, 6, 7)
+        nca[0x402:0x405] = bytes((1, 2, 1))
+        struct.pack_into("<QQ", nca, 0x440, 0, len(directory))
+        nca[0xc00:0xc00+len(directory)] = directory
+        return partition([("meta.cnmt.nca", bytes(nca))], False)
+
     def test_dlc_discovery_ignores_other_titles_and_retains_the_last_complete_scan(self):
         from addons import refresh_addons
-        from test_nca_containers import partition
         from patch_metadata import TITLE
-        def addon(owner, index, version=0):
-            title = owner + 0x1000 + index
-            cnmt = bytearray(0x2c)
-            struct.pack_into("<QIB", cnmt, 0, title, version, 0x82)
-            struct.pack_into("<QI", cnmt, 0x20, owner, UPDATE_TITLE_VERSION)
-            directory = partition([("meta.cnmt", bytes(cnmt))], False)
-            nca = bytearray(0xe00)
-            nca[0x200:0x204] = b"NCA3"
-            nca[0x205] = 1
-            struct.pack_into("<QQ", nca, 0x208, len(nca), title)
-            struct.pack_into("<II", nca, 0x240, 6, 7)
-            nca[0x402:0x405] = bytes((1, 2, 1))
-            struct.pack_into("<QQ", nca, 0x440, 0, len(directory))
-            nca[0xc00:0xc00+len(directory)] = directory
-            return partition([("meta.cnmt.nca", bytes(nca))], False)
+        addon = self.addon_package
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dlc, player = root / "dlc", root / "player"
@@ -142,6 +149,64 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "partial.nsp"):
                 refresh_addons(tmp, [str(bundle)], {}, str(player))
             self.assertEqual(config.read_bytes(), original)
+
+    def test_dlc_mixed_loose_zip_and_subfolders_with_console_reads(self):
+        from addons import refresh_addons
+        from patch_metadata import TITLE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "DLC" / "Fighters [v2] – 追加"
+            nested.mkdir(parents=True)
+            (nested / "A & B ™.NsP").write_bytes(self.addon_package(TITLE, 1))
+            with zipfile.ZipFile(root / "Packs ® [01].ZIP", "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("a/一.nsp", self.addon_package(TITLE, 2))
+                z.writestr("b/一.nsp", self.addon_package(TITLE, 3))
+                z.writestr("__MACOSX/._一.nsp", b"ignore")
+                z.writestr("../outside.txt", b"ignore")
+                z.writestr("data.xci", b"ignore")
+            with zipfile.ZipFile(nested / "Extra.zip", "w", zipfile.ZIP_STORED) as z:
+                z.writestr("A & B ™.NSP", self.addon_package(TITLE, 1, 2 << 16))
+                z.writestr("C.nsp", self.addon_package(TITLE + 0x20000, 4))
+            expected = {i: (TITLE, i, (2 << 16) if i == 1 else 0, UPDATE_TITLE_VERSION) for i in (1, 2, 3)}
+            logs = []
+            backend = SimpleNamespace(size=os.path.getsize, log=logs.append,
+                                      read=lambda p, pos, n: Path(p).read_bytes()[pos:pos+n])
+            with patch.object(launch_io, "native", backend):
+                paths = launch_setup.backup_paths(tmp)
+                records = refresh_addons(tmp, paths, {}, str(root / "player"))
+            self.assertEqual(records, expected)
+            self.assertEqual(sum("DLC archive" in msg for msg in logs), 2)
+            self.assertFalse((root / "a").exists())
+            self.assertFalse((root / "outside.txt").exists())
+            self.assertTrue((root / "player" / "aoc.cfg").is_file())
+
+    def test_failed_dlc_zip_keeps_prior_list_and_reports_member(self):
+        from addons import refresh_addons
+        from patch_metadata import TITLE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            player = root / "player"
+            bundle = root / "Packs.zip"
+            with zipfile.ZipFile(bundle, "w") as z:
+                z.writestr("good.nsp", self.addon_package(TITLE, 1))
+            paths = list(launch_setup.backup_paths(tmp))
+            refresh_addons(tmp, paths, {}, str(player))
+            config = player / "aoc.cfg"
+            complete = config.read_bytes()
+            with zipfile.ZipFile(bundle, "a") as z:
+                z.writestr("new.nsp", self.addon_package(TITLE, 2))
+                z.writestr("bad.nsp", b"PFS0")
+            with patch.object(launch_setup, "report") as log:
+                launch_setup._scan_optional_dlc(tmp, paths, {}, str(player))
+            self.assertIn("Packs.zip: bad.nsp", log.call_args.args[0])
+            self.assertEqual(config.read_bytes(), complete)
+            with patch("addons._MEMBER_LIMIT", 12):
+                with self.assertRaisesRegex(ValueError, "good.nsp.*Extract"):
+                    refresh_addons(tmp, paths, {}, str(player))
+            bundle.write_bytes(b"PK")
+            with self.assertRaisesRegex(ValueError, "Packs.zip"):
+                refresh_addons(tmp, paths, {}, str(player))
+            self.assertEqual(config.read_bytes(), complete)
 
     def test_stock_nro_header_keeps_its_trap_without_lifting_metadata(self):
         from fighter_build import stock_code_ranges
@@ -289,6 +354,67 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_nro(folder, "sample", "AAAA", base, len(result), raw)
             self.assertEqual(path.read_bytes(), result)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "Linux C compiler required")
+    def test_stock_player_prepares_directly_in_the_final_buffer(self):
+        """Compare the console reader with the Python builder on generated modules."""
+        from test_plugin_untouched import nro
+        from nso import Module
+        import recomp
+        with tempfile.TemporaryDirectory() as folder:
+            lib = Path(folder, "stock.so")
+            wrapper = '''#include "stock_image.h"
+                const char *load(unsigned char *out, size_t size, const unsigned char *raw,
+                                 size_t bytes, const char *id, uint64_t base) {
+                    return ssu_stock_image(out, size, raw, bytes, id, base);
+                }
+            '''
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC", "-shared",
+                            "-I", str(PS5.parents[1] / "runtime/ps5"), "-x", "c", "-", "-o", lib],
+                           input=wrapper.encode(), check=True)
+            load = ctypes.CDLL(str(lib)).load
+            load.restype = ctypes.c_char_p
+            load.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+                             ctypes.c_char_p, ctypes.c_uint64]
+            base = 0x7220000000
+            for length in (0x500, 1396736, 13348864):
+                raw = bytearray(nro(build_id=b"\x12\x30"))
+                raw.extend(b"\x5a" * (length - len(raw)))
+                struct.pack_into("<I", raw, 0x18, length)
+                struct.pack_into("<II", raw, 0x34, length - 0x280, 64)
+                # Both tables, signed addends, an ignored import, an unaligned
+                # write at the data boundary and a relocation into zero-fill.
+                struct.pack_into("<14Q", raw, 0x280, 5, 0x440, 6, 0x428, 7, 0x380, 8, 72, 23, 0x400, 2, 24, 0, 0)
+                struct.pack_into("<IBBHQQ", raw, 0x428, 1, 0, 0, 1, 0, 0)
+                raw[0x440:0x446] = b"\0test\0"
+                struct.pack_into("<QQq", raw, 0x380, length + 56, 1027, 44)
+                struct.pack_into("<QQq", raw, 0x398, length - 32, 1026, 21)
+                struct.pack_into("<QQq", raw, 0x3b0, length - 4, 1027, -35)
+                struct.pack_into("<QQq", raw, 0x400, length - 16, (1 << 32) | 1027, 57)
+                plain = bytes(raw)
+                module = Module("sample", raw=raw)
+                expected, count = recomp.relocated_image(module, base)
+                self.assertEqual(count, 3)
+                output = bytearray(b"\xaa" * (len(expected) + 1))
+                image = (ctypes.c_ubyte * len(output)).from_buffer(output)
+                src = (ctypes.c_ubyte * length).from_buffer(raw)
+                self.assertIsNone(load(image, len(expected), src, length, b"123", base))
+                self.assertEqual(raw, plain)
+                self.assertEqual(output[:-1], expected)
+                self.assertEqual(output[-1], 0xaa)
+                if length != 0x500:
+                    continue
+                original = bytes(output)
+                for offset, fmt, bad in [(4, "<I", length), (0x10, "<I", 0), (0x34, "<I", length),
+                                         (0x40, "<I", 0), (0x244, "<i", -2048), (0x24c, "<i", length),
+                                         (0x288, "<Q", length + 1), (0x2b8, "<Q", 25),
+                                         (0x2c8, "<Q", 2**64 - 1), (0x400, "<Q", length + 57),
+                                         (0x410, "<q", -base - 1)]:
+                    with self.subTest(offset=offset):
+                        raw[:] = plain
+                        struct.pack_into(fmt, raw, offset, bad)
+                        self.assertIsNotNone(load(image, len(expected), src, length, b"123", base))
+                        self.assertEqual(output, original)
 
     def test_player_reuses_verified_images_and_repairs_a_damaged_image(self):
         from boot_layout import BASES, BUILD_IDS
@@ -498,6 +624,36 @@ class LauncherTests(unittest.TestCase):
             (root / "b.nsp").write_bytes(package(UPDATE_TITLE_VERSION))
             (root / "c.nsp").write_bytes(b"PFS0")
             self.assertEqual(launch_setup.inspect_inputs(temp)[1], "Version 13.0.5 verified")
+
+    def test_console_input_error_with_escaped_filename_does_not_stop_scan(self):
+        # Strict UTF-8 logging used to fail at offsets 41-43 on this input.
+        bad = "/app0/" + "D" * 17 + "\udce2\udc80\udc93.nsp"
+        files = {"/app0/base.xci": bytes(256) + b"HEAD",
+                 "/app0/update.nsp": package(UPDATE_TITLE_VERSION),
+                 "/app0/remaining.nsp": b"last"}
+        lines = []
+
+        def size(path):
+            if path == bad:
+                raise OSError("unreadable input")
+            return len(files[path])
+
+        def log(text):
+            lines.append(text.encode("utf-8").decode("utf-8"))
+
+        backend = SimpleNamespace(size=size, read=lambda p, off, n: files[p][off:off+n], log=log)
+        paths = ["/app0/base.xci", "/app0/update.nsp", bad, "/app0/remaining.nsp"]
+        with patch.object(launch_io, "native", backend), patch.object(launch_setup, "backup_paths", return_value=paths):
+            self.assertEqual(launch_setup.inspect_inputs("/app0", False)[:2],
+                             ("Game card image located", "Version 13.0.5 verified"))
+        self.assertIn(r"\udce2\udc80\udc93.nsp: unreadable input", lines[-2])
+        self.assertEqual(lines[-1], "Read .nsp metadata from a 4-byte file")
+
+    def test_console_report_preserves_unicode_and_escapes_embedded_nul(self):
+        messages = []
+        with patch.object(launch_io, "native", SimpleNamespace(log=messages.append)):
+            launch_io.report("Café – 追加\0.nsp")
+        self.assertEqual(messages, [r"Café – 追加\x00.nsp"])
 
     def test_missing_sdk_never_returns_a_successful_translation(self):
         with tempfile.TemporaryDirectory() as temp:

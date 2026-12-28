@@ -5,7 +5,8 @@ import re
 import stat
 
 from launch_io import file_digest, reader, report
-from mod_compat import PLUGINS, PACKAGES, entry_stat, plugin_build
+from mod_compat import (PLUGINS, PACKAGES, MAX_GUEST_MODS, entry_stat, plugin_build,
+                        guest_digest, plugin_files, active_folders, plugin_owners, ordered_folders)
 from startup_build import write_atomic
 from stock_roster import STOCK_MODULES, link_inputs
 
@@ -33,31 +34,56 @@ def copy_entries(names, generation):
         write_atomic(os.path.join(folder, "csk.json"), json.dumps(rows, sort_keys=True).encode())
 
 
-def selected(book, library):
+def selected(book, library, owners=None):
     """Resolve only the installed release and the matching, enabled generation."""
-    sources = {}
+    sources, builds = {}, {}
     for key in book["enabled"]:
         info = book["installed"][key]
-        name = info.get("skyline")
-        if not name:
+        entries = plugin_files(info)
+        if not entries:
             continue
-        sub = info.get("plugin_folder", "")
-        if (name not in PLUGINS or name != PACKAGES.get(key) or name in sources or
-                not re.fullmatch("[0-9]{3,}", sub) or sub not in info["folders"]):
-            raise ValueError("Invalid or duplicate plugin in the active mod list")
+        if not re.fullmatch("[0-9]+-[0-9]+-[0-9a-f]{32}", key):
+            raise ValueError("Invalid mod library key")
         folder = os.path.join(library, "files", key)
-        root = os.path.join(folder, sub)
-        path = os.path.join(root, "plugin.nro")
-        if (not all(stat.S_ISDIR(entry_stat(p).st_mode) for p in (folder, root))
-                or not stat.S_ISREG(entry_stat(path).st_mode) or file_digest(path) != PLUGINS[name]):
-            raise ValueError("Reinstall the original plugin for " + info["title"])
-        sources[name] = path
+        for name, sub, rel in entries:
+            digest = guest_digest(name)
+            if ((key in PACKAGES or name in PLUGINS) and name != PACKAGES.get(key) or
+                    not re.fullmatch("[0-9]{3,}", sub) or
+                    sub not in info["folders"] and not (info.get("hdr") and sub == "900")):
+                raise ValueError("Invalid plugin in the active mod list")
+            root = os.path.join(folder, sub)
+            parts = rel.split("/")
+            if (not rel.lower().endswith(".nro") or any(c in rel for c in "\\:\0\r\n")
+                    or any(p in ("", ".", "..") for p in parts)):
+                raise ValueError("Invalid plugin file path")
+            dirs = [folder, root]
+            for part in parts[:-1]:
+                dirs.append(os.path.join(dirs[-1], part))
+            path = os.path.join(dirs[-1], parts[-1])
+            if (not all(stat.S_ISDIR(entry_stat(p).st_mode) for p in dirs)
+                    or not stat.S_ISREG(entry_stat(path).st_mode) or file_digest(path) != digest):
+                raise ValueError("Reinstall the original plugin for " + info["title"])
+            # Resolve legacy installs from their verified headers as well.
+            # A manifest alone must never suppress a different active module.
+            if name.startswith("gb_") and digest not in builds:
+                with open(path, "rb") as stream:
+                    header = stream.read(0x60)
+                build = header[0x40:0x60].hex().rstrip("0").upper()
+                if (len(header) != 0x60 or header[16:20] != b"NRO0" or not build or
+                        info.get("plugin_builds", {}).get(digest, build) != build):
+                    raise ValueError("Reinstall the original plugin for " + info["title"])
+                builds[digest] = build
+            sources.setdefault(digest, path)
+    plan = plugin_owners(book, book["enabled"], builds)
     if sources:
+        if len(plan) > MAX_GUEST_MODS:
+            raise ValueError("This selection exceeds the player's plugin table")
         if not re.fullmatch("set-[0-9]{1,20}", book["generation"]):
             raise ValueError("Unverified plugin generation")
-        if any(book["installed"][k].get("profile") for k in book["enabled"]):
-            raise ValueError("Disable the old local rule before using an original plugin.")
-    return [(n, sources[n]) for n in PLUGINS if n in sources]
+    # OpenSmash visits enabled mods in order, then sorted plugin paths.
+    if owners is not None:
+        owners.update((name, (key, sub)) for name, key, sub in plan)
+    return [(name, sources[guest_digest(name)]) for name, _, _ in plan]
 
 
 def _common(archive, selected_paths, keys, native, cache, abi, stock):
@@ -105,14 +131,14 @@ def _common(archive, selected_paths, keys, native, cache, abi, stock):
 def _complete(player, identity, names):
     try:
         with reader(os.path.join(player, "plugins-build.json")) as f:
-            record = json.loads(f.read(16384))
+            record = json.loads(f.read(65536))
         return (record["identity"] == identity and set(record["files"]) == set(names) and
                 all(file_digest(os.path.join(player, n)) == record["files"][n] for n in names))
     except (ValueError, TypeError, KeyError, OSError):
         return False
 
 
-def _build(archive, root, paths, keys, native, folder, plugins):
+def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
     import recomp
     import skyline_seed_data as seed
     import skyline_build as sky
@@ -135,7 +161,10 @@ def _build(archive, root, paths, keys, native, folder, plugins):
     names = [*sky.RELEASES, *(n for n, _ in plugins)] if plugins else []
     outputs = ["game.so", *(name + ".reloc.bin" for name in (*MODULES, *names))]
     identity = {"abi": SKYLINE_ABI, "stock": file_digest(os.path.join(stock, "ssu-build.json")),
+                "plugin_labels": owners,
                 "modules": names, "hooks": native.sha256(hooks).hex(),
+                "inputs": [guest_digest(n) for n, _ in plugins],
+                "dependencies": [d for _, d in sky.RELEASES.values()] if plugins else [],
                 "patches": native.sha256(patches).hex()}
     if _complete(player, identity, outputs):
         report("Verified local Skyline player and images for " + ", ".join(names))
@@ -154,7 +183,7 @@ def _build(archive, root, paths, keys, native, folder, plugins):
         extra, images = [], {}
         if plugins:
             deps = skyline_deps.location(service_mods.ROOT, root)
-            extra, images = sky.build_dependencies(deps, player, native, SKYLINE_ABI, plugins)
+            extra, images = sky.build_dependencies(deps, player, native, SKYLINE_ABI, plugins, owners=owners)
         if list(images) != names:
             raise ValueError("Wrong linked plugin order")
         program = build_full_program(archive, cache, native, CONSOLE_ABI, native.progress)
@@ -196,10 +225,11 @@ def _build(archive, root, paths, keys, native, folder, plugins):
 
 def prepare(archive, root, paths, keys, native, folder):
     import service_mods
-    for var in ("SSU_SKYLINE_GENERATION", "SSU_STAGE_ONLY", "SSU_STAGE_GENERATION"):
+    for var in ("SSU_SKYLINE_GENERATION", "SSU_SKYLINE_NAMES", "SSU_STAGE_ONLY", "SSU_STAGE_GENERATION"):
         os.environ.pop(var, None)
     book = service_mods.state()
-    plugins = selected(book, service_mods.ROOT)
+    origins = {}
+    plugins = selected(book, service_mods.ROOT, origins)
     # Upgrade an enabled added-stage pack that 1.0.3 listed as skipped.
     # Generations built with stage support record "stages", even if empty.
     if (book["enabled"] and os.environ.get("OPENSMASH_SESSION_MODE") == "local"
@@ -214,32 +244,57 @@ def prepare(archive, root, paths, keys, native, folder):
     stages = service_mods.stage_routes(book)
     if not plugins and not stages:
         return
-    if os.environ.get("OPENSMASH_SESSION_MODE") != "local" or not plugin_build():
-        raise ValueError("This plugin requires local play with Skyline enabled")
-    player = _build(archive, root, paths, keys, native, folder, plugins)
+    if not plugin_build():
+        raise ValueError("This mod requires a build with Skyline support")
+    if os.environ.get("OPENSMASH_SESSION_MODE") != "local":
+        raise ValueError("Cannot change the linked player after online setup")
+    labels = service_mods.folder_labels(book) if plugins else {}
+    owners = {name: labels.get(pair, "hdr") for name, pair in origins.items()}
+    player = _build(archive, root, paths, keys, native, folder, plugins, owners=owners)
     if service_mods.state() != book:
         raise ValueError("Plugin selection changed during compilation")
     # First launch runs the plugins. On the next launch merge their actual
     # database entries, once, through OpenSmash's normal resource builder.
     import csk
     names = [n for n, _ in plugins]
-    if plugins and _entries(names) != csk.load(os.path.join(service_mods.ROOT, book["generation"])):
-        native.progress("Applying character registrations")
-        service_mods.apply_enabled(book, book["enabled"], at_start=True)
+    if plugins:
+        import skyline_callbacks
+        generation = os.path.join(service_mods.ROOT, book["generation"])
+        previous = skyline_callbacks.prepare(book, names)
+        if _entries(names) != csk.load(generation) or skyline_callbacks.changed(previous, generation):
+            native.progress("Applying character and file registrations")
+            service_mods.apply_enabled(book, book["enabled"], at_start=True, callbacks=previous)
+            generation = os.path.join(service_mods.ROOT, book["generation"])
+        skyline_callbacks.arm(generation)
     folders = []
     for key in book["enabled"]:
-        for sub in book["installed"][key]["folders"]:
+        for sub in active_folders(book["installed"][key]):
             if not re.fullmatch("[0-9]+-[0-9]+-[0-9a-f]{32}", key) or not re.fullmatch("[0-9]{3,}", sub):
                 raise ValueError("Invalid plugin resource folder")
             folders.append(key + "/" + sub)
+    if book.get("folder_order"):
+        folders = ["/".join(pair) for pair in ordered_folders(book, book["enabled"])]
     sky = os.path.join(os.path.dirname(player), "skyline")
+    if book.get("play_mode") in ("hdr", "combined"):
+        import hdr_console
+        hdr_console.stage_sd(sky)
+    labels = service_mods.folder_labels(book)
+    aliases = []
+    for path in folders:
+        label = labels[tuple(path.split("/"))]
+        if (label not in ("", ".", "..") and len(label.encode()) <= 255
+                and not any(c in label for c in "/\\:\0\t\r\n")):
+            aliases.append(path + "\t" + label + "\n")
+    write_atomic(os.path.join(sky, "mod_labels.txt"), "".join(aliases).encode())
     write_atomic(os.path.join(sky, "mods.txt"), ("\n".join(folders) + "\n").encode())
     os.environ["SSU_PLAYER_DIR"] = player
     os.environ["SSU_SKYLINE_GENERATION"] = book["generation"]
+    if names:
+        os.environ["SSU_SKYLINE_NAMES"] = ",".join(names)
     if service_mods.stage_routes(book):
         os.environ["SSU_STAGE_GENERATION"] = book["generation"]
         if not plugins:
             os.environ["SSU_STAGE_ONLY"] = "1"
-        report("Verified local stage selection for " + book["generation"])
+        report("Verified stage selection for " + book["generation"])
     if plugins:
-        report("Original local plugin selection verified: " + ", ".join(names))
+        report("Original plugin selection verified: " + ", ".join(names))

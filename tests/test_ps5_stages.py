@@ -69,7 +69,7 @@ class StageTests(TestCase):
         with self.assertRaises(stages.StageError):
             parse(doc)
 
-    def test_added_stage_stays_local(self):
+    def test_stage_routes_match_applied_tiles(self):
         with TemporaryDirectory() as temp, patch.object(service_mods, "ROOT", temp):
             folder = Path(temp) / "set-1"
             folder.mkdir()
@@ -77,5 +77,11 @@ class StageTests(TestCase):
             self.assertFalse(service_mods.stage_routes(book))
             (folder / "stages.bin").write_bytes(stages.stages_bin(parse(example())))
             self.assertTrue(service_mods.stage_routes(book))
-            with self.assertRaisesRegex(ValueError, "local play"):
-                service_mods._net_roots(book)
+            applied = folder / "applied.json"
+            applied.write_text(json.dumps({"stages": ["ui_stage_example"]}))
+            names, table = service_mods._net_stages(folder)
+            self.assertEqual(names, ("ui_stage_example",))
+            self.assertEqual(table, (folder / "stages.bin").read_bytes())
+            applied.write_text(json.dumps({"stages": ["ui_stage_wrong"]}))
+            with self.assertRaisesRegex(ValueError, "routes"):
+                service_mods._net_stages(folder)

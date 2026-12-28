@@ -11,6 +11,9 @@
  * overlay (menu_draw). Leaves the pipeline state changed. */
 void overlay_present(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x, unsigned y, unsigned w,
                      unsigned h, int show, const char *detail);
+#else
+/* Measured at successful Vulkan presents, including delays on held frames. */
+void overlay_present_interval(unsigned long long ns);
 #endif
 
 /* A message in the middle of the picture, over the game and the overlay: text (NULL or "" clears

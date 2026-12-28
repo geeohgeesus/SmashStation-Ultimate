@@ -130,13 +130,7 @@ def online():
         raise ValueError("Choose a local PS5 user to sign in.")
     if mode != "ready":
         import service_mods
-        book = service_mods.state()
-        limited = [e.get("title", "Mod") for k, e in book["installed"].items()
-                   if k in book["enabled"] and (e.get("skyline") or e.get("profile"))]
-        if limited:
-            notice("Local play", f"{limited[0][:48]} requires local play. Disable local mods and reopen SSU.")
-        else:
-            notice("Local play", "SSU could not verify the current mod selection. Reopen SSU and check launch.log.")
+        notice("Local play", service_mods.online_error())
         return False
     saved = read_private("session")
     if saved:
@@ -288,7 +282,10 @@ def _file_label(file):
 def _progress(stage, done=0, total=0):
     # MOD_WAIT returns immediately. Keep per-file calls bounded for large packs.
     unit = "folders" if stage == "Writing changed folders" else "files"
-    browser(WAIT, unit if total else "", page=done, pages=total, message=stage)
+    if stage == "Unpacking mod":
+        unit = "unpack_kib"
+    query = "download" if stage.startswith("Downloading support file ") else ""
+    browser(WAIT, unit if total else query, page=done, pages=total, message=stage)
 
 
 def _description(mod):
@@ -358,7 +355,7 @@ def _about(card, text):
         page = min(pages, max(1, page+(1 if press == NEXT else -1)))
 
 
-def mod_files(item, card):
+def _install_file(item, chosen, card):
     import service_mods
 
     def confirm_costume(slots):
@@ -376,7 +373,7 @@ def mod_files(item, card):
             label = "Original Freeze Ball" if profile == "thevisitorluigiiceball" else "Shadow Echo Fighter"
             result = browser(CONFIRM, "compatible", cards=[card], cursor=1,
                              rows=["Install original plugin", "Cancel"],
-                             message=label + ". Local play only. Downloads support files and builds on next launch.")
+                             message=label + ". Downloads support files and builds on next launch.")
             if result[:2] != (X, 0):
                 return False
             browser(WAIT, cards=[card], message="Checking original plugin")
@@ -385,15 +382,46 @@ def mod_files(item, card):
             raise ValueError("This mod version needs a newer player.")
         result = browser(CONFIRM, "compatible", cards=[card],
                          rows=["Install with Freeze Ball", "Cancel"],
-                         message="Luigi, costume 2 (c01). SSU handles the freeze effect locally. The Switch plugin stays out.")
+                         message="Luigi, costume 2 (c01). This older pack lacks the original plugin. Match the same mod files online.")
         if result[:2] != (X, 0):
             return False
         browser(WAIT, cards=[card], message="Installing mod resources")
         return True
-    browser(WAIT, cards=[card], message="Checking available files")
-    mod = public_json(API + "%d/ProfilePage" % card[0])
-    if int(mod["_aGame"]["_idRow"]) != 6498 or int(mod.get("_idRow", card[0])) != card[0]:
+
+    def confirm_plugins(count, slots):
+        rows = ["Install full mod"]
+        if slots:
+            rows.append("Install costume only")
+        rows.append("Cancel")
+        press, index, _ = browser(CONFIRM, "compatible", cards=[card], cursor=len(rows)-1, rows=rows,
+                                  message=f"Includes {count} third-party plugin(s). Enable only code you trust. "
+                                          "Compatibility is untested.")
+        if press != X or index == len(rows)-1:
+            return None
+        browser(WAIT, cards=[card], message="Checking mod files")
+        return "full" if index == 0 else "costume"
+
+    def retry_support(message):
+        result = browser(CONFIRM, "compatible", cards=[card], rows=["Retry support files", "Cancel"],
+                         message=message + " Your mod is already downloaded.")
+        return result[:2] == (X, 0)
+
+    return service_mods.install(item, chosen, confirm_costume=confirm_costume, confirm_profile=confirm_profile,
+                                progress=_progress, confirm_plugins=confirm_plugins, retry_support=retry_support)
+
+
+def _gamebanana_page(mid):
+    mod = public_json(API + "%d/ProfilePage" % mid)
+    if int(mod["_aGame"]["_idRow"]) != 6498 or int(mod.get("_idRow", mid)) != mid:
         raise ValueError("This submission does not match the selected mod.")
+    mod["_idRow"] = mid
+    return mod
+
+
+def mod_files(item, card):
+    import service_mods
+    browser(WAIT, cards=[card], message="Checking available files")
+    mod = _gamebanana_page(card[0])
     description = _description(mod)
     files = [f for f in (mod.get("_aFiles") or []) if str(f.get("_sFile", "")).lower().endswith((".zip", ".7z", ".rar"))]
     if not files:
@@ -423,12 +451,11 @@ def mod_files(item, card):
                                    message=_file_label(chosen) if chosen.get("_sDescription") else chosen["_sFile"])
         if press != X or answer != 0:
             continue
-        browser(WAIT, "download", message="Downloading mod")
+        browser(WAIT, "download", cards=[card], message="Downloading mod")
         ref = "GameBanana submission %d, file %d" % (card[0], chosen["_idRow"])
         native.log("Checking " + ref)
         try:
-            key = service_mods.install(item, chosen, confirm_costume=confirm_costume, confirm_profile=confirm_profile,
-                                       progress=_progress)
+            key = _install_file(item, chosen, card)
         except InterruptedError:
             native.log("Cancelled " + ref)
             continue
@@ -437,7 +464,10 @@ def mod_files(item, card):
             browser(NOTICE, rows=["Back"], message=str(exc))
             continue
         except ValueError as exc:
-            native.log("Rejected " + ref + " (%s)" % type(exc).__name__)
+            if isinstance(exc.__cause__, OSError):
+                native.log("Download failed for " + ref + " (%s)" % type(exc.__cause__).__name__)
+            else:
+                native.log("Rejected " + ref + " (%s)" % type(exc).__name__)
             browser(NOTICE, rows=["Back"], message=str(exc))
             continue
         if key is None:
@@ -445,9 +475,12 @@ def mod_files(item, card):
         entry = service_mods.state()["installed"][key]
         limited = entry.get("costume_only")
         native.log("Installed " + ref + (" as costume only" if limited else " " + entry.get("profile", "")))
-        browser(NOTICE, rows=["Back"], message="Local plugin installed. Enable it in Installed and restart SSU." if entry.get("skyline") else
-                "Costume only. Enable it in Installed." if limited else
-                "Installed. Enable it in Installed. Online players must run matching mods.")
+        message = ("Plugin installed. Enable it in Installed and restart SSU to build." if entry.get("skyline") else
+                   "Costume only. Enable it in Installed." if limited else
+                   "Installed. Enable it in Installed. Online players must run matching mods.")
+        if entry.get("desktop_libraries"):
+            message = "Desktop libraries skipped. Features that require them may differ on PS5. " + message
+        browser(NOTICE, rows=["Back"], message=message)
         return
 
 
@@ -520,37 +553,277 @@ def catalog(local=False):
         _previews([])
 
 
-def toggle(key, card=None):
-    import service_mods
-    book = service_mods.state()
-    entry = book["installed"][key]
-    active = key in book["enabled"]
-    action = "Disable" if active else ("Enable for local play" if entry.get("profile") or entry.get("skyline") else "Enable")
+def _choose_folders(entry):
+    from mod_compat import active_folders
+    folders = entry["folders"]
+    selected = set(active_folders(entry))
+    page = cursor = 0
+    while True:
+        chunk = folders[page:page+5]
+        rows = ["Enable selected (%d)" % len(selected) if selected else "Select at least one folder"]
+        for sub in chunk:
+            name = entry.get("leaves", {}).get(sub, sub)
+            rows.append(("On    " if sub in selected else "Off   ") + name)
+        if page + len(chunk) < len(folders):
+            rows.append("Next page")
+        if page:
+            rows.append("Previous page")
+        press, cursor = menu("Mod folders", rows, "X Select or toggle    Circle Cancel", cursor)
+        if press != X:
+            return None
+        if cursor == 0:
+            if selected:
+                return [sub for sub in folders if sub in selected]
+        elif cursor <= len(chunk):
+            selected.symmetric_difference_update([chunk[cursor-1]])
+        else:
+            page += 5 if rows[cursor] == "Next page" else -5
+            cursor = 0
+
+
+def _mod_details(entry):
     details = entry["file"]
     if entry.get("skyline"):
-        details = "Original plugin. Local play test. Restart SSU after changing this mod."
+        details = "Skyline plugin. Restart SSU after changes. Online players need matching mods."
     elif entry.get("costume_only"):
         details = "Costume only. No moveset or extra fighter. " + ", ".join(entry["slots"][:3])
     elif entry.get("profile") == "ice_ball_c01":
-        from mod_compat import plugin_build
-        details = ("Older copy. Disable, restart SSU and download again for the original plugin."
-                   if plugin_build() else "Local Freeze Ball rule and ice tint for costume 2 only.")
+        details = "Older Freeze Ball pack for costume 2. Reinstall with the original plugin to match players using the full pack."
+    if entry.get("desktop_libraries"):
+        details = "Desktop libraries skipped on PS5. " + details
+    return details
+
+
+def toggle(key, card=None):
+    import service_mods
+    from mod_compat import active_folders
+    book = service_mods.state()
+    if book.get("play_mode", "regular") != "regular" or book["installed"][key].get("hdr"):
+        return notice("Play mode", "Use Manage mod library to change play mode. Choose Regular to edit individual mods.")
+    keys = [k for k, item in book["installed"].items() if not item.get("hdr")]
+    original = {k: active_folders(book["installed"][k]) for k in book["enabled"]}
+    changes = {}
+
+    def selected(k):
+        return changes.get(k, original.get(k))
+
+    def switch(k):
+        entry = book["installed"][k]
+        folders = None
+        if selected(k) is None:
+            folders = _choose_folders(entry) if len(entry["folders"]) > 1 else active_folders(entry)
+            if folders is None:
+                return False
+        if folders == original.get(k):
+            changes.pop(k, None)
+        else:
+            changes[k] = folders
+        return True
+
+    # Keep the installed card's details and folder picker. Both entry
+    # points then edit a single draft until the player chooses Apply.
+    page, row = divmod(keys.index(key), 7)
+    cursor = row + 1
     if card is not None:
-        if browser(MANAGE, cards=[card], rows=[action, "Back"], message=details)[:2] != (X, 0):
+        action = "Disable" if selected(key) is not None else "Enable"
+        if browser(MANAGE, cards=[card], rows=[action, "Back"],
+                   message=_mod_details(book["installed"][key]))[:2] != (X, 0):
             return
-    else:
-        if menu(service_mods.display_title(entry), [details, action, "Back"], index=1) != (X, 1):
+        if not switch(key):
             return
-    _progress("Disabling mod" if active else "Enabling mod")
-    live = service_mods.enable(key, not active, progress=_progress)
-    native.log("Updated mod selection for next start")
-    text = "Close and reopen SmashStation Ultimate from PS5 Home to apply this change."
+        cursor = 0
+
+    pages = (len(keys) + 6) // 7
+    while True:
+        chunk = keys[page*7:page*7+7]
+        rows = ["Apply changes (%d)" % len(changes) if changes else "Done"]
+        for k in chunk:
+            label = service_mods.display_title(book["installed"][k])
+            mark = "* " if k in changes else "  "
+            rows.append(mark + ("On    " if selected(k) is not None else "Off   ") + label)
+        hint = "X Toggle    Circle Back    * Pending"
+        title = "Installed mods"
+        if pages > 1:
+            title += "    %d / %d" % (page + 1, pages)
+            hint += "    Left / Right   Page"
+        button, cursor = menu(title, rows, hint, min(cursor, len(rows)-1))
+        if button in (LEFT, RIGHT):
+            page = (page + (1 if button == RIGHT else -1)) % pages
+            continue
+        if button == X and cursor:
+            switch(chunk[cursor-1])
+            continue
+        if not changes:
+            return
+        if button != X:
+            answer, action = menu("Pending mod changes", ["Apply changes (%d)" % len(changes),
+                                  "Keep editing", "Discard changes"], "X Select    Circle Keep editing")
+            if answer != X or action == 1:
+                continue
+            if action == 2:
+                return
+        _progress("Applying mod selection")
+        started = time.monotonic()
+        try:
+            live = service_mods.apply_changes(book, changes, progress=_progress)
+        except (ValueError, OSError, RuntimeError) as exc:
+            native.log("Mod selection not saved (%s)" % type(exc).__name__)
+            notice("Change selection and retry", str(exc))
+            continue
+        native.log("Applied %d mod changes together in %.2f s" % (len(changes), time.monotonic() - started))
+        break
+    text = "Close and reopen SmashStation Ultimate from PS5 Home to apply the saved selection."
     if live:
         text = "Local selection updated. Textures change when drawn again."
     if card is not None:
         browser(NOTICE, rows=["Back"], message=text)
     else:
         notice("Mods saved", text)
+
+
+def _pick_row(title, rows, start=0):
+    if not rows:
+        return None
+    page, cursor = divmod(start, 6)
+    while True:
+        offset = page * 6
+        part = rows[offset:offset+6]
+        options = list(part)
+        if offset + len(part) < len(rows):
+            options.append("Next page")
+        if page:
+            options.append("Previous page")
+        press, choice = menu(title, options, "X Select    Circle Back", cursor)
+        if press != X:
+            return None
+        if choice < len(part):
+            return offset + choice
+        page += 1 if options[choice] == "Next page" else -1
+        cursor = 0
+
+
+def _load_order():
+    import service_mods, mod_library
+    book = service_mods.state()
+    rows = mod_library.folder_rows(book)
+    order = list(rows)
+    if not order:
+        return notice("Load order", "No mods installed.")
+    def choices():
+        return ["%d  %s%s" % (i+1, "" if rows[k]["enabled"] else "[Off]  ", rows[k]["name"])
+                for i, k in enumerate(order)]
+    cursor = 0
+    while True:
+        i = _pick_row("Load order   /   Last wins", ["Save order"] + choices(), cursor + 1)
+        if i is None:
+            return
+        if i == 0:
+            if list(rows) != order:
+                _progress("Applying load order")
+                mod_library.save_selection(book, order, {}, _progress)
+                notice("Order saved", "Reopen SSU to apply the new order.")
+            return
+        i -= 1
+        target = _pick_row("Move to position", choices(), i)
+        if target is not None:
+            order.insert(target, order.pop(i))
+            cursor = target
+
+
+def _fetch_list_item(mid, fid, checksum):
+    _progress("Checking GameBanana file")
+    page = _gamebanana_page(mid)
+    file = next((f for f in page.get("_aFiles") or [] if (not fid or int(f["_idRow"]) == fid)
+                 and (not checksum or str(f.get("_sMd5Checksum") or "").lower() == checksum)), None)
+    if not file:
+        raise ValueError("The listed file is unavailable or has changed. No substitute was selected.")
+    return _install_file(page, file, _card(page))
+
+
+def _library_tools():
+    import service_mods, mod_library, hdr_console
+    book = service_mods.state()
+    current = book.get("play_mode", "regular")
+    actions = ["Load order", "File conflicts", "Check for updates", "Export OpenSmash list",
+               "Import OpenSmash list", "Disable all mods", "Play mode   /   " + current.upper()]
+    if current != "regular":
+        actions = actions[-1:]
+    if current == "hdr":
+        actions.insert(0, "HDR Quickplay   /   " + ("On" if book.get("hdr_quickplay", True) else "Off"))
+    press, choice = menu("Manage mod library", actions)
+    if press != X:
+        return
+    if current == "hdr" and choice == 0:
+        book["hdr_quickplay"] = not book.get("hdr_quickplay", True)
+        service_mods.save(book)
+        return notice("HDR Quickplay", "Reopen SSU to apply your lobby preference.")
+    if choice == len(actions) - 1:
+        modes = ("regular", "vanilla", "hdr", "combined")
+        have = hdr_console.installed(book)
+        press, i = menu("Play mode", ["Regular   /   My mods", "Vanilla   /   Remember mods",
+                       ("HDR   /   " if have else "Download HDR   /   ") + hdr_console.PIN["version"],
+                       "Combined   /   HDR with my mods"],
+                       "Selection applies on restart", modes.index(current))
+        if press != X or modes[i] == current:
+            return
+        if i in (2, 3) and not have:
+            if menu("HewDraw Remix", ["Download and install HDR (1.40 GB)", "Cancel"],
+                    "Includes third-party plugins. Verify free space first.", 1) != (X, 0):
+                return
+        _progress("Preparing play mode")
+        hdr_console.switch(modes[i], _progress)
+        return notice("Play mode saved", "Reopen SSU to start " + modes[i].upper() + ".")
+    if choice == 0:
+        return _load_order()
+    if choice == 1:
+        _progress("Comparing active folders")
+        found = list(mod_library.conflicts(book))
+        if not found:
+            return notice("Conflicts", "No overlapping file paths in enabled folders.")
+        i = _pick_row("Conflicts   /   Last wins", [path for path, _ in found])
+        if i is not None:
+            path, names = found[i]
+            _pick_row("Winner   /   " + names[-1], list(reversed(names)))
+    elif choice == 2:
+        newer, missing = mod_library.updates(book, _gamebanana_page, _progress)
+        if not newer:
+            return notice("Updates", "%d pages unavailable." % len(missing) if missing else "No newer downloads found.")
+        title = "Updates" + ("   /   %d unavailable" % len(missing) if missing else "")
+        i = _pick_row(title, [page["_sName"] + "   /   " + file["_sFile"] for _, page, file in newer])
+        if i is None:
+            return
+        key, page, file = newer[i]
+        if menu("Review update", ["Installed   " + book["installed"][key]["file"], "New   " + file["_sFile"],
+                                  "Install new file", "Cancel"], index=3) != (X, 2):
+            return
+        _progress("Downloading update")
+        new = _install_file(page, file, _card(page))
+        if new:
+            mod_library.replace_version(key, new, _progress)
+            notice("Update saved", "The previous download is still in Installed. Reopen SSU to apply changes.")
+    elif choice == 3:
+        notice("OpenSmash list saved", "Share this JSON file   " + mod_library.export_list())
+    elif choice == 4:
+        files = mod_library.lists()
+        if not files:
+            return notice("No OpenSmash lists", "Put an exported JSON list in " + mod_library.list_dir())
+        i = _pick_row("Import OpenSmash list", files)
+        if i is None:
+            return
+        rows = mod_library.read_list(files[i])
+        if menu("Import %d folders" % len(rows), ["Download missing mods and apply list", "Cancel"],
+                "Keeps other mods. Plugins ask before installation.", 1) != (X, 0):
+            return
+        _progress("Matching installed folders")
+        got, matched, absent = mod_library.import_list(rows, _fetch_list_item, _progress)
+        notice("Mod list", "%d downloads, %d matched folders, %d missing. Reopen SSU to apply changes."
+               % (got, matched, len(absent)))
+        if absent:
+            _pick_row("Missing folders", absent)
+    elif choice == 5 and book["enabled"]:
+        if menu("Disable all mods?", ["Disable and keep downloads", "Cancel"], index=1) == (X, 0):
+            service_mods.apply_enabled(book, [], _progress)
+            notice("Mods disabled", "Reopen SSU for a clean session.")
 
 
 def in_game(page, index=0):
@@ -564,6 +837,8 @@ def in_game(page, index=0):
             return online()
         elif page == "account":
             return account()
+        elif page == "tools":
+            _library_tools()
         else:
             if page not in ("mods", "library", "browse"):
                 return False
@@ -584,12 +859,19 @@ def home(user=-1):
     ACCOUNT = "/data/opensmash/account/%08x" % user if user >= 0 else None
     os.environ["OPENSMASH_SESSION_MODE"] = "local"
     book = service_mods.state()
+    if book.get("play_mode") == "hdr" and os.environ.get("SSU_PLUGIN_RECOVERY") != "1":
+        os.environ["SSU_HDR_MODE"] = "1"
+    else:
+        os.environ.pop("SSU_HDR_MODE", None)
+    if book.get("hdr_quickplay", True):
+        os.environ.pop("SSU_HDR_NO_QUEUE", None)
+    else:
+        os.environ["SSU_HDR_NO_QUEUE"] = "1"
     if not ACCOUNT or not service_mods.prepare_online(book, native):
         return "local"
-    # Configure the relay before it reads settings once. No join until a fresh
-    # ticket has been issued for this launch, even if an old ticket still exists.
+    # app.c passes --online. Let the shared client read the saved lobby and
+    # room code. A forced relay here would override every in-game selection.
     os.environ["SSBU_ONLINE_TICKET_FILE"] = os.path.join(ACCOUNT, "lobby_ticket.txt")
-    os.environ["SSBU_NET_RELAY"] = "auto"
     os.environ["SSBU_NET_LOG"] = "1"
     os.environ["OPENSMASH_SESSION_MODE"] = "ready"
     try:

@@ -8,6 +8,9 @@
 #include "shader_writer.h"
 
 #define CACHE_BUDGET (24u << 20)
+/* Battle defers disk writes. Keep room for the small warm-list records and
+ * compute shaders even when graphics translations have filled the queue. */
+#define COMPUTE_RESERVE (8u << 20)
 typedef struct Entry {
     struct Entry *next;
     Ps5WriteCache append;
@@ -22,6 +25,7 @@ static Ps5WriteCache store_file;
 static Entry *head, *tail;
 static size_t pending;
 static ULONGLONG paused_until;
+static int in_battle;
 static unsigned dropped;
 
 static DWORD WINAPI write_loop(void *unused) {
@@ -30,8 +34,8 @@ static DWORD WINAPI write_loop(void *unused) {
         AcquireSRWLockExclusive(&lock);
         for (;;) {
             ULONGLONG now = GetTickCount64();
-            if (head && now >= paused_until) break;
-            DWORD timeout = head ? (DWORD)(paused_until - now) : INFINITE;
+            if (head && !in_battle && now >= paused_until) break;
+            DWORD timeout = head && !in_battle ? (DWORD)(paused_until - now) : INFINITE;
             SleepConditionVariableSRW(&changed, &lock, timeout, 0);
         }
         Entry *item = head;
@@ -82,12 +86,12 @@ void ps5_shader_writer_start(Ps5WriteCache store) {
     ReleaseSRWLockExclusive(&lock);
 }
 
-static int enqueue(Ps5WriteCache append, const char *path, const void *header, size_t prefix, const void *data, size_t size) {
+static int enqueue(Ps5WriteCache append, const char *path, const void *header, size_t prefix, const void *data, size_t size, size_t budget) {
     if (!path || !data || !size || (prefix && !header) || strlen(path) >= sizeof(((Entry *)0)->path) ||
         prefix > CACHE_BUDGET - sizeof(Entry) || size > CACHE_BUDGET - sizeof(Entry) - prefix) return 0;
     size_t cost = sizeof(Entry) + prefix + size;
     AcquireSRWLockExclusive(&lock);
-    if (!store_file || pending > CACHE_BUDGET - cost) {
+    if (!store_file || pending > budget - cost) {
         int warn = ++dropped == 1;
         ReleaseSRWLockExclusive(&lock);
         if (warn) fprintf(stderr, "[vulkan] Optional shader cache write skipped. Compiled graphics remain available.\n");
@@ -117,11 +121,15 @@ static int enqueue(Ps5WriteCache append, const char *path, const void *header, s
 }
 
 int ps5_cache_shader(const char *path, const void *header, size_t prefix, const void *data, size_t size) {
-    return enqueue(NULL, path, header, prefix, data, size);
+    return enqueue(NULL, path, header, prefix, data, size, CACHE_BUDGET);
+}
+
+int ps5_cache_compute(const char *path, const void *header, size_t prefix, const void *data, size_t size) {
+    return enqueue(NULL, path, header, prefix, data, size, CACHE_BUDGET + COMPUTE_RESERVE);
 }
 
 int ps5_cache_records(Ps5WriteCache append, const void *records, size_t size) {
-    return append && enqueue(append, "", NULL, 0, records, size);
+    return append && enqueue(append, "", NULL, 0, records, size, CACHE_BUDGET + COMPUTE_RESERVE);
 }
 
 /* Defer disk activity during a stage entrance. A cancelled load cannot keep
@@ -133,8 +141,18 @@ void ps5_defer_shader_writes(unsigned ms) {
     WakeConditionVariable(&changed);
 }
 
+/* A stage deadline protects loading. Keep the same bounded queue in memory
+ * through the fight, then flush it on the existing background worker. */
+void ps5_hold_fight_cache(int active) {
+    AcquireSRWLockExclusive(&lock);
+    in_battle = active;
+    ReleaseSRWLockExclusive(&lock);
+    if (!active) WakeConditionVariable(&changed);
+}
+
 int ps5_shader_writes_drain(unsigned ms) {
     ULONGLONG until = GetTickCount64() + ms;
+    ps5_hold_fight_cache(0);
     ps5_defer_shader_writes(0);
     for (;;) {
         AcquireSRWLockShared(&lock);

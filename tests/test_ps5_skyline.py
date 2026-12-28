@@ -30,7 +30,7 @@ class SkylineTests(TestCase):
             path.parent.mkdir(parents=True)
             path.write_bytes(name.encode())
             self.enterContext(patch.dict(mod_compat.PLUGINS, {name: hashlib.sha256(path.read_bytes()).hexdigest()}))
-        self.assertEqual([n for n, _ in sp.selected(self.book, self.lib)], list(sp.PLUGINS))
+        self.assertEqual([n for n, _ in sp.selected(self.book, self.lib)], list(reversed(sp.PLUGINS)))
         path.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "Reinstall"):
             sp.selected(self.book, self.lib)

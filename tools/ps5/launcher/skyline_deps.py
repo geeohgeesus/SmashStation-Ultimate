@@ -39,7 +39,9 @@ def _fetch(name, filename, digest, path, native):
         if status in (301, 302, 303, 307, 308) and redirect:
             url = urljoin(url, redirect)
             continue
-        if status != 200 or received != size or native.file_sha256(path).hex() != (expected or digest):
+        if status != 200 or received != size:
+            raise OSError("Incomplete support file download")
+        if native.file_sha256(path).hex() != (expected or digest):
             raise ValueError("Support file verification failed for " + name)
         break
     else:
@@ -80,7 +82,8 @@ def ensure(library, progress=None):
         except InterruptedError:
             raise
         except OSError as exc:
-            raise ValueError("Could not download " + name + ". Retry the mod install.") from exc
+            native.log("Could not retrieve support file " + name)
+            raise ValueError("Could not download support file " + name + ".") from exc
         finally:
             try:
                 os.remove(tmp)

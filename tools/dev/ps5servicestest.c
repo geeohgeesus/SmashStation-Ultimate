@@ -83,6 +83,17 @@ static int cancel_serve(void) {
     assert(ps5_mod_download_cancelled());
     ps5_mod_download_finish(0);
     assert(ps5_mod_choose(&verify)==0 && ps5_mod_download_cancel_state()==0);
+    assert(ps5_mod_choose(&dl)==0);
+    ps5_mod_progress(100, 1000);
+    assert(ps5_mod_retry_transfer(350, 1000));
+    Ps5ServiceView resumed;
+    assert(ps5_service_view(&resumed) && resumed.kind==MOD_WAIT);
+    assert(resumed.completed==350 && resumed.total==1000 && !resumed.download_mbps);
+    assert(ps5_mod_download_cancel_state()==1);
+    mark(19); wait_step(20);
+    assert(!ps5_mod_retry_transfer(500, 1000));
+    assert(ps5_mod_download_finish(0));
+    assert(!ps5_mod_retry_transfer(500, 1000));
     return 1;
 }
 
@@ -276,6 +287,13 @@ int main(void) {
     ps5_service_input(0);
     tap(PS5_BACK);
     mark(18);
+    wait_for(MOD_CONFIRM);
+    assert(ps5_mod_download_cancel_state()==0);
+    tap(PS5_ACCEPT);
+    wait_step(19);
+    mark(20);
+    wait_for(MOD_CONFIRM);
+    tap(PS5_BACK);
     settle();
     return 0;
 }

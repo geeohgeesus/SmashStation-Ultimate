@@ -515,16 +515,21 @@ def conflicts(tree):
     return [{"path": p, "mods": ms, "wins": ms[-1]} for p, ms in sorted(owners.items()) if len(ms) > 1]
 
 
-def export_list(tree, path):
-    """Write a shareable list of the mods: what it takes to rebuild the same set elsewhere, no files."""
-    state = tree.load()
+def shared_list(state):
+    """The same portable manifest for the desktop and console launchers."""
     keep = ("title", "gamebanana", "file_id", "file", "md5", "author")
     mods = [dict({"name": n, "enabled": bool(state["mods"][n].get("enabled"))},
                  **{k: state["mods"][n][k] for k in keep if state["mods"][n].get(k) not in (None, "")})
             for n in state["order"]]
+    return {"format": LIST_FORMAT, "version": 1, "mods": mods}
+
+
+def export_list(tree, path):
+    """Write a shareable list of the mods: what it takes to rebuild the same set elsewhere, no files."""
+    data = shared_list(tree.load())
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"format": LIST_FORMAT, "version": 1, "mods": mods}, f, indent=1)
-    return mods
+        json.dump(data, f, indent=1)
+    return data["mods"]
 
 
 def import_list(tree, path, log=print, progress=None):
@@ -563,6 +568,15 @@ def import_list(tree, path, log=print, progress=None):
     return out
 
 
+def newest_update(files, file_id):
+    if not files:
+        return None
+    mine = next((f for f in files if str(f.get("_idRow")) == str(file_id)), None)
+    newest = max(files, key=lambda f: f.get("_tsDateAdded") or 0)
+    if mine is None or (newest.get("_tsDateAdded") or 0) > (mine.get("_tsDateAdded") or 0):
+        return newest
+
+
 def updates(tree):
     """[{"name", "title", "installed", "newest", "file_id"}] for each GameBanana mod whose page has a file newer
     than the one installed (by GameBanana's upload date; a mod installed from a file the page no longer lists
@@ -575,11 +589,8 @@ def updates(tree):
             continue
         data, _ctx = gamebanana_get(f"/Mod/{int(m['gamebanana'])}?_csvProperties=_aFiles")
         files = data.get("_aFiles") or []
-        if not files:
-            continue
-        mine = next((f for f in files if str(f.get("_idRow")) == str(m["file_id"])), None)
-        newest = max(files, key=lambda f: f.get("_tsDateAdded") or 0)
-        if mine is None or (newest.get("_tsDateAdded") or 0) > (mine.get("_tsDateAdded") or 0):
+        newest = newest_update(files, m["file_id"])
+        if newest:
             out.append({"name": n, "title": m.get("title", n), "installed": m.get("file", ""), "newest": newest.get("_sFile", ""),
                         "file_id": newest.get("_idRow")})
     return out
@@ -2241,7 +2252,7 @@ def write_stages(tree, plan):
     replace_file(path + ".tmp", path)
 
 
-def plugin_file_callbacks(tree, table, log):
+def plugin_file_callbacks(tree, table, log, *, only=None):
     """Files Skyline plugins change as the game loads them (ARCropolis' file callbacks, which the
     runtime runs when it starts: runtime/hle_skyline.c). For each file listed in
     dump/skyline/callbacks.txt, its bytes as the mods make it go to dump/skyline/arc/<hash>.in; what the
@@ -2252,9 +2263,13 @@ def plugin_file_callbacks(tree, table, log):
     if not os.path.exists(listed):
         return
     os.makedirs(folder, exist_ok=True)
-    for line in open(listed, encoding="utf-8"):
+    with open(listed, encoding="utf-8") as stream:
+        requests = stream.readlines()
+    for line in requests:
         parts = line.split()
         if not parts:
+            continue
+        if only is not None and parts[0] not in only:
             continue
         h = int(parts[0], 16)
         p = table.path_index_of(h)
@@ -2273,13 +2288,19 @@ def plugin_file_callbacks(tree, table, log):
         else:
             data = table.original(f0, d0)
         src, out = os.path.join(folder, f"{h:010x}.in"), os.path.join(folder, f"{h:010x}.out")
-        if not os.path.exists(src) or open(src, "rb").read() != data:
+        matches = False
+        if os.path.exists(src):
+            with open(src, "rb") as stream:
+                matches = stream.read() == data
+        if not matches:
             with open(src, "wb") as f:
-                f.write(data)
+                if f.write(data) != len(data):
+                    raise OSError("Incomplete plugin callback input")
             if os.path.exists(out):
                 os.remove(out)   # (made from other bytes)
         if os.path.exists(out):
-            new = open(out, "rb").read()
+            with open(out, "rb") as stream:
+                new = stream.read()
             for folder_i, d in targets:
                 table.replace(folder_i, d, new)
             log(f"Skyline plugins: {h:#012x} changed by a plugin's file callback ({len(data)} -> {len(new)} bytes)")
@@ -2619,7 +2640,27 @@ def sync_plugins(tree, log):
         log(f"Skyline plugins: not updated: {e}")
 
 
-def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progress=None):
+def _overlay_extents(base, meta_at, arc_at, start, end, src, head, aliases, compact):
+    """Map the logical extension to consecutive writes and unchanged base spans."""
+    spans = []
+    pos, physical = start, head
+    for where, original, n in sorted(aliases):
+        boundary = arc_at + where
+        if boundary < pos or n < 0 or boundary + n > end:
+            raise Error("Invalid mod folder span")
+        if boundary > pos:
+            spans.append((pos, boundary, src, physical))
+            physical += boundary - pos
+        spans += pieces(base, meta_at, arc_at + original, arc_at + original + n, boundary)
+        pos = boundary + n
+        if not compact:
+            physical += n
+    if pos < end:
+        spans.append((pos, end, src, physical))
+    return spans, physical + end - pos
+
+
+def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progress=None, compact_overlay=False):
     def tracked(stage, items):
         if not progress or not items:
             yield from items
@@ -2700,8 +2741,9 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
         return a == b or filecmp.cmp(a, b, shallow=False)
     HEAD = 0x100   # overlay: [0, 0x50) the RomFS header, [0x50, 0x88) data.arc's, from HEAD data.arc's new bytes
     grow_at = align(arc_size, 0x10)   # data.arc's new bytes start here (data.arc offsets)
-    with open(tmp_path, "wb") as out:
-        make_sparse(out)
+    with open(tmp_path, "wb", buffering=2 * 1024 * 1024 if compact_overlay else -1) as out:
+        if not compact_overlay:
+            make_sparse(out)
         out.write(b"\0" * HEAD)
         out.write(b"\0" * (grow_at - arc_size))
         at = grow_at
@@ -2724,7 +2766,10 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             out.write(b"\0" * pad)
             at += pad
             where = at
-            out.seek(size, os.SEEK_CUR)   # (a hole: no disk space, the layer map reads the game's bytes there)
+            # Keep the game's logical layout. On PS5 the layer map reads
+            # unchanged bytes from the base and the file needs no holes.
+            if not compact_overlay:
+                out.seek(size, os.SEEK_CUR)
             at += size
             aliases.append((where, original, size))
             return where
@@ -2946,7 +2991,7 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             o += 0x20 + align(nlen, 4)
         if not found:
             raise Error("data.arc's entry isn't in the RomFS's file table")
-        meta_in_overlay = HEAD + (new_meta_at - arc_at - arc_size)
+        meta_in_overlay = out.tell()
         out.write(meta)
         delta = new_meta_at - meta_at
         for k in (1, 3, 5, 7):
@@ -2960,19 +3005,12 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
     src = len(sources)
     new_size = new_meta_at + len(meta)
     base = [(a, s, o) for a, s, o in entries if a < meta_at]
+    extension, physical_end = _overlay_extents(base, meta_at, arc_at, arc_at + arc_size,
+                                                new_meta_at, src, HEAD, aliases, compact_overlay)
+    if physical_end != meta_in_overlay:
+        raise Error("Mod layer map does not match the written file")
     overrides = [(0, 0x50, src, 0), (arc_at, arc_at + 0x38, src, 0x50),
-                 (arc_at + arc_size, new_meta_at, src, HEAD), (new_meta_at, new_size, src, meta_in_overlay)]
-    if aliases:   # the new bytes, but where the game's own original bytes are read again (aliases)
-        ext = overrides[2]
-        overrides[2:3] = []
-        pos = ext[0]
-        for where, original, n in sorted(aliases):
-            if arc_at + where > pos:
-                overrides.append((pos, arc_at + where, src, HEAD + (pos - (arc_at + arc_size))))
-            overrides += pieces(base, meta_at, arc_at + original, arc_at + original + n, arc_at + where)
-            pos = arc_at + where + n
-        if pos < ext[1]:
-            overrides.append((pos, ext[1], src, HEAD + (pos - (arc_at + arc_size))))
+                 *extension, (new_meta_at, new_size, src, meta_in_overlay)]
     layers = split_layers(base, meta_at, overrides)
     map_path = os.path.join(tree.modules, MODDED_MAP)
     write_layers(map_path, new_size, layers)

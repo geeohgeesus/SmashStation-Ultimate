@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
@@ -185,24 +186,104 @@ PyObject *smash_post_account(PyObject *self, PyObject *args) {
     return value;
 }
 
-typedef struct { FILE *file; Hacl_Hash_MD5_state_t *hash; size_t written, limit; } Download;
-static int save_chunk(void *ctx, const void *bytes, size_t size) {
+typedef struct {
+    FILE *file;
+    Hacl_Hash_MD5_state_t *hash;
+    size_t written, limit, cursor;
+    int ranges;
+    uint64_t first, write_us, hash_us, progress_at, chunks, writes;
+    uint8_t *buffers;
+    struct { size_t at, used; } part[SMASH_DOWNLOAD_PARTS];
+} Download;
+
+enum { RANGE_BUFFER = 2 * 1024 * 1024 };
+
+static int write_bytes(Download *d, size_t offset, const void *bytes, size_t size) {
+    if (offset != d->cursor && fseeko(d->file, (off_t)offset, SEEK_SET)) return 0;
+    if (fwrite(bytes, 1, size, d->file) != size) return 0;
+    d->cursor = offset + size;
+    ++d->writes;
+    return 1;
+}
+
+static int flush_part(Download *d, size_t i) {
+    if (!d->part[i].used) return 1;
+    if (!write_bytes(d, d->part[i].at, d->buffers + i * RANGE_BUFFER, d->part[i].used)) return 0;
+    d->part[i].used = 0;
+    return 1;
+}
+
+/* The HTTP writer serializes callbacks. Keep one contiguous block per
+ * connection so interleaved reads don't force a seek and flush each time. */
+static int stage_bytes(Download *d, size_t offset, const uint8_t *bytes, size_t size) {
+    if (!d->buffers || !d->ranges || d->chunks == 1)
+        return write_bytes(d, offset, bytes, size);
+    size_t i = 0;
+    while (i+1 < SMASH_DOWNLOAD_PARTS && offset >= (i+1)*d->limit/SMASH_DOWNLOAD_PARTS) ++i;
+    if (d->part[i].used && d->part[i].at + d->part[i].used != offset && !flush_part(d, i))
+        return 0;
+    while (size) {
+        if (!d->part[i].used) d->part[i].at = offset;
+        size_t n = RANGE_BUFFER - d->part[i].used;
+        if (n > size) n = size;
+        memcpy(d->buffers + i * RANGE_BUFFER + d->part[i].used, bytes, n);
+        d->part[i].used += n;
+        if (d->part[i].used == RANGE_BUFFER && !flush_part(d, i)) return 0;
+        offset += n;
+        bytes += n;
+        size -= n;
+    }
+    return 1;
+}
+
+static int save_at(void *ctx, size_t offset, const void *bytes, size_t size) {
     Download *d = ctx;
 #ifdef OPENSMASH_GAME_PLAYER
     if (ps5_mod_download_cancelled()) return 0;
 #endif
-    size_t wrote = fwrite(bytes, 1, size, d->file);
-    d->written += wrote;
+    uint64_t start = sceKernelGetProcessTime();
+    if (!d->chunks++) d->first = start;
+    if (offset > d->limit || size > d->limit - offset || size > d->limit - d->written) return 0;
+    if (!stage_bytes(d, offset, bytes, size)) return 0;
+    d->written += size;
+    if (d->written == d->limit && d->buffers) {
+        for (size_t i = 0; i < SMASH_DOWNLOAD_PARTS; ++i)
+            if (!flush_part(d, i)) return 0;
+        if (fflush(d->file)) return 0;
+    }
+    uint64_t saved = sceKernelGetProcessTime();
+    d->write_us += saved - start;
+    if (!d->ranges) Hacl_Hash_MD5_update(d->hash, (uint8_t *)bytes, (uint32_t)size);
+    uint64_t hashed = sceKernelGetProcessTime();
+    d->hash_us += hashed - saved;
 #ifdef OPENSMASH_GAME_PLAYER
-    /* Byte progress only. Never call Python from this HTTP callback. */
-    ps5_mod_progress(d->written, d->limit);
-#endif
-    if (wrote != size) return 0;
-    Hacl_Hash_MD5_update(d->hash, (uint8_t *)bytes, (uint32_t)size);
-#ifdef OPENSMASH_GAME_PLAYER
+    /* Keep cancellation responsive on every chunk, but publish at 10 Hz. */
+    if (hashed >= d->progress_at || d->written == d->limit) {
+        ps5_mod_progress(d->written, d->limit);
+        d->progress_at = hashed + 100000;
+    }
     /* Also catch a cancel that arrived while writing the final chunk. */
     if (ps5_mod_download_cancelled()) return 0;
 #endif
+    return 1;
+}
+
+static int save_chunk(void *ctx, const void *bytes, size_t size) {
+    return save_at(ctx, ((Download *)ctx)->written, bytes, size);
+}
+
+static int verify_assembled(Download *d) {
+    uint8_t bytes[65536];
+    if (d->written != d->limit || fseeko(d->file, 0, SEEK_SET)) return 0;
+    for (size_t left = d->limit; left;) {
+#ifdef OPENSMASH_GAME_PLAYER
+        if (ps5_mod_download_cancelled()) return 0;
+#endif
+        size_t n = left < sizeof bytes ? left : sizeof bytes;
+        if (fread(bytes, 1, n, d->file) != n) return 0;
+        Hacl_Hash_MD5_update(d->hash, bytes, (uint32_t)n);
+        left -= n;
+    }
     return 1;
 }
 
@@ -210,15 +291,17 @@ PyObject *smash_download(PyObject *self, PyObject *args) {
     const char *url, *path;
     Py_ssize_t limit;
     if (!PyArg_ParseTuple(args, "ssn", &url, &path, &limit)) return NULL;
-    if (limit <= 0 || limit > (1LL << 30)) return PyErr_Format(PyExc_ValueError, "Invalid download size");
+    if (limit <= 0 || limit > 0x7fffffffLL) return PyErr_Format(PyExc_ValueError, "Invalid download size");
     Download d = {0};
     d.limit = (size_t)limit;
+    d.ranges = smash_http_can_split(url, d.limit);
+    unsigned parts = 1;
 #ifdef OPENSMASH_GAME_PLAYER
     int cancelled;
     ps5_mod_download_begin();
     ps5_mod_progress(0, d.limit);
 #endif
-    d.file = fopen(path, "wb");
+    d.file = fopen(path, d.ranges ? "w+b" : "wb");
     if (!d.file) {
 #ifdef OPENSMASH_GAME_PLAYER
         ps5_mod_download_finish(0);
@@ -236,6 +319,13 @@ PyObject *smash_download(PyObject *self, PyObject *args) {
     SmashHttpResult r;
     int ok;
     uint8_t hash[16];
+    /* Keep sequential writes large even when the HTTP library yields short
+     * chunks. stdio owns the buffer only until the file has been closed. */
+    if (d.ranges) d.buffers = malloc(SMASH_DOWNLOAD_PARTS * RANGE_BUFFER);
+    size_t capacity = 256 * 1024;
+    char *buffer = d.limit >= capacity ? malloc(capacity) : NULL;
+    if (buffer) (void)setvbuf(d.file, buffer, _IOFBF, capacity);
+    uint64_t started = sceKernelGetProcessTime();
     Py_BEGIN_ALLOW_THREADS
 #ifdef OPENSMASH_GAME_PLAYER
     if (ps5_mod_download_cancelled()) {
@@ -245,8 +335,29 @@ PyObject *smash_download(PyObject *self, PyObject *args) {
         ok = 0;
     } else
 #endif
-    ok = smash_http_download(url, d.limit, save_chunk, &d, &r);
+    if (d.ranges) {
+        SmashHttpRetry retry = NULL;
+#ifdef OPENSMASH_GAME_PLAYER
+        retry = ps5_mod_retry_transfer;
+#endif
+        ok = smash_http_download_parts(url, d.limit, save_at, &d, &r, &parts, retry);
+        if (ok && !d.written && (r.status == 400 || r.status == 416)) {
+            d.ranges = 0;
+            ok = smash_http_download(url, d.limit, save_chunk, &d, &r);
+        }
+        if (d.ranges && ok && r.status == 200) {
+            uint64_t verifying = sceKernelGetProcessTime();
+            if (!verify_assembled(&d)) { r.step = "read assembled archive"; r.error = errno; ok = 0; }
+            d.hash_us += sceKernelGetProcessTime() - verifying;
+        }
+    } else {
+        ok = smash_http_download(url, d.limit, save_chunk, &d, &r);
+    }
+    uint64_t closing = sceKernelGetProcessTime();
     if (fclose(d.file) && ok) { r.step = "save download"; r.error = errno; ok = 0; }
+    d.write_us += sceKernelGetProcessTime() - closing;
+    free(buffer);
+    free(d.buffers);
 #ifdef OPENSMASH_GAME_PLAYER
     /* A redirect starts the next hop at zero. Error bodies are not stored,
      * and a failed transfer must not look finished. */
@@ -275,6 +386,14 @@ PyObject *smash_download(PyObject *self, PyObject *args) {
             return PyErr_Format(PyExc_TimeoutError, "Download timed out at %u%%. Select the file to retry.",
                                 (unsigned)(100ULL * r.received / d.limit));
         return http_error(&r);
+    }
+    if (r.status == 200 && d.chunks) {
+        uint64_t elapsed = sceKernelGetProcessTime() - started;
+        opensmash_log("Mod transfer: %zu bytes, %.2f MB/s, %.0f ms total, %.0f ms to first byte, "
+                      "%.0f ms saving, %.0f ms hashing, %llu chunks, %u parts, %llu writes",
+                      d.written, elapsed ? d.written / (double)elapsed : 0., elapsed / 1000.,
+                      (d.first - started) / 1000., d.write_us / 1000., d.hash_us / 1000.,
+                      (unsigned long long)d.chunks, parts, (unsigned long long)d.writes);
     }
     return Py_BuildValue("(isny#)", r.status, r.location, (Py_ssize_t)r.received, hash, (Py_ssize_t)16);
 }

@@ -33,7 +33,7 @@ def frozen_modules(work, sdk, source, console=False):
     for name in ("copy","contextlib","linecache","token","tokenize","_compression","datetime","_pydatetime","typing","string","__future__",
                  "argparse","base64","filecmp","fnmatch","gettext","glob","ipaddress","ntpath","pathlib",
                  "_markupbase","html/__init__","html/entities","html/parser",
-                 "shutil","threading","urllib/__init__","urllib/parse","zipfile/__init__",
+                 "shutil","threading","queue","heapq","urllib/__init__","urllib/parse","zipfile/__init__",
                  "zipfile/_path/__init__","zipfile/_path/glob","importlib/__init__","importlib/util","importlib/_abc"):
         modules[name+".py"] = lib/(name+".py")
     for name in ("xml/__init__.py","xml/etree/__init__.py","xml/etree/ElementTree.py","xml/etree/ElementPath.py",
@@ -45,13 +45,18 @@ def frozen_modules(work, sdk, source, console=False):
                  "recomp","eh","arc_header","arc_index","romfs_patch","unlock_all","arc","mods","stage_mods","csk","msbt","prc","css_layout"):
         modules[name+".py"] = ROOT/"tools"/(name+".py")
     modules["patch_metadata.py"] = HERE/"patch_metadata.py"
+    pin = work/"hdr_release.py"
+    pin.write_text("PIN = %r\n" % json.loads((ROOT/"tools/hdr_pin.json").read_text(encoding="utf-8")))
+    modules["hdr_release.py"] = pin
+    modules["hdr_motion.py"] = ROOT/"tools/hdr_motion.py"
+    modules["hdr_console.py"] = HERE/"launcher/hdr_console.py"
     config = json.loads((ROOT/"OpenSmash.Core/account_service.json").read_text())
     account = work/"account_service_config.py"
     account.write_text(f"KEY = {config['publishable_key']!r}\n")
     modules["account_service_config.py"] = account
     for name in ("launch_io", "launch_setup", "archive_program", "console_aes", "startup_build", "startup_program",
                  "player_files", "game_card", "game_assets", "fighter_build", "stock_roster", "addons", "compact_calls",
-                 "fighter_outline","services","service_mods","mod_compat","mod_params","unit_queue","cache_compat"):
+                 "fighter_outline","services","service_mods","mod_library","mod_compat","mod_params","unit_queue","cache_compat"):
         modules[name+".py"] = HERE/"launcher"/(name+".py")
     from recomp import hle_names, hook_list, runtime_wraps
     rules = work/"boot_rules.py"
@@ -83,7 +88,7 @@ def frozen_modules(work, sdk, source, console=False):
     if console:
         modules["plugin_eh.py"] = ROOT/"tools"/"plugin_eh.py"
         modules["port_plugin.py"] = ROOT/"tools"/"port_plugin.py"
-        for name in ("skyline_build", "skyline_player", "skyline_deps"):
+        for name in ("skyline_build", "skyline_player", "skyline_deps", "skyline_callbacks"):
             modules[name+".py"] = HERE/"launcher"/(name+".py")
         seed = os.environ.get("SSU_SKYLINE_SEED", ROOT/"tools"/"skyline_seed")
         if seed:
@@ -143,9 +148,12 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     title = work/TITLE_ID
     (title/"sce_sys").mkdir(parents=True,exist_ok=True)
     (title/"sce_module").mkdir(exist_ok=True)
+    # A real file also keeps dlc/ in ZIPs built from file-only manifests.
+    (title/"dlc").mkdir(exist_ok=True)
+    shutil.copyfile(ROOT/"dlc/SSU - DLC.txt", title/"dlc/SSU - DLC.txt")
     meta = json.loads((kit/"title/sce_sys/param.json").read_text())
     meta.update(titleId=TITLE_ID, conceptId=TITLE_ID[4:], contentId=f"UP9000-{TITLE_ID}_00-OPENSMASHPS50001",
-                contentVersion="01.000.004")
+                contentVersion="01.000.005")
     meta["localizedParameters"] = {"defaultLanguage":"en-US","en-US":{"titleName":TITLE_NAME}}
     (title/"sce_sys/param.json").write_text(json.dumps(meta,indent=2)+"\n")
     shutil.copyfile(kit/"title/sce_module/libc.prx", title/"sce_module/libc.prx")

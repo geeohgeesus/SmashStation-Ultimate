@@ -119,6 +119,56 @@ void ps5_frame_profile_fighter_line(void) {
 }
 
 int game_fight_on(void);
+static uint64_t fight_gaps[PS5_FRAME_THREADS];
+static unsigned fight_low_tenths;
+static unsigned display_empty, display_pending, display_late;
+void ps5_display_late_frame(void) {
+    __atomic_fetch_add(&display_late, 1, __ATOMIC_RELAXED);
+}
+static uint64_t display_wait_us;
+void ps5_display_wait(int empty, int pending, uint64_t us) {
+    if (!game_fight_on()) return;
+    if (empty) __atomic_fetch_add(&display_empty, 1, __ATOMIC_RELAXED);
+    if (pending) __atomic_fetch_add(&display_pending, 1, __ATOMIC_RELAXED);
+    if (us) __atomic_fetch_add(&display_wait_us, us, __ATOMIC_RELAXED);
+}
+
+/* This timestamp comes from successful Vulkan presents. The earlier
+ * hitch_present hook also runs on frames the renderer cannot submit. */
+void ps5_present_interval(uint64_t ns) {
+    static struct Ps5FpsWindow window;
+    if (!game_fight_on()) {
+        if (window.started) window = (struct Ps5FpsWindow){0};
+        return;
+    }
+    if (window.started) ps5_record_gap(&fight_gaps[PS5_PRESENT_THREAD], ns);
+    unsigned rate = ps5_fps_tenths(&window, ns);
+    if (!rate) return;
+    unsigned prev = __atomic_load_n(&fight_low_tenths, __ATOMIC_RELAXED);
+    while ((!prev || rate < prev) && !__atomic_compare_exchange_n(&fight_low_tenths, &prev, rate,
+            0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+static void report_fight_gaps(void) {
+    unsigned low = __atomic_exchange_n(&fight_low_tenths, 0, __ATOMIC_RELAXED);
+    if (low)
+        fprintf(stderr, "[ps5-perf] Fight FPS low (rolling 1 s) %u.%u\n", low / 10, low % 10);
+    uint64_t g = __atomic_exchange_n(&fight_gaps[PS5_GAME_THREAD], 0, __ATOMIC_RELAXED);
+    uint64_t c = __atomic_exchange_n(&fight_gaps[PS5_COMMAND_THREAD], 0, __ATOMIC_RELAXED);
+    uint64_t p = __atomic_exchange_n(&fight_gaps[PS5_PRESENT_THREAD], 0, __ATOMIC_RELAXED);
+    if (g || c || p)
+        fprintf(stderr, "[ps5-perf] Fight pauses >=50 ms (count, max ms) game %u %.1f, command job %u %.1f, Vulkan present interval %u %.1f\n",
+                (unsigned)(g >> 32), (uint32_t)g / 1000.0, (unsigned)(c >> 32), (uint32_t)c / 1000.0,
+                (unsigned)(p >> 32), (uint32_t)p / 1000.0);
+    unsigned empty = __atomic_exchange_n(&display_empty, 0, __ATOMIC_RELAXED);
+    unsigned pending = __atomic_exchange_n(&display_pending, 0, __ATOMIC_RELAXED);
+    uint64_t wait_us = __atomic_exchange_n(&display_wait_us, 0, __ATOMIC_RELAXED);
+    unsigned late = __atomic_exchange_n(&display_late, 0, __ATOMIC_RELAXED);
+    if (p || empty || pending || late)
+        fprintf(stderr, "[ps5-perf] Fight refreshes: %u empty, %u still drawing, %.1f ms total readiness wait, %u late arrivals presented\n",
+                empty, pending, wait_us / 1000.0, late);
+}
+
 /* Each timer measures its outermost call on the thread that ends battle frames.
  * The two categories are inclusive. A nested collector can appear in both. */
 void ps5_time_fight_work(enum Ps5FightWork work, struct Cpu *cpu, void (*run)(struct Cpu *)) {
@@ -142,7 +192,62 @@ void ps5_time_fight_work(enum Ps5FightWork work, struct Cpu *cpu, void (*run)(st
     timer->start = 0;
 }
 
+/* Attribute the longest slow submission to one job. A presenter can wait for
+ * a fence too, so never charge another thread's wait to the queue worker. */
+struct CommandSample { uint64_t elapsed, cpu, lock, fence, draw, dispatch, compile_wait, textures; };
+static _Thread_local struct CommandSample job;
+static pthread_mutex_t slow_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct CommandSample slowest;
+
+static uint64_t command_cpu(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return UINT64_MAX;
+    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+void ps5_command_begin(void) { job = (struct CommandSample){.cpu = command_cpu()}; }
+void ps5_command_lock_wait(uint64_t ns) { job.lock += ns; }
+void ps5_command_fence_wait(uint64_t ns) { job.fence += ns; }
+void ps5_command_draw_time(uint64_t ns) { job.draw += ns; }
+void ps5_command_dispatch_time(uint64_t ns) { job.dispatch += ns; }
+void ps5_command_compile_wait(uint64_t ns) { job.compile_wait += ns; }
+void ps5_command_texture_time(uint64_t ns) { job.textures += ns; }
+static void slow_command(uint64_t ns) {
+    uint64_t end = command_cpu();
+    job.cpu = (end != UINT64_MAX && end >= job.cpu) ? end - job.cpu : UINT64_MAX;
+    job.elapsed = ns;
+    pthread_mutex_lock(&slow_lock);
+    if (ns > slowest.elapsed) slowest = job;
+    pthread_mutex_unlock(&slow_lock);
+}
+static void report_slow_command(void) {
+    pthread_mutex_lock(&slow_lock);
+    struct CommandSample peak = slowest;
+    slowest = (struct CommandSample){0};
+    pthread_mutex_unlock(&slow_lock);
+    if (peak.elapsed) {
+        char cpu[32] = "unavailable";
+        if (peak.cpu != UINT64_MAX) snprintf(cpu, sizeof cpu, "%.1f ms", peak.cpu / 1e6);
+        fprintf(stderr, "[ps5-perf] Longest command %.1f ms, CPU %s, renderer lock %.1f ms, GPU fences %.1f ms\n",
+                peak.elapsed / 1e6, cpu, peak.lock / 1e6, peak.fence / 1e6);
+        fprintf(stderr, "[ps5-perf] Same command: draws %.1f ms (texture conversion %.1f), compute %.1f ms (compiler wait %.1f)\n",
+                peak.draw / 1e6, peak.textures / 1e6, peak.dispatch / 1e6, peak.compile_wait / 1e6);
+    }
+}
+
 void ps5_frame_profile_sample(enum Ps5FrameThread role, uint64_t command_ns) {
+    if (role == PS5_GAME_THREAD) {
+        static _Thread_local uint64_t previous_fight_ns;
+        struct timespec stamp;
+        if (game_fight_on() && !clock_gettime(CLOCK_MONOTONIC, &stamp)) {
+            uint64_t now = (uint64_t)stamp.tv_sec * 1000000000ull + stamp.tv_nsec;
+            if (previous_fight_ns && now > previous_fight_ns)
+                ps5_record_gap(&fight_gaps[role], now - previous_fight_ns);
+            previous_fight_ns = now;
+        } else previous_fight_ns = 0;
+    } else if (role == PS5_COMMAND_THREAD && command_ns >= 50000000ull && game_fight_on()) {
+        ps5_record_gap(&fight_gaps[role], command_ns);
+        slow_command(command_ns);
+    }
     int mode = __atomic_load_n(&frame_profile_on, __ATOMIC_ACQUIRE);
     if (!mode) return;
     static _Thread_local uint64_t previous_cpu[PS5_FRAME_THREADS], previous_wall[PS5_FRAME_THREADS];
@@ -202,6 +307,8 @@ void ps5_frame_profile_sample(enum Ps5FrameThread role, uint64_t command_ns) {
 }
 
 void ps5_frame_profile_report(uint64_t frames) {
+    report_fight_gaps();
+    report_slow_command();
     if (!__atomic_load_n(&frame_profile_on, __ATOMIC_ACQUIRE)) return;
     ps5_vk_profile_report();
     extern unsigned long long ssu_index_lookups(void) __attribute__((weak));

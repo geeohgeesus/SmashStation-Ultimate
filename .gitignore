@@ -1,6 +1,8 @@
 # User-supplied or game-derived inputs and generated builds
 /build/
 /dump/
+/dlc/*
+!/dlc/SSU - DLC.txt
 /data/
 /user/
 /keys/

@@ -19,6 +19,7 @@
 #include "ps5/romfs.h"
 #include "ps5/frame_profile.h"
 Ps5PrepareNro ps5_prepare_nro;
+int (*ps5_mod_files)(int finished);
 #endif
 char rt_romfs_warning[320];   /* (hle_fs.c fills it: unconfirmed game data, for crash reports) */   /* (every platform) */
 #include "clock.h"
@@ -1851,20 +1852,33 @@ int kernel_rb_switch(void);                 /* (kernel.c: SSBU_RB, rollback netp
 void rb_mem_note(u64 at, u64 size);         /* (kernel.c: memory a rollback savestate copies whole) */
 
 /* Map module m's image at its guest address and make its code reachable. */
-static void map_module(u32 m, const char *dir) {
+static void map_module(u32 m, const char *dir, u64 guest_image) {
     const RtModule *mod = modules[m];
-    char path[1024];
-    snprintf(path, sizeof path, "%s/%s.reloc.bin", dir, mod->name);
-    FILE *f = fopen(path, "rb");
-    if (!f) rt_fatal("cannot open %s", path);
     u64 size = (mod->image_size + 0xFFFF) & ~0xFFFFull, text = (mod->text_size + 0xFFF) & ~0xFFFull;
     u8 *image = VirtualAlloc(G2H(mod->base), size, MEM_COMMIT, PAGE_READWRITE);   /* inside its reservation (NROs) */
     /* (rollback netplay, SSBU_RB: modules' writes are watched, so a savestate copies only the pages written) */
     if (image != G2H(mod->base))
         image = VirtualAlloc(G2H(mod->base), size, MEM_RESERVE | MEM_COMMIT | (kernel_rb_switch() ? MEM_WRITE_WATCH : 0), PAGE_READWRITE);
     if (image != G2H(mod->base)) rt_fatal("cannot map %s at %#llx", mod->name, mod->base);
-    if (fread(image, 1, mod->image_size, f) < mod->text_size) rt_fatal("%s is truncated", path);
-    fclose(f);
+#ifdef __PROSPERO__
+    if (guest_image && ps5_prepare_nro) {
+        size_t bytes = *P(u32, guest_image + 0x18);
+        if (bytes < 0x80 || bytes > mod->image_size ||
+            !ps5_prepare_nro(image, mod->name, mod->build_id, mod->base, mod->image_size, P(void, guest_image), bytes))
+            rt_fatal("Cannot prepare %s from the game's NRO", mod->name);
+    } else
+#else
+    (void)guest_image;
+#endif
+    {
+        /* Boot modules and named plugins already have an image on disk. */
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s.reloc.bin", dir, mod->name);
+        FILE *f = fopen(path, "rb");
+        if (!f) rt_fatal("cannot open %s", path);
+        if (fread(image, 1, mod->image_size, f) < mod->text_size) rt_fatal("%s is truncated", path);
+        fclose(f);
+    }
     /* code, read-only data, data: as the console maps them (plugins find a module's sections with
      * QueryMemory, hle_rtld.c). An NRO's header says where; the boot modules' are 13.0.5's. */
     u64 ro = text, data = text;
@@ -1963,7 +1977,7 @@ static void load(const char *dir) {
     by_host = malloc(sizeof *by_host * by_host_cap);
 
     for (u32 m = 0; m < module_count; m++) {
-        map_module(m, dir);
+        map_module(m, dir, 0);
         publish_exports(m);
     }
     /* a hookable function's own code (hookable.h): the module's table holds only what calls it
@@ -2016,12 +2030,9 @@ static const RtModule *nro_by_index(u32 k) {
 }
 
 #ifdef __PROSPERO__
-int rt_ssu_plugin_linked(const char *name) {
-    for (u32 i = 0; i < rt_nro_count; i++) {
-        const RtModule *mod = rt_nro_modules[i];
-        if (mod && mod->name && !strcmp(mod->name, name)) return 1;
-    }
-    return 0;
+const char *rt_ssu_linked_name(unsigned index) {
+    if (index >= rt_nro_count || !rt_nro_modules[index]) return NULL;
+    return rt_nro_modules[index]->name;
 }
 
 static void report_roster_bindings(void) {
@@ -2129,19 +2140,9 @@ static u64 load_nro(Cpu *c, const char *id, const char *name, u64 guest_image) {
     for (u32 k = 0; k < nro_count_all() && !mod; k++)
         if (id ? !strcmp(nro_by_index(k)->build_id, id) : !strcmp(nro_by_index(k)->name, name)) mod = nro_by_index(k);
     if (!mod || module_count == MAX_MODULES) { ReleaseSRWLockExclusive(&lock); return 0; }
-#ifdef __PROSPERO__
-    if (guest_image && ps5_prepare_nro) {
-        size_t bytes = *P(u32, guest_image + 0x18);
-        if (bytes < 0x80 || bytes > mod->image_size ||
-            !ps5_prepare_nro(rt_data_dir, mod->name, mod->build_id, mod->base, mod->image_size, P(void, guest_image), bytes))
-            rt_fatal("Cannot prepare %s from the game's NRO", mod->name);
-    }
-#else
-    (void)guest_image;
-#endif
     u32 m = module_count;
     modules[m] = mod;
-    map_module(m, rt_data_dir);
+    map_module(m, rt_data_dir, guest_image);
     qsort(by_host, by_host_count, sizeof *by_host, by_host_cmp);
     publish_exports(m);
     u32 relocs = bind_module(m);

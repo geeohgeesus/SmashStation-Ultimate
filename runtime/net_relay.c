@@ -236,6 +236,16 @@ static u64 process_age_ms(void) { return rt_now_ns() / 1000000; }
  * (OpenSmash 0.5.0) Epic Online Services are gone: "eos" (online_server.txt, SSBU_NET_RELAY, an older game's Discord
  * join secret) means the official lobby too. */
 static const char *public_lobby(void) { return net_region_lobby(); }
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+static const char *ssu_hdr_code(const char *lobby) {
+    const char *hdr = getenv("SSU_HDR_MODE");
+    if (!hdr || strcmp(hdr, "1")) return NULL;
+    int region = net_region_of_lobby(lobby);
+    if (region < 0 || region >= NET_REGION_COUNT) return NULL;
+    const char *id = NET_REGIONS[region].id;
+    return !strcmp(id, "na-east") ? "hdr1" : !strcmp(id, "sa") ? "hdr3" : "hdr2";
+}
+#endif
 #define PUBLIC_LOBBY public_lobby()
 static int means_public_lobby(const char *host) {
     char other[256];   /* (an override's server; read, not decided: nothing is measured for a server of the player's own) */
@@ -448,6 +458,17 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
     if (net_private_play()) name_from_file();
     else if (!hosting && relay_text[0] && _stricmp(relay_text, "lan")) discord_join_at_start();
     lan_mode = !hosting && !_stricmp(relay_text, "lan");
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+    /* Match tools/hdr_queue.py after Auto has picked the actual region.
+     * Never replace the player's private room, custom server or LAN choice. */
+    if (!hosting && !lan_mode && !room_named && !private_target() && !getenv("SSU_HDR_NO_QUEUE")) {
+        const char *code = ssu_hdr_code(relay_text);
+        if (code) {
+            snprintf(room, sizeof room, "%s", code);
+            room_named = 1;
+        }
+    }
+#endif
     /* (a private room: the host's own game is the relay, on the players' own network or at an address the host gave out
      * by hand, and This network (LAN) finds it by the host's beacons, which are only sent with direct connections on.
      * So there direct paths are on as before unless SSBU_NET_DIRECT=0; with a lobby server they are asked for
@@ -464,6 +485,10 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
     if ((v = getenv("SSBU_NET_PROTOCOL")) && (atoi(v) == NET_PROTOCOL || atoi(v) == NET_PROTOCOL_V3)) proto_wanted = atoi(v);
     else if (configured && !hosting) proto_wanted = protocol_from_file(proto_wanted);
     if (hosting || lan_mode) proto_wanted = NET_PROTOCOL;   /* (a private room's relay: version 2) */
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+    /* HDR's queue speaks version 2. Do not touch the user's saved protocol. */
+    if (getenv("SSU_HDR_MODE") && !strcmp(getenv("SSU_HDR_MODE"), "1")) proto_wanted = NET_PROTOCOL;
+#endif
     proto = proto_wanted;
     if (official_relay()) {   /* (v0.5.0: relay only, and the account's name) */
         if (direct_ok) fprintf(stderr, "[net] direct paths stay off with the official lobby\n");
@@ -2044,7 +2069,7 @@ static int mod_set_build(const SsuNetMod *roots, int count, int code) {
         const char *label = roots ? roots[i].name : names[i];
         if (!roots) snprintf(dir, sizeof dir, "%s/../../mods/%s", data, label);
         u64 h = roots ? roots[i].sum : mod_tree_hash(dir, "", 0, &files, &ok);
-        if (roots && (roots[i].files <= 0 || !label || !label[0])) { free(m); return 0; }
+        if (roots && (roots[i].files < 0 || !label || !label[0])) { free(m); return 0; }
         size_t k = 0;
         for (const char *s = label; *s && k < MOD_NAME; s++) m[i].name[k++] = (u8)*s >= 0x20 && *s != ',' ? *s : ' ';
         m[i].name[k] = 0;
@@ -2901,7 +2926,19 @@ static DWORD WINAPI client_thread(LPVOID unused) {
                 reject_detail[0] = 0;
                 if (n >= REJECT_SIZE + 2 + BUILD_LEN + 5 && buf[REJECT_SIZE] == 'W' && buf[REJECT_SIZE + 1] == 'D')
                     refusal_detail(buf + REJECT_SIZE + 2, n - REJECT_SIZE - 2, reject_detail, sizeof reject_detail);
-                fprintf(stderr, "[net] the relay refused: %s%s%s\n", reject_text, reject_detail[0] ? "\n[net]   " : "", reject_detail);
+                {   /* (the same refusal comes every 2 s while the game keeps asking: said once, then every 10 minutes) */
+                    static char said[sizeof reject_text];
+                    static u64 said_at;
+                    static u32 again;
+                    if (!strcmp(said, reject_text) && now_ms() - said_at < 600000) again++;
+                    else {
+                        fprintf(stderr, "[net] the relay refused: %s%s%s\n", reject_text, reject_detail[0] ? "\n[net]   " : "", reject_detail);
+                        if (again && !strcmp(said, reject_text)) fprintf(stderr, "[net]   (and %u times more since it was last said)\n", again);
+                        memcpy(said, reject_text, sizeof said);
+                        said_at = now_ms();
+                        again = 0;
+                    }
+                }
                 Sleep(2000);
             }
             break;

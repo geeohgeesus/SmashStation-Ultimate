@@ -2,6 +2,8 @@
 import ctypes
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 import random
 import shutil
 import subprocess
@@ -14,15 +16,17 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux build of the PS5 card reader")
 class NativeCardSeeks(unittest.TestCase):
-    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux build of the PS5 card reader")
-    def test_random_reads_restore_lzma_history(self):
+    @classmethod
+    def setUpClass(cls):
         compiler = shutil.which(os.environ.get("CC", "clang")) or shutil.which("cc")
         seven_zip = shutil.which("7zz") or shutil.which("7z")
         include = Path(sysconfig.get_path("include"))
         headers = [include, *(Path(s) for s in os.environ.get("CPATH", "").split(os.pathsep) if s)]
         if not compiler or not seven_zip or not any((p / "Python.h").is_file() for p in headers):
-            self.skipTest("requires a C compiler, Python development headers and 7-Zip")
+            raise unittest.SkipTest("requires a C compiler, Python development headers and 7-Zip")
+        cls.seven_zip = seven_zip
         sdk = ROOT / "third_party/lzma-sdk"
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
@@ -37,10 +41,50 @@ class NativeCardSeeks(unittest.TestCase):
                             "-DOPENSMASH_PRIVATE_STARTUP_CHECK", "-DOPENSMASH_CARD_MIN_SEEK=262144",
                             "-I", include, "-I", sdk, ROOT / "tools/ps5/launcher/card_archive.c",
                             *sorted(sdk.glob("*.c")), observer, "-o", library], check=True)
-            api = ctypes.PyDLL(str(library))
-            for function in (api.opensmash_open_card, api.opensmash_read_card):
+            cls.api = api = ctypes.PyDLL(str(library))
+            for function in (api.opensmash_open_card, api.opensmash_read_card, api.smash_mod_7z,
+                             api.smash_mod_members, api.smash_unpack_member):
                 function.argtypes = (ctypes.py_object, ctypes.py_object)
                 function.restype = ctypes.py_object
+
+    def test_dlc_7z_solid_folder_uses_original_filenames_and_member_indices(self):
+        import test_ps5_launcher as fixtures
+        import addons
+        from patch_metadata import TITLE
+        api = self.api
+        backend = SimpleNamespace(mod_7z=lambda path: api.smash_mod_7z(None, (path,)),
+                                  mod_members=lambda archive: api.smash_mod_members(None, archive),
+                                  unpack_member=lambda archive, index: api.smash_unpack_member(None, (archive, index)))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "original"
+            dlc = root / "dlc"
+            dlc.mkdir()
+            output = root / "player"
+            for index in (1, 2):
+                entry = source / ("Pack " + str(index)) / "追加 – sample.NSP"
+                entry.parent.mkdir(parents=True)
+                entry.write_bytes(fixtures.LauncherTests.addon_package(TITLE, index))
+            (source / "ignore.txt").write_text("ignore")
+            archive = dlc / "bundle.7z"
+            subprocess.run([self.seven_zip, "a", "-t7z", "-ms=on", "-m0=LZMA2", str(archive), "."],
+                           cwd=source, check=True, stdout=subprocess.DEVNULL)
+            archive = archive.rename(dlc / os.fsdecode(b"pack-\xff.7Z"))
+            with patch.object(addons, "native", backend):
+                records = addons.refresh_addons(folder, [], {}, str(output))
+            self.assertEqual(sorted(records), [1, 2])
+            self.assertEqual(list(dlc.iterdir()), [archive])
+            self.assertTrue((output / "aoc.cfg").is_file())
+            # The mod installer still uses the original three-argument API.
+            handle = backend.mod_7z(str(archive))
+            idx = next(i for i, name, size in backend.mod_members(handle) if name == "ignore.txt")
+            api.smash_unpack_member(None, (handle, idx, str(root / "result")))
+            self.assertEqual((root / "result").read_text(), "ignore")
+
+    def test_random_reads_restore_lzma_history(self):
+        api, seven_zip = self.api, self.seven_zip
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
             restores = ctypes.c_uint.in_dll(api, "restores")
             pattern = random.Random(12).randbytes(131072)
             data = b"".join(pattern[i:i + 65536] + bytes([i]) * 16384 for i in range(40))

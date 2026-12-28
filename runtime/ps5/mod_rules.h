@@ -14,8 +14,8 @@ static inline const char *ssu_local_set(void) {
     return mode && !strcmp(mode,"local") ? ssu_checked_set(getenv("SSU_LOCAL_MOD_SET")) : NULL;
 }
 
-/* Only data generated for the mounted overlay. Keep PS5-only rules and live
- * texture switching behind the stricter local-only gate. */
+/* Only data generated for the mounted overlay. Live texture changes remain
+ * local so a running online selection never differs from the JOIN list. */
 static inline const char *ssu_resource_set(void) {
     const char *mode = getenv("OPENSMASH_SESSION_MODE");
     if (mode && (!strcmp(mode, "online") || !strcmp(mode, "ready")))
@@ -23,10 +23,18 @@ static inline const char *ssu_resource_set(void) {
     return ssu_local_set();
 }
 
+static inline const char *ssu_gameplay_set(void) {
+    const char *local = ssu_local_set();
+    if (local) return local;
+    const char *set = ssu_resource_set();
+    const char *matched = getenv("SSU_MATCHED_GAMEPLAY_SET");
+    return set && matched && !strcmp(set, matched) ? set : NULL;
+}
+
 static inline int ssu_rule_module(const char *module) {
     if (strcmp(module,"lua2cpp_luigi")) return 0;
     const char *rules = getenv("SSU_MOD_RULES");
-    return rules && !strcmp(rules,"ice_ball_c01") && ssu_local_set();
+    return rules && !strcmp(rules,"ice_ball_c01") && ssu_gameplay_set();
 }
 
 static inline uint64_t ssu_element(uint64_t attr, const char *agent, int slot) {

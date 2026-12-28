@@ -617,7 +617,15 @@ static int read_command_list(u64 va, u64 bytes, u64 contiguous, u32 *list) {
 
 void gpu_submit(u32 channel, const u64 *entries, u32 count) {
     Channel *ch = &channels[channel & 0xFF];
-    u32 local[1024], *large = NULL;
+#ifdef __PROSPERO__
+    /* All PS5 lists need a checked copy. Submissions are serialized by the
+     * queue worker or the device lock (gpu.h). Reuse 256 KiB outside the
+     * thread stack so common lists above 4 KiB avoid malloc/free per job. */
+    static u32 local[65536];
+#else
+    u32 local[1024];
+#endif
+    u32 *large = NULL;
     size_t capacity = 0;
     gpu_stat_batches++;
     for (u32 i = 0; i < count; i++) {

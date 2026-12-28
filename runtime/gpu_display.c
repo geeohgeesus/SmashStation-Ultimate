@@ -20,7 +20,7 @@
  * game's frame scheduler for it, as Smash Ultimate's 120/240 FPS exefs mods do on the console). The
  * clock then ticks 120/240 times a second; `display` pacing follows a monitor whose rate is that
  * many refreshes or a multiple of it, else the clock; the renderers never block on the monitor
- * (FIFO / sync interval 1) then. Online matches, SSBU_SPEED and run-ahead stay at 60 (display_refresh_mult).
+ * (FIFO / sync interval 1) then. Menus, online matches, SSBU_SPEED and run-ahead stay at 60 (display_refresh_mult).
  * SSBU_WINDOW, SSBU_WINDOW_SIZE (WxH) and SSBU_PACING override the file (test runs).
  *
  * Linux: the window is SDL's, made and run by linux/window.c with this file's settings
@@ -44,8 +44,12 @@
 
 #include "config_folder.h"
 #include "display.h"
+#include "gpu_menu.h"
 #include "host.h"
 #include "testrun.h"
+#ifdef __PROSPERO__
+#include "ps5/frame_profile.h"
+#endif
 #include <wchar.h>
 #if !defined(__APPLE__) && !defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
 #include <dxgi.h>
@@ -136,9 +140,9 @@ static const char DEFAULT_INI[] =
     ";   display: as clock (Linux has no wait for the monitor's refresh here).\n"
 #endif
     "pacing = clock\n"
-    "; frame_rate = 60 | 120 | 240: how many frames a second the game draws and reads the controllers.\n"
+    "; frame_rate = 60 | 120 | 240: how many frames a second the game draws during offline fights.\n"
     ";   Its logic stays at 60 frames a second (the game's own frame scheduler, set as Smash Ultimate's\n"
-    ";   120/240 FPS mods set it), so it plays at its normal speed. Online matches always run at 60.\n"
+    ";   120/240 FPS mods set it), so it plays at its normal speed. Menus and online matches run at 60.\n"
     ";   The PC has to keep up: a frame it misses is a slowdown. Smoothest on a 120/240 Hz or VRR monitor.\n"
     "frame_rate = 60\n"
     "; motion = off | interpolate | extrapolate: with frame_rate 120 or 240, the pictures between two logic frames show\n"
@@ -455,7 +459,7 @@ int display_refresh_mult(void) {
     if (net_match_now()) { net_fight = 1; return 1; }
     if (net_fight) { if (game_fight_on()) return 1; net_fight = 0; }
     if (display_movie_playing()) return 1;   /* (a movie: at the game's own 60, display_movie_job) */
-    return m;
+    return game_fight_on() && !menu_is_open() ? m : 1;   /* (#695: menus at 60, the higher rate in offline fights) */
 }
 Pacing display_pacing(void) { load(); return cfg.pacing; }
 const char *display_gpu(void) { load(); return cfg.gpu; }
@@ -1204,7 +1208,7 @@ void display_wait_tick(void) {
     long long rate = 60LL * mult;
     if (mult != mult_was) {
         fprintf(stderr, "[display] the game now runs %lld frames a second%s\n", rate,
-                mult > 1 ? " (its logic at 60)" : display_frame_rate() > 60 ? " (frame_rate is for offline play: online, SSBU_SPEED and run-ahead run at 60)" : "");
+                mult > 1 ? " (its logic at 60)" : display_frame_rate() > 60 ? " (menus, online matches, SSBU_SPEED and run-ahead run at 60)" : "");
         mult_was = mult;
         if (freq.QuadPart) { QueryPerformanceCounter(&base); ticks = 0; }
     }
@@ -1234,6 +1238,14 @@ void display_wait_tick(void) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     long long period = freq.QuadPart / rate;
+#ifdef __PROSPERO__
+    /* A missed deadline is already due. Do not restart the timer here and
+     * then wait another full refresh. Keep any requested netplay stretch. */
+    if (ps5_tick_overdue(now.QuadPart, base.QuadPart + (ticks + 1) * freq.QuadPart / rate, period)) {
+        base.QuadPart = now.QuadPart - period;
+        ticks = 0;
+    }
+#else
     /* (late by two refreshes: skip, don't burst. With the renderer presenting in sync (display_present_sync) a present that
      * waited for the monitor is what made it late: the clock starts again from here at once, so it neither sends refreshes
      * back to back nor stays behind - rollback's time sync below, which moves the clock later, then still slows the game) */
@@ -1241,6 +1253,7 @@ void display_wait_tick(void) {
         base = now;
         ticks = 0;
     }
+#endif
     ticks++;
     {   LONG64 st = InterlockedExchange64(&tick_stretch_us, 0);   /* (rollback's time sync: this refresh and the next ones later) */
         if (st > 0) base.QuadPart += st * freq.QuadPart / 1000000; }
@@ -1256,6 +1269,14 @@ void display_wait_tick(void) {
         }
         YieldProcessor();
     }
+#ifdef __PROSPERO__
+    /* An oversleep also consumes a tick. Start the next period at the
+     * actual wake-up, without firing several updates back-to-back. */
+    if (ps5_tick_overdue(now.QuadPart, due, period)) {
+        base = now;
+        ticks = 0;
+    }
+#endif
 }
 
 /* ---- SSBU_SPEED (test runs: docs/TESTING-RUNS.md) ---------------------------------------- */

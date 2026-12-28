@@ -264,7 +264,7 @@ enum {
     R_OSK = 500,          /* the game's own text box (menu_osk_run) */
     /* (after the ranges above) */
     R_ASSIGN, R_ASSIGN_BACK, R_ASSIGN_WAIT, R_REMAP_RESET, R_STICKS_RESET, R_RUMBLE_RESET, R_CTRLS, R_CTRLS_BACK,
-    R_UNLOCK_BASE, R_PS5_BROWSE, R_PS5_LIBRARY, R_PS5_ACCOUNT,
+    R_UNLOCK_BASE, R_PS5_BROWSE, R_PS5_LIBRARY, R_PS5_ACCOUNT, R_PS5_MOD_TOOLS,
     R_ROOM_FIRST = 600    /* + the room's place on the page of rooms shown (ROOM_PAGE at most); the plain ids before R_REMAP_FIRST (100) stay under it */
 };
 _Static_assert(R_MOTION < R_REMAP_FIRST, "the plain row ids must stay under R_REMAP_FIRST");
@@ -750,7 +750,9 @@ static void mods_rows(int fresh)
     Row *r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods", "Online players need matching mods. Check Lobby > Rooms for differences.");
     snprintf(r->value, sizeof r->value, "%d installed, %d on, %d running now", list.installed, list.enabled, list.running);
     r = add(R_PS5_BROWSE, K_ACTION, W_NOW, "Browse GameBanana",
-            "Find and download compatible resource mods. New downloads start switched off.");
+            "Find mods, stages and plugins. New downloads start switched off.");
+    add(R_PS5_MOD_TOOLS, K_ACTION, W_NOW, "Manage mod library",
+        "Set load order, check conflicts and updates, or share a mod list with desktop players.");
     if (list.installed > PS5_MOD_PREVIEW)
         add(R_PS5_LIBRARY, K_ACTION, W_NOW, "All installed mods", "Manage the complete library on this PS5.");
     for (int i = 0; i < list.installed && i < PS5_MOD_PREVIEW; ++i) {
@@ -759,7 +761,7 @@ static void mods_rows(int fresh)
         snprintf(r->value, sizeof r->value, "%s", list.mods[i].enabled ? "On" : "Off");
         if (list.mods[i].enabled != list.mods[i].running)
             snprintf(r->note, sizeof r->note, "%s", list.mods[i].running ? "Running" : "Next launch");
-        help_set(r, "%s\nReopen SSU to change online mods. Players need the same running mods and code patches.", list.mods[i].title);
+        help_set(r, "%s\nSwitch several mods, then select Apply changes once. Reopen SSU to change online mods.", list.mods[i].title);
     }
     r = add(R_MOD_CODE, K_CHOICE, W_RESTART, MOD_SWITCH_CODE_TITLE,
             "Auto enables extra costume slots while mods run. Other players must match the active patch state. Reopen SSU to apply.");
@@ -1120,8 +1122,8 @@ static void build(void)
                                                                                                                 : "clock");
         note_env(r, "SSBU_PACING");
         r = add(R_FRAMERATE, K_CHOICE, W_NOW, "Frame rate",
-                "How many frames a second the game draws and reads the controllers: 60, 120 or 240. Its logic stays at 60, so it plays at "
-                "its normal speed (240 keeps Steve's NIL timing as at 60). Online matches run at 60. The PC must keep up: a missed frame is a slowdown.");
+                "How many frames a second the game draws during offline fights: 60, 120 or 240. Its logic stays at 60, so it plays at "
+                "its normal speed (240 keeps Steve's NIL timing as at 60). Menus and online matches run at 60. The PC must keep up: a missed frame is a slowdown.");
         snprintf(r->value, sizeof r->value, "%d", display_frame_rate());
         note_env(r, "SSBU_FRAME_RATE");
         r = add(R_MOTION, K_CHOICE, W_NOW, "Motion between frames",
@@ -1616,6 +1618,11 @@ static void build(void)
         r = add(R_VOLUME, K_CHOICE, W_NOW, "Volume", "The game's whole sound, over the game's own sound settings; 0% is silent.");
         snprintf(r->value, sizeof r->value, "%d%%", audio_master_volume());
         note_env(r, "SSBU_VOLUME");
+#ifdef __PROSPERO__
+        r = add(R_OVERLAY, K_CHOICE, W_NOW, "FPS counter",
+                "Show the average frame rate over the last second and a frame time graph in the top left. Taller bars mean longer gaps between frames.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(overlay_on ? *overlay_on : display_overlay()));
+#endif
     }
         add(R_RESTART, K_ACTION, W_NONE, "Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
         add(R_QUIT, K_ACTION, W_NONE, "Quit the game", "Closes the game. A match in progress is lost.");
@@ -2461,6 +2468,9 @@ static void action(const Row *row)
         break;
     case R_PS5_LIBRARY:
         ps5_service_open("library", 0);
+        break;
+    case R_PS5_MOD_TOOLS:
+        ps5_service_open("tools", 0);
         break;
     case R_PS5_ACCOUNT:
         ps5_service_open("account", 0);

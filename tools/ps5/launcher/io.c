@@ -24,9 +24,9 @@ static PyObject *io_error(int64_t rc, const char *path) {
     return PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
 }
 
-static PyObject *file_size(PyObject *self, PyObject *args) {
-    const char *path;
-    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+/* Round-trip os.listdir() names through the filesystem codec, including
+ * escaped bytes. Keep the bytes alive through I/O and error reporting. */
+static PyObject *file_size_path(const char *path) {
     int fd = sceKernelOpen(path, 0, 0);
     if (fd < 0) return io_error(fd, path);
     int64_t end = sceKernelLseek(fd, 0, SEEK_END);
@@ -35,11 +35,15 @@ static PyObject *file_size(PyObject *self, PyObject *args) {
     return PyLong_FromLongLong(end);
 }
 
-static PyObject *file_read(PyObject *self, PyObject *args) {
-    const char *path;
-    long long offset;
-    Py_ssize_t size;
-    if (!PyArg_ParseTuple(args, "sLn", &path, &offset, &size)) return NULL;
+static PyObject *file_size(PyObject *self, PyObject *args) {
+    PyObject *name;
+    if (!PyArg_ParseTuple(args, "O&", PyUnicode_FSConverter, &name)) return NULL;
+    PyObject *result = file_size_path(PyBytes_AS_STRING(name));
+    Py_DECREF(name);
+    return result;
+}
+
+static PyObject *file_read_path(const char *path, long long offset, Py_ssize_t size) {
     if (size < 0 || size > (64 << 20) || offset < 0 || offset > INT64_MAX - size) {
         PyErr_SetString(PyExc_ValueError, "Invalid file read range");
         return NULL;
@@ -82,6 +86,16 @@ static PyObject *file_read(PyObject *self, PyObject *args) {
     return result;
 }
 
+static PyObject *file_read(PyObject *self, PyObject *args) {
+    PyObject *name;
+    long long offset;
+    Py_ssize_t size;
+    if (!PyArg_ParseTuple(args, "O&Ln", PyUnicode_FSConverter, &name, &offset, &size)) return NULL;
+    PyObject *result = file_read_path(PyBytes_AS_STRING(name), offset, size);
+    Py_DECREF(name);
+    return result;
+}
+
 static PyObject *store_cache_block(PyObject *self, PyObject *args) {
     const char *path, *data;
     long long offset;
@@ -121,9 +135,7 @@ static PyObject *sha256(PyObject *self, PyObject *data) {
     return PyBytes_FromStringAndSize((const char *)hash, sizeof(hash));
 }
 
-static PyObject *file_sha256(PyObject *self, PyObject *args) {
-    const char *path;
-    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+static PyObject *file_sha256_path(const char *path) {
     FILE *file = fopen(path, "rb");
     if (!file) return PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
     Hacl_Streaming_MD_state_32 *state = Hacl_Hash_SHA2_malloc_256();
@@ -145,6 +157,14 @@ static PyObject *file_sha256(PyObject *self, PyObject *args) {
     Py_END_ALLOW_THREADS
     if (error) { errno = error; return PyErr_SetFromErrnoWithFilename(PyExc_OSError, path); }
     return PyBytes_FromStringAndSize((const char *)digest, sizeof digest);
+}
+
+static PyObject *file_sha256(PyObject *self, PyObject *args) {
+    PyObject *name;
+    if (!PyArg_ParseTuple(args, "O&", PyUnicode_FSConverter, &name)) return NULL;
+    PyObject *result = file_sha256_path(PyBytes_AS_STRING(name));
+    Py_DECREF(name);
+    return result;
 }
 
 #ifndef OPENSMASH_GAME_PLAYER
@@ -395,10 +415,8 @@ static int scan_net_mod(PyObject *entry, PyObject *walk, SsuNetMod *mod) {
     }
     Py_DECREF(it);
     if (PyErr_Occurred()) return 0;
-    if (!mod->files) {
-        PyErr_Format(PyExc_ValueError, "No matching resources in %s", mod->name);
-        return 0;
-    }
+    /* A completed walk may contain only excluded metadata. Desktop keeps
+     * this folder in the JOIN list with a zero sum. Failed walks fail above. */
     return 1;
 }
 

@@ -143,7 +143,8 @@ static void files(const Ps5ServiceView *v) {
         text(100,preview?729:841,28,867,BLUE,0,by);
     }
     text(1044,205,40,775,YELLOW,1,pick?"SELECT A FILE":v->kind==MOD_MANAGE?"INSTALLED FILE":
-        !strcmp(v->query,"costume")?"COSTUME ONLY":!strcmp(v->query,"compatible")?"LOCAL GAMEPLAY":"CONFIRM DOWNLOAD");
+        !strcmp(v->query,"resume")?"DOWNLOAD PAUSED":
+        !strcmp(v->query,"costume")?"COSTUME ONLY":!strcmp(v->query,"compatible")?"GAMEPLAY MOD":"CONFIRM DOWNLOAD");
     if (!pick) wrap(1045,304,29,765,WHITE,3,v->hint);
     for (int j=0; j<v->count; j++) {
         float y=(pick?298:467)+j*98;
@@ -154,6 +155,7 @@ static void files(const Ps5ServiceView *v) {
     if (pick && v->count) wrap(1042,815,25,773,WHITE,3,v->rows[v->index]);
     if (!pick) wrap(1042,755,28,758,WHITE,3,v->kind==MOD_MANAGE ?
         "Changes apply after you close and reopen the game." :
+        !strcmp(v->query,"resume") ? "Leaving this download discards the partial file." :
         "Enable mods in Installed. Online players need matching mods.");
     hint(114,'O',"Select");
     hint(1472,'X',"Back");
@@ -163,7 +165,8 @@ static void files(const Ps5ServiceView *v) {
  * Only the lower fill and number represent completed work. */
 static void waiting(const Ps5ServiceView *v, unsigned ms) {
     int folders=!strcmp(v->query,"folders");
-    int unpack=folders || !strcmp(v->query,"files");
+    int unpack_kib=!strcmp(v->query,"unpack_kib");
+    int unpack=unpack_kib || folders || !strcmp(v->query,"files");
     size_t done=unpack ? (size_t)v->page : v->completed;
     size_t total=unpack ? (size_t)v->pages : v->total;
     if (done>total) done=total;
@@ -180,8 +183,15 @@ static void waiting(const Ps5ServiceView *v, unsigned ms) {
     if (!total) return;
     unsigned pct=(unsigned)((unsigned long long)done*100/total);
     char detail[80];
-    if (unpack)
+    if (unpack_kib)
+        snprintf(detail,sizeof detail,"%u%%    /    %.1f of %.1f MB",pct,done*0.001024,total*0.001024);
+    else if (unpack)
         snprintf(detail,sizeof detail,"%u%%    /    %zu of %zu %s",pct,done,total,folders?"folders":"files");
+    else if (v->download_mbps > 0 && done < total) {
+        double rate = GetTickCount64() - v->download_sample_ms < 2000 ? v->download_mbps : 0;
+        snprintf(detail,sizeof detail,"%u%%    /    %.1f of %.1f MB    /    %.1f MB/s",
+                 pct,done/1000000.,total/1000000.,rate);
+    }
     else
         snprintf(detail,sizeof detail,"%u%%    /    %.1f of %.1f MB",pct,done/1000000.,total/1000000.);
     for (unsigned j=0;j<3;++j) {

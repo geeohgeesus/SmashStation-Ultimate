@@ -11,14 +11,14 @@ body:
     id: version
     attributes:
       label: SSU release
-      placeholder: "1.0.2"
+      placeholder: "1.0.5"
     validations:
       required: true
   - type: input
     id: system
     attributes:
       label: PS5 model, firmware and ShadowMount version
-      placeholder: "Base PS5, 13.60, ShadowMountPlus version if known"
+      placeholder: "PS5 Pro, 14.42, ShadowMountPlus version if known"
     validations:
       required: true
   - type: dropdown
@@ -41,7 +41,7 @@ body:
     id: steps
     attributes:
       label: How can someone reproduce it?
-      description: Include the last screen or module, any error code, and what happened next. For a match, include fighters, stage and player count.
+      description: Include the last screen or module, any error code and whether this was the first launch after building or updating. For a match, include fighters, stage and player count.
       placeholder: |
         1. Open SSU from Home.
         2. …
@@ -57,6 +57,7 @@ body:
     attributes:
       label: Relevant log lines (optional)
       description: |
-        Check /data/opensmash/launch.log for setup and builds or /data/opensmash/player.log for gameplay.
+        Open /data/homebrew/PPSA96505/SSU Log/ and check launch.log for setup or builds. For gameplay, check player.log and player-stdout.log.
+        If the app folder is read-only, check /data/SSU Log/. Version 1.0.4 and earlier used /data/opensmash/.
         Paste only the lines around the error. Remove usernames, emails, network addresses, personal paths, session details and keys.
       render: text

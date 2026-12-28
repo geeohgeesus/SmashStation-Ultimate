@@ -65,6 +65,7 @@
 
 #ifdef __PROSPERO__
 #include "ps5/frame_profile.h"
+#include "ps5/texture_alpha.h"
 #include "ps5/shader_writer.h"
 #include "ps5/live_skins.h"
 static void ps5_invalidate_skin_size(size_t size);
@@ -538,7 +539,11 @@ static VkCommandBuffer cmd(void) {
     if (f->submitted) {
         u64 t0 = rt_clock_ns();
         check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for a frame");
-        vk_ns_wait += rt_clock_ns() - t0;
+        u64 elapsed = rt_clock_ns() - t0;
+        vk_ns_wait += elapsed;
+#ifdef __PROSPERO__
+        ps5_command_fence_wait(elapsed);
+#endif
         f->submitted = 0;
         gpu_time_read(f, (rt_clock_ns() - t0) / 1e6);
         ft_read(f);
@@ -928,6 +933,9 @@ static void warn_format(const char *what, u32 f) {
 static float render_scale = 1.0f;
 
 typedef struct Surface {
+#ifdef __PROSPERO__
+    u64 composite_id;                /* last picture with a full colour pass on this image */
+#endif
     u64 guest;
     u32 width, height, format, depth;   /* the game's size and format: what it is known by */
     u32 hw, hh;                         /* the host image's size (scaled) */
@@ -1072,11 +1080,17 @@ static void vk_flush_pending_writes(void) {
     note_wrote(lo, hi - lo);
 }
 static void enter(void) {
-    EnterCriticalSection(&lock);
 #ifdef __PROSPERO__
+    /* Keep the uncontended path free of clock reads. */
+    if (!TryEnterCriticalSection(&lock)) {
+        u64 start = rt_clock_ns();
+        EnterCriticalSection(&lock);
+        ps5_command_lock_wait(rt_clock_ns() - start);
+    }
     /* The PS5 mutex already recorded this thread when it acquired the lock. */
     last_enter_thread = lock.OwningThread;
 #else
+    EnterCriticalSection(&lock);
     last_enter_thread = GetCurrentThreadId();
 #endif
     vk_flush_pending_writes();
@@ -1193,12 +1207,23 @@ static VkPresentModeKHR present_mode;
  * given. Each present's distance from the one before is collected and the status line reports the range and the worst
  * miss from 16.67 ms, so a log says whether the game's delivery is even before the driver or the panel is blamed. */
 static u64 pres_last, pres_n, pres_min, pres_max, pres_sum, pres_worst;
+#ifdef __PROSPERO__
+static void ps5_stage_present(u64 elapsed);
+#endif
 static void present_spacing(void) {
     LARGE_INTEGER t, f;
     QueryPerformanceCounter(&t);
     QueryPerformanceFrequency(&f);
     u64 at = (u64)t.QuadPart;
     if (pres_last) {
+#ifdef __PROSPERO__
+        /* QueryPerformanceCounter is CLOCK_MONOTONIC in nanoseconds on PS5. */
+        if (at > pres_last) {
+            ps5_present_interval(at - pres_last);
+            ps5_stage_present(at - pres_last);
+            overlay_present_interval(at - pres_last);
+        }
+#endif
         u64 t10u = (at - pres_last) * 100000 / (u64)f.QuadPart;   /* (10-microsecond units: 1667 = one 60 Hz frame) */
         if (t10u >= 500 && t10u <= 20000) {                        /* (5 to 200 ms: a running game, not a loading screen) */
             if (!pres_n || t10u < pres_min) pres_min = t10u;
@@ -1429,7 +1454,8 @@ static int vk_gated;   /* (the first present's shader loading done: what is made
 static void residents_retire(void);
 static void vk_present_(u64 guest, u32 width, u32 height);
 #ifdef __PROSPERO__
-static int ps5_incomplete_stage_frame(void);
+static int ps5_incomplete_stage_frame(int composite, u64 drawn);
+static u64 ps5_picture_id = 1, ps5_previous_draws;
 #endif
 static void trial_passed(void);
 enum { COMPOSE_NONE, COMPOSE_BACKGROUND, COMPOSE_GAME };
@@ -1474,13 +1500,16 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
     VkCommandBuffer c = outside();
     uint32_t index = 0;
     int hold = 0;
+    Surface *src = find_color(guest);
 #ifdef __PROSPERO__
-    hold = ps5_incomplete_stage_frame();
+    hold = ps5_incomplete_stage_frame(src && src->composite_id == ps5_picture_id,
+                                      vk_stat_drawn - ps5_previous_draws);
+    ps5_previous_draws = vk_stat_drawn;
+    ++ps5_picture_id;
 #endif
     VkResult ar = hold ? VK_NOT_READY : swapchain ? vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f->acquired, VK_NULL_HANDLE, &index) : VK_ERROR_OUT_OF_DATE_KHR;
     int showing = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR;
     if (ar == VK_SUBOPTIMAL_KHR || ar == VK_ERROR_OUT_OF_DATE_KHR) recreate = 1;
-    Surface *src = find_color(guest);
     Readback shot[4];
     int nshots = 0;
     char path[1024], window_path[1024] = "";
@@ -1573,8 +1602,9 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
             fprintf(stderr, "[vulkan] Presented a game render target (%ux%u) on the PS5 display (%ux%u)\n",
                     src->hw, src->hh, swap_w, swap_h);
         }
+        if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)
 #endif
-        present_spacing();
+            present_spacing();
         if (pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR) recreate = 1;
         else check(pr, "showing a frame");
         if ((pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) && !shown) {
@@ -2165,7 +2195,11 @@ static void flush_wait(void) {
     submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
     u64 t0 = rt_clock_ns();
     check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for results");
-    vk_ns_wait += rt_clock_ns() - t0;
+    u64 elapsed = rt_clock_ns() - t0;
+    vk_ns_wait += elapsed;
+#ifdef __PROSPERO__
+    ps5_command_fence_wait(elapsed);
+#endif
     vk_stat_flushes++;
 }
 
@@ -2256,6 +2290,15 @@ static void making_end(void) { if (making_at >= 0 && making_at < MAKING_SLOTS) I
 /* SSBU_VK_SKIP_PIPE: record sums (up to 8 hex digits) and program hashes (more), as the crash reports name them. */
 static u64 skip_pipes[64];
 static int nskip_pipes = -1;
+/* (0.6.3) vulkan_skip_auto.txt in the shader cache's folder: the pipelines (record sums; a compute program's hash) the
+ * graphics driver's own shader compiler crashed the game on, one a line, written by warm_crash_note when exactly one
+ * was being made at the time. Later starts leave them out as SSBU_VK_SKIP_PIPE does: a draw that needs one is skipped
+ * (an effect may not show) rather than the same crash at the same moment again - NVIDIA's nvgpucomp64.dll on Kirby's
+ * flaming hammer, pipeline 831aa03d, every time on one PC. Deleting the file tries them again; SSBU_VK_AUTO_SKIP=0
+ * neither reads nor writes it. */
+static const char *cache_dir(void);
+static char auto_skip_path[1100];
+static int auto_skip_off = -1;
 static volatile LONG64 vk_stat_skip_listed;
 static int pipe_skip_listed(u32 sum, u64 vs, u64 ps) {
     if (nskip_pipes < 0) {
@@ -2270,6 +2313,24 @@ static int pipe_skip_listed(u32 sum, u64 vs, u64 ps) {
             p = end;
         }
         if (n) fprintf(stderr, "[vulkan] SSBU_VK_SKIP_PIPE: %d pipelines or programs are not given to the driver (draws that need them are skipped)\n", n);
+        const char *off = getenv("SSBU_VK_AUTO_SKIP");
+        auto_skip_off = off && !strcmp(off, "0");
+        if (!auto_skip_off) {
+            snprintf(auto_skip_path, sizeof auto_skip_path, "%s/vulkan_skip_auto.txt", cache_dir());
+            FILE *f = fopen(auto_skip_path, "r");
+            int took = 0;
+            if (f) {
+                char ln[64];
+                while (n < 64 && fgets(ln, sizeof ln, f)) {
+                    unsigned long long v = strtoull(ln, NULL, 16);
+                    if (v) { skip_pipes[n++] = v; took++; }
+                }
+                fclose(f);
+            }
+            if (took)
+                fprintf(stderr, "[vulkan] skipping %d previously failed pipelines (draws that need them are skipped; "
+                                "delete %s to try them again, SSBU_VK_AUTO_SKIP=0 ignores it)\n", took, auto_skip_path);
+        }
         nskip_pipes = n;
     }
     for (int i = 0; i < nskip_pipes; i++)
@@ -2279,6 +2340,21 @@ static int pipe_skip_listed(u32 sum, u64 vs, u64 ps) {
             return 1;
         }
     return 0;
+}
+
+/* PS5 has no Windows driver crash callback. Only a specific invalid-shader
+ * result identifies bad input. Never blacklist a device loss, OOM or exit. */
+static void pipeline_result(VkResult result, u64 key) {
+#ifdef __PROSPERO__
+    if (result != VK_ERROR_INVALID_SHADER_NV || !key || auto_skip_off || !auto_skip_path[0]) return;
+    FILE *file = fopen(auto_skip_path, "a");
+    if (file) {
+        fprintf(file, "%016llx\n", (unsigned long long)key);
+        fclose(file);
+    }
+#else
+    (void)result; (void)key;
+#endif
 }
 
 static DWORD WINAPI maker_main(void *unused) {
@@ -2295,18 +2371,24 @@ static DWORD WINAPI maker_main(void *unused) {
     }
 }
 
-static void job_add(Job *j) {
+static void enqueue_job(Job *j, int urgent) {
     /* Thread creation can fail under memory pressure. Do not leave jobs queued forever. */
     if (!nmakers) { j->run(j); return; }
     j->next = NULL;
     InterlockedIncrement(&jobs_pending);
     AcquireSRWLockExclusive(&jobs_lock);
-    if (jobs_tail) jobs_tail->next = j;
-    else jobs_head = j;
-    jobs_tail = j;
+    if (urgent && jobs_head) {
+        j->next = jobs_head;
+        jobs_head = j;
+    } else {
+        if (jobs_tail) jobs_tail->next = j;
+        else jobs_head = j;
+        jobs_tail = j;
+    }
     ReleaseSRWLockExclusive(&jobs_lock);
     WakeConditionVariable(&jobs_cv);
 }
+static void job_add(Job *j) { enqueue_job(j, 0); }
 
 static void makers_start(void) {
     SYSTEM_INFO si;
@@ -2339,38 +2421,75 @@ static void wait_for(volatile LONG *state) {
 }
 #ifdef __PROSPERO__
 int game_fight_on(void);
-static u64 ps5_stage_deadline, ps5_stage_waits, ps5_stage_wait_ns;
+static u64 ps5_stage_deadline;
 static void ps5_save_stage_picks(void);
+/* The game thread publishes a deadline. Everything below describing the
+ * current picture belongs to the render thread, under the render lock. */
+static struct {
+    u64 epoch, longest_ns;
+    u32 shown, held, run, worst_run;
+    struct Ps5FpsWindow fps;
+    unsigned low_tenths;
+    u32 missing, partial, no_composite, recovered;
+} ps5_entry;
+
+static void ps5_stage_epoch(u64 until) {
+    if (ps5_entry.epoch == until) return;
+    memset(&ps5_entry, 0, sizeof ps5_entry);
+    ps5_entry.epoch = until;
+}
+
+static void ps5_stage_present(u64 elapsed) {
+    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+    if (!until) return;
+    ps5_stage_epoch(until);
+    ++ps5_entry.shown;
+    ps5_entry.run = 0;
+    if (elapsed > ps5_entry.longest_ns) ps5_entry.longest_ns = elapsed;
+    unsigned rate = ps5_fps_tenths(&ps5_entry.fps, elapsed);
+    if (rate && (!ps5_entry.low_tenths || rate < ps5_entry.low_tenths)) ps5_entry.low_tenths = rate;
+}
+
+/* The draw has no usable pipeline yet. Waiting at present cannot repair
+ * that recorded frame. Let the next game frame discover independent work
+ * while the existing compiler pool finishes this one. Match synchronization
+ * is handled by the game, independently of presentation. */
+static int ps5_stage_missing(void) {
+    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+    if (!until || game_fight_on() || rt_clock_ns() >= until) return 0;
+    ps5_stage_epoch(until);
+    ++ps5_entry.missing;
+    return 1;
+}
+
+static int ps5_incomplete_stage_frame(int composite, u64 drawn) {
+    u32 missing = ps5_entry.missing;
+    if (!missing) return 0;
+    ps5_entry.missing = 0;
+    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+    if (!until || until != ps5_entry.epoch || game_fight_on() ||
+        rt_clock_ns() >= until) return 0;
+    /* Only show a current full-screen color pass. After a missed refresh,
+     * prefer a moving scene with late effects to holding a run of pictures.
+     * Small workloads (such as a HUD alone) retain the original threshold. */
+    int complete = drawn >= (u64)missing * 15;
+    if (composite && (complete || (ps5_entry.run && drawn >= 64 && drawn >= (u64)missing * 3))) {
+        if (!complete) ++ps5_entry.recovered;
+        ++ps5_entry.partial;
+        return 0;
+    }
+    if (!composite) ++ps5_entry.no_composite;
+    ++ps5_entry.held;
+    if (++ps5_entry.run > ps5_entry.worst_run) ps5_entry.worst_run = ps5_entry.run;
+    return 1;
+}
 
 static void ps5_begin_stage_load(double seconds) {
     /* The same wall-clock budget covers the warm list and new, first-use graphics. */
     if (seconds > 30.0) seconds = 30.0;
     u64 until = seconds > 0 ? rt_clock_ns() + (u64)(seconds * 1e9) : 0;
     ps5_defer_shader_writes(until ? (unsigned)(seconds * 1000) : 0);
-    __atomic_store_n(&ps5_stage_waits, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&ps5_stage_wait_ns, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&ps5_stage_deadline, until, __ATOMIC_RELEASE);
-}
-
-static void ps5_wait_for_stage_graphics(volatile LONG *state, const char *kind, u64 key) {
-    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
-    if (!until || game_fight_on() || __atomic_load_n(state, __ATOMIC_ACQUIRE)) return;
-    u64 start = rt_clock_ns();
-    if (start >= until) return;
-    /* The compiler workers already own the job. A sleeping render thread lets
-     * them finish the draw before the incomplete stage reaches the screen. */
-    do {
-        Sleep(1);
-    } while (!__atomic_load_n(state, __ATOMIC_ACQUIRE) && !game_fight_on() && rt_clock_ns() < until &&
-             __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE) == until);
-    if (ps5_frame_profile_enabled() && __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE) == until) {
-        u64 elapsed = rt_clock_ns() - start;
-        __atomic_fetch_add(&ps5_stage_waits, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&ps5_stage_wait_ns, elapsed, __ATOMIC_RELAXED);
-        if (elapsed >= 50000000)
-            fprintf(stderr, "[ps5-perf] Shader wait: %s %016llx %.1f ms, state %ld\n",
-                    kind, (unsigned long long)key, elapsed / 1e6, (long)__atomic_load_n(state, __ATOMIC_ACQUIRE));
-    }
 }
 
 static void ps5_finish_stage_load(void) {
@@ -2378,12 +2497,15 @@ static void ps5_finish_stage_load(void) {
     if (!until || !__atomic_compare_exchange_n(&ps5_stage_deadline, &until, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     ps5_defer_shader_writes(0);
     ps5_save_stage_picks();
-    if (ps5_frame_profile_enabled()) {
-        u64 count = __atomic_exchange_n(&ps5_stage_waits, 0, __ATOMIC_RELAXED);
-        u64 ns = __atomic_exchange_n(&ps5_stage_wait_ns, 0, __ATOMIC_RELAXED);
-        fprintf(stderr, "[ps5-perf] Stage graphics: waited for %llu shaders or pipelines in %.1f ms before combat\n",
-                (unsigned long long)count, ns / 1e6);
-    }
+    ps5_stage_epoch(until);
+    fprintf(stderr, "[ps5-perf] Stage graphics: %u presented, %u held (longest run %u), "
+            "longest present gap %.1f ms, %u partial composites, %u recovered, %u missing composites\n",
+            ps5_entry.shown, ps5_entry.held, ps5_entry.worst_run, ps5_entry.longest_ns / 1e6,
+            ps5_entry.partial, ps5_entry.recovered, ps5_entry.no_composite);
+    if (ps5_entry.low_tenths)
+        fprintf(stderr, "[ps5-perf] Stage FPS low (rolling 1 s) %u.%u\n",
+                ps5_entry.low_tenths / 10, ps5_entry.low_tenths % 10);
+    ps5_stage_epoch(0);
 }
 #endif
 /* What each stage's constant buffer slot was given last in this frame, with a copy of the bytes (gpu_d3d11.c's
@@ -2651,7 +2773,16 @@ static int write_file(const char *path, const void *data, size_t size) {
  * which is what a pipeline is found by (PipeKey). glslang's programs only: vkd3d-shader's are not listed. */
 typedef struct WarmKey { u64 hash, table_hash; u32 vs_outputs, stage; } WarmKey;   /* (no padding: hashed and compared as bytes) */
 enum { WARM_LISTED, WARM_LOADING, WARM_READY, WARM_NONE, WARM_GAME };   /* (GAME: a draw makes it, and gives it: READY or NONE after) */
-typedef struct WarmShader { WarmKey k; u32 used; volatile LONG state; VkShaderModule module; VkPipeline compute; } WarmShader;
+typedef struct WarmShader {
+    WarmKey k;
+    u32 used;
+    volatile LONG state;
+    VkShaderModule module;
+    VkPipeline compute;
+#ifdef __PROSPERO__
+    const ShaderInfo *prepared;
+#endif
+} WarmShader;
 static WarmShader *warm_shaders;   /* by key, open addressing; not changed once the warm threads run (the states are) */
 static u32 warm_shader_slots;
 static u64 vk_stat_warm_taken;
@@ -2709,7 +2840,53 @@ static char *translation_load(VShader *s) {
     return hlsl;
 }
 
-#ifndef __PROSPERO__
+#ifdef __PROSPERO__
+/* read_file() and translation_load() are worker operations. A warm shader
+ * already has its driver objects, but previously needed another worker and
+ * a file read to get the resource bindings on the first draw/dispatch.
+ * Only share translation metadata that passed the normal cache validation.
+ * Programs with live jump tables still take the per-draw translation path. */
+enum { PS5_PREPARED_GRAPHICS = 1024, PS5_PREPARED_COMPUTE = 128 };
+static ShaderInfo ps5_prepared[PS5_PREPARED_GRAPHICS + PS5_PREPARED_COMPUTE];
+static volatile LONG ps5_prepared_count[2];
+static volatile LONG ps5_prepared_hits[2];
+
+static void ps5_prepare_bindings(WarmShader *w) {
+    int compute = w->k.stage == SHADER_COMPUTE;
+    int capacity = compute ? PS5_PREPARED_COMPUTE : PS5_PREPARED_GRAPHICS;
+    if (w->k.table_hash || __atomic_load_n(&ps5_prepared_count[compute], __ATOMIC_RELAXED) >= capacity) return;
+    VShader source = {0};
+    source.stage = w->k.stage;
+    source.vs_outputs = w->k.vs_outputs;
+    source.hash = w->k.hash;
+    char *text = translation_load(&source);
+    if (!text) return;
+    free(text);
+    LONG index = InterlockedIncrement(&ps5_prepared_count[compute]) - 1;
+    if (index >= capacity) return;
+    if (compute) index += PS5_PREPARED_GRAPHICS;
+    ps5_prepared[index] = source.info;
+    w->prepared = &ps5_prepared[index]; /* published by WARM_READY */
+}
+
+static int ps5_take_prepared(VShader *s) {
+    if (!s->glslang) return 0;
+    WarmShader *w = warm_find(&(WarmKey){s->hash, 0, s->vs_outputs, (u32)s->stage});
+    if (!w || __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != WARM_READY ||
+        !w->prepared || !w->module || w->prepared->ntables || w->prepared->stage != s->stage) return 0;
+    int compute = s->stage == SHADER_COMPUTE;
+    if (compute && !w->compute) return 0;
+    s->info = *w->prepared;
+    s->module = w->module;
+    s->compute = w->compute;
+    InterlockedExchange(&s->translated, 1);
+    InterlockedExchange(&s->state, 1);
+    InterlockedIncrement(&ps5_prepared_hits[compute]);
+    InterlockedIncrement64((volatile LONG64 *)&vk_stat_warm_taken);
+    InterlockedIncrement64((volatile LONG64 *)&vk_stat_shaders);
+    return 1;
+}
+#else
 typedef struct TranslationSaveJob {
     Job job;
     char path[1200];
@@ -2736,7 +2913,8 @@ static void translation_save(const VShader *s, const char *hlsl) {
 #ifdef __PROSPERO__
     char path[1200];
     translation_path(path, sizeof path, s);
-    ps5_cache_shader(path, &head, sizeof head, hlsl, bytes);
+    if (s->stage == SHADER_COMPUTE) ps5_cache_compute(path, &head, sizeof head, hlsl, bytes);
+    else ps5_cache_shader(path, &head, sizeof head, hlsl, bytes);
 #else
     TranslationSaveJob *save = malloc(sizeof *save + sizeof head + bytes);
     if (!save) return;
@@ -2770,7 +2948,8 @@ static int spirv_glslang(VShader *s, const char *hlsl, SpirvCode *spv) {
 #ifdef __PROSPERO__
     /* The module can be created immediately from memory. The optional disk
      * copy should never hold up a draw or reuse the worker doing that draw. */
-    ps5_cache_shader(path, NULL, 0, spv->code, spv->size);
+    if (s->stage == SHADER_COMPUTE) ps5_cache_compute(path, NULL, 0, spv->code, spv->size);
+    else ps5_cache_shader(path, NULL, 0, spv->code, spv->size);
 #else
     write_file(path, spv->code, spv->size);
 #endif
@@ -2800,8 +2979,10 @@ static void shader_make(VShader *s, const char *hlsl) {
         if (nskip_pipes && pipe_skip_listed(0, s->hash, 0)) made = 0;   /* (SSBU_VK_SKIP_PIPE) */
         else {
             making_begin(MAKING_COMPUTE, 0, s->hash, 0);   /* (for a crash report) */
-            made = vkCreateComputePipelines(device, pipeline_cache, 1, &cpi, NULL, &s->compute) == VK_SUCCESS;
+            VkResult result = vkCreateComputePipelines(device, pipeline_cache, 1, &cpi, NULL, &s->compute);
+            made = result == VK_SUCCESS;
             making_end();
+            if (!made) pipeline_result(result, s->hash);
             if (!made) fprintf(stderr, "[vulkan] %s: cannot make its pipeline\n", s->name);
         }
     }
@@ -2898,6 +3079,30 @@ static void shader_job(Job *j) {
         warm_list_compute(&(WarmKey){s->hash, s->table_hash, s->vs_outputs, SHADER_COMPUTE});
 }
 
+#ifdef __PROSPERO__
+/* The submitting thread needs the compute output for the current picture.
+ * Let it sleep while a worker handles this program ahead of speculative
+ * graphics work. Keep the existing first-use timeout and compute results. */
+static CONDITION_VARIABLE ps5_compute_ready = CONDITION_VARIABLE_INIT;
+static void ps5_compute_job(Job *j) {
+    shader_job(j);
+    AcquireSRWLockExclusive(&jobs_lock);
+    WakeAllConditionVariable(&ps5_compute_ready);
+    ReleaseSRWLockExclusive(&jobs_lock);
+}
+static void ps5_wait_compute(volatile LONG *state) {
+    u64 start = rt_clock_ns(), until = start + 250000000ull;
+    AcquireSRWLockExclusive(&jobs_lock);
+    while (!__atomic_load_n(state, __ATOMIC_ACQUIRE)) {
+        u64 now = rt_clock_ns();
+        if (now >= until) break;
+        DWORD ms = (DWORD)((until - now + 999999) / 1000000);
+        if (!SleepConditionVariableSRW(&ps5_compute_ready, &jobs_lock, ms, 0)) break;
+    }
+    ReleaseSRWLockExclusive(&jobs_lock);
+    ps5_command_compile_wait(rt_clock_ns() - start);
+}
+#endif
 static int make_log_left(void);
 static u64 vk_stat_play_shaders, vk_stat_play_shaders_listed;
 static double vk_play_shader_ms;
@@ -2969,6 +3174,9 @@ static VShader *find_shader_new(u64 g, int stage, u32 vs_outputs, const CbBindin
     u64 t_new = rt_clock_ns();
     int glslang = glslang_for(stage);   /* (its own dialect of the HLSL: gpu_shader.h) */
     s->glslang = glslang;
+#ifdef __PROSPERO__
+    if (ps5_take_prepared(s)) return s;
+#endif
     cache_dir();
     TranslationInput *in = calloc(1, sizeof *in);
     if (in) {
@@ -2993,6 +3201,12 @@ static VShader *find_shader_new(u64 g, int stage, u32 vs_outputs, const CbBindin
     if (!in) { InterlockedExchange(&s->state, 2); vk_stat_shader_failures++; return s; }
     s->input = in;
     s->job.run = shader_job;
+#ifdef __PROSPERO__
+    if (stage == SHADER_COMPUTE) {
+        s->job.run = ps5_compute_job;
+        enqueue_job(&s->job, 1);
+    } else
+#endif
     job_add(&s->job);
     u64 t_translated = t_new, t_wait_start = rt_clock_ns();
     int warm_state = -1;
@@ -3000,7 +3214,11 @@ static VShader *find_shader_new(u64 g, int stage, u32 vs_outputs, const CbBindin
     else if (stage == SHADER_COMPUTE) {
         /* (as before: a compute program is waited for up to 250 ms - a skipped launch leaves its outputs, skinned
          * vertices and learned stores, unwritten for a frame; draws are not waited for) */
+#ifdef __PROSPERO__
+        ps5_wait_compute(&s->state);
+#else
         for (u64 until = rt_clock_ns() + 250000000ull; !s->state && rt_clock_ns() < until;) SwitchToThread();
+#endif
     }
     if (vk_gated) {
         u64 t_done = rt_clock_ns();
@@ -3014,11 +3232,7 @@ static VShader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding
     return s;
 }
 static VShader *find_shader(u64 g, int stage, u32 vs_outputs, const CbBinding *stage_cb, int alpha_tested) {
-    VShader *s = find_shader_ex(g, stage, vs_outputs, stage_cb, alpha_tested, NULL, 0);
-#ifdef __PROSPERO__
-    if (s && !s->state) ps5_wait_for_stage_graphics(&s->state, stage == SHADER_VERTEX ? "vertex" : "pixel", s->hash);
-#endif
-    return s;
+    return find_shader_ex(g, stage, vs_outputs, stage_cb, alpha_tested, NULL, 0);
 }
 
 /* ---- textures ----------------------------------------------------------------------------------------- */
@@ -3453,6 +3667,13 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
             : d.dxgi == DXGI_FORMAT_BC3_UNORM_SRGB ? 0x48 : d.dxgi == DXGI_FORMAT_BC7_UNORM_SRGB ? 0x4E : 0;
     /* ASTC (Mii eyes, eyebrows, mouths): no format on a PC GPU, always decoded here, never punched */
     if (d.astc && !is3d && !want1d) nvn = (int)d.astc;
+#ifdef __PROSPERO__
+    u64 conversion_start = nvn ? rt_clock_ns() : 0;
+    if (nvn && !d.astc && !is3d && (d.width > 512 || d.height > 512) &&
+        d.width <= 1024 && d.height <= 1024 && d.bw == 4 && d.bh == 4 &&
+        d.bytes == (nvn == 0x46 ? 8 : 16) && !ps5_bc_needs_rgba(nvn, src, (size_t)size))
+        nvn = 0;
+#endif
     if (nvn && !is3d && (d.astc || (d.width <= 1024 && d.height <= 1024)) && (rgba = calloc(levels * layers, sizeof *rgba)) != NULL) {
         int ok = 1, punched = 0;
         for (u32 i = 0; i < levels * layers && ok; i++) {
@@ -3477,6 +3698,9 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
             vk_stat_cpu_decoded++;
         }
     }
+#ifdef __PROSPERO__
+    if (conversion_start) ps5_command_texture_time(rt_clock_ns() - conversion_start);
+#endif
     if (d.astc && !rgba) {   /* (the blocks are no RGBA8 image: nothing to show) */
         free(snapshot);
         t->image = VK_NULL_HANDLE;
@@ -3810,6 +4034,7 @@ static void pipe_make(Pipe *e) {
     making_begin(e->warm ? MAKING_WARM_PIPE : MAKING_PIPE, sum, e->wvs.hash, e->wps.hash);   /* (for a crash report) */
     VkResult r = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pci, NULL, &p);
     making_end();
+    if (r != VK_SUCCESS) pipeline_result(r, sum);
     InterlockedAdd64(&pipeline_ns, (LONG64)(rt_clock_ns() - t0));
     if (r != VK_SUCCESS) {
         static volatile LONG told;
@@ -3846,52 +4071,6 @@ static u64 vk_stat_warm_used;
 static int warm_list_on(void);
 #ifdef __PROSPERO__
 static void ps5_remember_pipe(const Pipe *e);
-/* At stage entry dozens of independent pipelines can be missing in one
- * frame. Let the compiler threads work together. The render lock protects
- * this list, and the pipeline table owns its entries for the process.
- * Submit the work, but leave the last complete picture on screen until
- * the game issues its next draw with the finished pipelines. */
-static Pipe *ps5_pending_pipes[512];
-static u32 ps5_pending_count;
-static int ps5_stage_queue(Pipe *e) {
-    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
-    if (!until || game_fight_on() || rt_clock_ns() >= until || net_match_now()) return 0;
-    for (u32 i=0; i<ps5_pending_count; ++i)
-        if (ps5_pending_pipes[i] == e) return 1;
-    if (ps5_pending_count == sizeof ps5_pending_pipes / sizeof *ps5_pending_pipes) return 0;
-    ps5_pending_pipes[ps5_pending_count++] = e;
-    return 1;
-}
-
-static int ps5_incomplete_stage_frame(void) {
-    u32 count = ps5_pending_count;
-    ps5_pending_count = 0;
-    if (!count) return 0;
-    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
-    u64 start = rt_clock_ns();
-    if (!until || start >= until || game_fight_on()) return 0;
-    u32 slow = 0;
-    /* All jobs have been queued already. One shared deadline, no new
-     * delay per job. Keep incidental pipelines out of the next warmup. */
-    for (u32 i=0; i<count; ++i) {
-        Pipe *e = ps5_pending_pipes[i];
-        if (!__atomic_load_n(&e->state, __ATOMIC_ACQUIRE)) {
-            if (e->listable) { ps5_remember_pipe(e); ++slow; }
-        }
-    }
-    for (u32 i=0; i<count; ++i) {
-        Pipe *e = ps5_pending_pipes[i];
-        while (!__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) &&
-               __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE) == until &&
-               !game_fight_on() && rt_clock_ns() < until) Sleep(1);
-    }
-    u64 elapsed = rt_clock_ns() - start;
-    __atomic_fetch_add(&ps5_stage_waits, count, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&ps5_stage_wait_ns, elapsed, __ATOMIC_RELAXED);
-    fprintf(stderr, "[ps5-perf] Stage batch %u pipelines, %u pending at present, %.1f ms\n",
-            count, slow, elapsed/1e6);
-    return 1;
-}
 #endif
 static VkPipeline get_pipeline(const PipeKey *k, const VShader *vs, const VShader *ps) {
     u32 h0 = desc_hash(k, sizeof *k) & (PIPE_SLOTS - 1), h = h0;
@@ -3926,17 +4105,18 @@ static VkPipeline get_pipeline(const PipeKey *k, const VShader *vs, const VShade
     else if (e->warm && !e->used) { e->used = 1; vk_stat_warm_used++; vk_first_uses++; }
     u64 t_wait = rt_clock_ns();
     int first_wait = e->state == 0 && (made || !e->waited);
-    if (e->state == 0) {
-        if (wait_makes()) wait_for(&e->state);
-#ifdef __PROSPERO__
-        else if (!ps5_stage_queue(e)) ps5_wait_for_stage_graphics(&e->state, "pipeline", h0);
-#endif
-    }
+    if (e->state == 0 && wait_makes()) wait_for(&e->state);
 #ifdef __PROSPERO__
     if ((made || first_wait) && e->listable && e->state == 1 && rt_clock_ns()-t_wait >= 20000000 &&
         __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE)) ps5_remember_pipe(e);
 #endif
     if (vk_gated && (made || first_wait)) make_note_pipe(e, made, (rt_clock_ns() - t_wait) / 1e6);
+#ifdef __PROSPERO__
+    if (!__atomic_load_n(&e->state, __ATOMIC_ACQUIRE)) {
+        if (ps5_stage_missing() && made && e->listable) ps5_remember_pipe(e);
+        return VK_NULL_HANDLE;
+    }
+#endif
     return e->state == 1 ? e->pipe : VK_NULL_HANDLE;
 }
 
@@ -4303,19 +4483,24 @@ static void ps5_prioritize_stage_picks(void) {
     if (!valid) {
         memset(&ps5_picks, 0, sizeof ps5_picks);
         ps5_picks.version = WARM_LIST_VERSION;
-        return;
     }
-    u32 *idx = malloc(PS5_STAGE_PICKS * sizeof *idx);
+    u32 *idx = malloc((PS5_STAGE_PICKS + PS5_PREPARED_COMPUTE) * sizeof *idx);
     if (!idx) return;
     /* warm_taken still deduplicates records shared with stage/fighter groups. */
     u32 n = 0;
+    /* The scene can wait up to 250 ms on a new compute pipeline. Prefer
+     * recently used compute records during menu time. warm_taken gives the
+     * regular group credit too, without changing its synchronization. */
+    for (u32 j = warm_nrecords; j && n < PS5_PREPARED_COMPUTE; --j)
+        if (warm_records[j-1].kind == 2) idx[n++] = j-1;
+    u32 compute = n;
     for (u32 k = 0; k < ps5_picks.n; ++k)
         for (u32 j = 0; j < warm_nrecords; ++j)
             if (warm_records[j].kind == 1 && warm_records[j].sum == ps5_picks.sums[k]) {
                 idx[n++] = j;
                 break;
             }
-    fprintf(stderr, "[ps5-perf] Prioritized %u previous slow stage pipelines\n", n);
+    fprintf(stderr, "[ps5-perf] Prioritized %u compute and %u previous slow stage pipelines\n", compute, n - compute);
     /* A match must never wait for an unrelated stage from this history. */
     u32 group = n ? warm_group_add(WG_MAYBE, UINT64_MAX, 0) : WG_COMMON;
     if (group == WG_COMMON) { free(idx); return; }
@@ -4895,8 +5080,10 @@ static void warm_load(WarmShader *w) {
             if (nskip_pipes && pipe_skip_listed(0, w->k.hash, 0)) made = 0;   /* (SSBU_VK_SKIP_PIPE) */
             else {
                 making_begin(MAKING_WARM_COMPUTE, 0, w->k.hash, 0);   /* (for a crash report) */
-                made = vkCreateComputePipelines(device, pipeline_cache, 1, &cpi, NULL, &w->compute) == VK_SUCCESS;
+                VkResult result = vkCreateComputePipelines(device, pipeline_cache, 1, &cpi, NULL, &w->compute);
+                made = result == VK_SUCCESS;
                 making_end();
+                if (!made) pipeline_result(result, w->k.hash);
             }
             if (!made) { vkDestroyShaderModule(device, module, NULL); w->compute = VK_NULL_HANDLE; }
         }
@@ -4904,6 +5091,10 @@ static void warm_load(WarmShader *w) {
     }
     free(code);
     if (made) InterlockedIncrement64(&vk_stat_warm_loaded);
+#ifdef __PROSPERO__
+    /* Do not add metadata reads to the boot or match synchronization wait. */
+    if (made && !warm_urgent && !game_fight_on()) ps5_prepare_bindings(w);
+#endif
     InterlockedExchange(&w->state, made ? WARM_READY : WARM_NONE);   /* (the module written before: a full barrier) */
 }
 
@@ -5843,7 +6034,11 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
 static void vk_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     u64 t0 = rt_clock_ns();
     vk_draw_(regs, cb, indexed);
-    InterlockedAdd64((volatile LONG64 *)&vk_ns_draw, (LONG64)(rt_clock_ns() - t0));
+    u64 elapsed = rt_clock_ns() - t0;
+    InterlockedAdd64((volatile LONG64 *)&vk_ns_draw, (LONG64)elapsed);
+#ifdef __PROSPERO__
+    ps5_command_draw_time(elapsed);
+#endif
 }
 static volatile DWORD draw_thread;   /* (the thread drawing: its run time in the status lines) */
 static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
@@ -5869,6 +6064,9 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
                   ? find_shader(ps_g, SHADER_PIXEL, vs->info.outputs, cb[STAGE_FRAGMENT], 1) : NULL;
     VShader *ps = pa_e && pa_e->state == 1 ? pa_e : ps_e && ps_e->state == 1 ? ps_e : NULL;
     if (!vs || vs->state != 1 || (ps_g && !ps) || topo < 0) {
+#ifdef __PROSPERO__
+        if (topo >= 0 && ((vs && !vs->state) || (ps_e && !ps_e->state))) ps5_stage_missing();
+#endif
         if (topo < 0) vk_stat_skip_topology++; else vk_stat_skip_shader++;
         leave();
         return;
@@ -6282,6 +6480,16 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
         }
         vkCmdDrawIndexed(c, regs[M_DRAW_INDEX_COUNT], 1, 0, vs->glslang ? 0 : (int32_t)regs[M_GLOBAL_BASE_VERTEX], 0);
     } else vkCmdDraw(c, regs[M_VERTEX_ARRAY_COUNT], 1, vs->glslang ? 0 : regs[M_VERTEX_ARRAY_START], 0);
+#ifdef __PROSPERO__
+    /* A clear, an old swap image or a small HUD draw is not a new scene.
+     * Match the exact image that receives the composited colour pass. */
+    if ((samples_surface & 1) && ps && ncolor && rts[0] && (key.blend[0][7] & 7) == 7 &&
+        !key.blend[0][0] && !scissor.offset.x && !scissor.offset.y &&
+        scissor.extent.width >= rts[0]->hw && scissor.extent.height >= rts[0]->hh &&
+        vx <= 0 && vy <= 0 && vx + vw >= rts[0]->hw && vy + vh >= rts[0]->hh &&
+        (indexed ? regs[M_DRAW_INDEX_COUNT] : regs[M_VERTEX_ARRAY_COUNT]) >= 3)
+        rts[0]->composite_id = ps5_picture_id;
+#endif
     if (gpu_time_ms > 0) {
         int n = snprintf(gpu_desc, GPU_DESC, "%s rendering %ux%u, %u colour (%d %ux%u) depth %d; blend %u/%u/%u depth test %u write %u;",
                          began ? "new" : "open", area_w, area_h, ncolor, ncolor && rts[0] ? (int)rts[0]->storage : -1,
@@ -6395,7 +6603,11 @@ static void vk_dispatch_(const u32 *regs, const u32 *q);
 static void vk_dispatch(const u32 *regs, const u32 *q) {
     u64 t0 = rt_clock_ns();
     vk_dispatch_(regs, q);
-    InterlockedAdd64((volatile LONG64 *)&vk_ns_dispatch, (LONG64)(rt_clock_ns() - t0));
+    u64 elapsed = rt_clock_ns() - t0;
+    InterlockedAdd64((volatile LONG64 *)&vk_ns_dispatch, (LONG64)elapsed);
+#ifdef __PROSPERO__
+    ps5_command_dispatch_time(elapsed);
+#endif
 }
 static void vk_dispatch_(const u32 *regs, const u32 *q) {
     enter();
@@ -7340,11 +7552,23 @@ static void pipeline_cache_tick(void) {
     u64 made = vk_stat_pipelines + (u64)vk_stat_warm_pipelines, now = rt_now_ns();   /* (the warm threads' too: a lost cache file made again) */
     int fight = game_fight_on();
 #ifdef __PROSPERO__
-    static int saw_fight;
+    static int saw_fight, holding_cache;
+    /* Set this before releasing the stage timer. A cache backlog can take
+     * hundreds of ms to store just as the first battle frames arrive. */
+    if (holding_cache != !!fight) {
+        holding_cache = !!fight;
+        ps5_hold_fight_cache(holding_cache);
+        fprintf(stderr, "[ps5-perf] Prepared shaders used through %s: %ld graphics, %ld compute\n",
+                fight ? "fight entry" : "fight exit",
+                (long)__atomic_load_n(&ps5_prepared_hits[0], __ATOMIC_RELAXED),
+                (long)__atomic_load_n(&ps5_prepared_hits[1], __ATOMIC_RELAXED));
+    }
     /* Once a cache exists, wait for results. Character and stage selection can
      * make new pipelines immediately before a match that needs the same drive. */
-    if (fight) {
+    u64 deadline = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+    if (deadline && (fight || rt_clock_ns() >= deadline))
         ps5_finish_stage_load();
+    if (fight) {
         saw_fight = 1;
         return;
     }

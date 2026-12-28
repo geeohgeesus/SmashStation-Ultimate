@@ -20,7 +20,11 @@ Usage:
   hdr_motion.py bake [--tree <dir>]                 (re)write mods/hdr-motion
   hdr_motion.py show <motion_list.bin> [names...]   print a list's motions (or the named ones)
 """
-import hashlib
+try:
+    import _opensmash_io as native
+except ImportError:
+    native = None
+    import hashlib
 import io
 import json
 import os
@@ -29,8 +33,9 @@ import struct
 import sys
 import zlib
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+HERE = os.path.dirname(os.path.abspath(globals().get("__file__") or "/app0/tools/hdr_motion.py"))
+if native is None:
+    sys.path.insert(0, HERE)
 
 FOLDER = "hdr-motion"          # (the mods folder written here)
 VERSION = 1                    # (bump when what bake writes changes: an older bake is done again)
@@ -299,14 +304,15 @@ def patches(mods_dir, names):
 
 
 def stamp(mods_dir, names):
-    h = hashlib.sha1(f"v{VERSION}".encode())
+    parts = [f"v{VERSION}".encode()]
     found, costumes = patches(mods_dir, names)
     for rel in sorted(found):
-        h.update(rel.encode() + b"\0")
+        parts.append(rel.encode() + b"\0")
         with open(found[rel], "rb") as f:
-            h.update(hashlib.sha1(f.read()).digest())
-        h.update(",".join(sorted(costumes.get(rel, ()))).encode())
-    return h.hexdigest()
+            parts.append(native.sha256(f.read()) if native else hashlib.sha1(f.read()).digest())
+        parts.append(",".join(sorted(costumes.get(rel, ()))).encode())
+    data = b"".join(parts)
+    return native.sha256(data).hex() if native else hashlib.sha1(data).hexdigest()
 
 
 def record_path(tree):

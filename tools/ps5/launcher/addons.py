@@ -2,6 +2,7 @@
 import os
 import struct
 import time
+from io import BytesIO
 
 from archive_program import package_tickets
 from game_card import secure_files
@@ -122,8 +123,8 @@ def apply_base_roster(save_root, archive):
     report(f"Base roster: all 74 save entries enabled ({len(added)} newly unlocked)")
 
 
-def package_addons(path, keys):
-    with reader(path) as stream:
+def package_addons(path, keys, payload=None):
+    with (reader(path) if payload is None else BytesIO(payload)) as stream:
         if path.lower().endswith(".xci"):
             entries = [(name, off, size) for name, (off, size) in secure_files(stream).items()]
         else:
@@ -157,24 +158,96 @@ def package_addons(path, keys):
                     yield record
 
 
-def refresh_addons(root, paths, keys, folder):
-    # A single backup package may contain both an update and add-on metadata.
-    packages = dict.fromkeys(p for p in paths if p.lower().endswith((".xci", ".nsp", ".nsz")))
-    dlc = os.path.join(root, "dlc")
+_PACKAGES = (".nsp", ".nsz")
+_SOURCES = _PACKAGES + (".xci", ".zip", ".7z")
+_MEMBER_LIMIT = 384 << 20  # Match the console's 7z reader.
+_SCAN_ERRORS = (OSError, ValueError, IndexError, struct.error, SystemExit)
+
+
+def _package_name(name):
+    parts = name.replace("\\", "/").split("/")
+    return (name.lower().endswith(_PACKAGES) and "__MACOSX" not in parts
+            and not parts[-1].startswith("._"))
+
+
+def _directory_error(error):
+    raise error  # An incomplete scan must never replace a working aoc.cfg.
+
+
+def _sources(root, paths):
+    # An update or game card can also contain add-on metadata.
+    packages = dict.fromkeys(p for p in paths if p.lower().endswith(_SOURCES))
+    for name in sorted(os.listdir(root)):
+        if name.lower() != "dlc":
+            continue
+        directory = os.path.join(root, name)
+        if os.path.islink(directory) or not os.path.isdir(directory):
+            continue
+        for current, dirs, files in os.walk(directory, onerror=_directory_error):
+            dirs[:] = sorted(d for d in dirs if d != "__MACOSX")
+            for filename in sorted(files):
+                if filename.startswith("._") or not filename.lower().endswith(_SOURCES):
+                    continue
+                path = os.path.join(current, filename)
+                if not os.path.islink(path):
+                    packages[path] = None
+    return packages
+
+
+def _archive_entries(path):
+    # Bind each member to its archive index. Names are labels, never paths to
+    # create on disk. Keep the archive open to reuse the cached solid block.
+    if path.lower().endswith(".7z"):
+        if native is None:
+            raise ValueError("The 7z reader requires the console launcher")
+        archive = native.mod_7z(path)
+        for index, name, size in native.mod_members(archive):
+            if _package_name(name):
+                yield name, size, lambda i=index: native.unpack_member(archive, i)
+        return
+
+    import zipfile
+    import zlib
     try:
-        for name in sorted(os.listdir(dlc)):
-            if name.lower().endswith((".nsp", ".nsz", ".xci")):
-                packages[os.path.join(dlc, name)] = None
-    except FileNotFoundError:
-        pass
-    records = {}
-    for path in packages:
+        with reader(path) as source, zipfile.ZipFile(source) as archive:
+            if len(archive.filelist) > 16000:
+                raise ValueError("Too many ZIP entries")
+            for item in archive.infolist():
+                if not item.is_dir() and _package_name(item.filename):
+                    yield item.filename, item.file_size, lambda entry=item: archive.read(entry)
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError) as error:
+        raise ValueError(f"Cannot read ZIP directory: {error}") from None
+
+
+def _scan_source(path, keys):
+    if not path.lower().endswith((".zip", ".7z")):
+        yield from package_addons(path, keys)
+        return
+    count = 0
+    for name, size, read in _archive_entries(path):
         try:
-            for record in package_addons(path, keys):
+            if size > _MEMBER_LIMIT:
+                raise ValueError("Extract this package into dlc/ (over 384 MiB)")
+            payload = read()
+            if len(payload) != size:
+                raise ValueError("Incomplete archive member")
+            yield from package_addons(name, keys, payload)
+            del payload
+            count += 1
+        except (Exception, SystemExit) as error:
+            raise ValueError(f"{name}: {error}") from None
+    report(f"DLC archive {os.path.basename(path)}: {count} packages checked")
+
+
+def refresh_addons(root, paths, keys, folder):
+    records = {}
+    for path in _sources(root, paths):
+        try:
+            for record in _scan_source(path, keys):
                 index, version = record[1:3]
                 if index not in records or records[index][2] < version:
                     records[index] = record
-        except (OSError, ValueError, IndexError, struct.error, SystemExit) as error:
+        except _SCAN_ERRORS as error:
             raise ValueError(f"DLC scan of {os.path.basename(path)}: {error}") from None
     output = os.path.join(folder, "aoc.cfg")
     prefix = b"# OpenSmash PS5 add-on content from the selected packages\n"

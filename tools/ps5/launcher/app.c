@@ -10,6 +10,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef SSU_PLAYER_DIR
+#define SSU_PLAYER_DIR "/data/opensmash/build/13.0.5/player"
+#endif
+
 int opensmash_cpu_check(void);
 PyObject *PyInit_pyexpat(void);
 PyObject *PyInit__opensmash_io(void);
@@ -48,6 +52,7 @@ const char *opensmash_check_startup(const char *path);
 #ifdef OPENSMASH_GAME_PLAYER
 #include "../../../runtime/ps5/roster.h"
 #include "../../../runtime/ps5/services.h"
+#include "../../../runtime/ps5/stock_image.h"
 int opensmash_player_main(int argc, char **argv);
 uint64_t rt_now_ns(void);
 static int time_resource_reads;
@@ -103,6 +108,9 @@ static int start_python(void) {
     cfg.hash_seed = 1;
     cfg.module_search_paths_set = 1;
     PyStatus status = PyConfig_SetString(&cfg, &cfg.program_name, L"/app0/eboot.bin");
+    /* Directory entries come from the console, independent of the C locale. */
+    if (!PyStatus_Exception(status)) status = PyConfig_SetString(&cfg, &cfg.filesystem_encoding, L"utf-8");
+    if (!PyStatus_Exception(status)) status = PyConfig_SetString(&cfg, &cfg.filesystem_errors, L"surrogateescape");
     wchar_t **roots[] = {&cfg.prefix, &cfg.exec_prefix, &cfg.base_prefix, &cfg.base_exec_prefix,
                          &cfg.stdlib_dir, &cfg.home};
     for (unsigned i = 0; i < sizeof(roots)/sizeof(*roots) && !PyStatus_Exception(status); ++i)
@@ -133,10 +141,13 @@ static void log_python_error(void) {
     }
     Py_XDECREF(trace);
     PyObject *s = PyObject_Str(e);
-    const char *message = s ? PyUnicode_AsUTF8(s) : NULL;
+    PyObject *encoded = s ? PyUnicode_AsEncodedString(s, "utf-8", "backslashreplace") : NULL;
+    const char *message = encoded ? PyBytes_AS_STRING(encoded) : NULL;
     opensmash_log("%s: %s", Py_TYPE(e)->tp_name, message ? message : "unknown error");
+    Py_XDECREF(encoded);
     Py_XDECREF(s);
     Py_DECREF(e);
+    PyErr_Clear();
 }
 
 #if defined(OPENSMASH_GAME_PLAYER) || defined(OPENSMASH_PRIVATE_STARTUP_CHECK)
@@ -205,22 +216,25 @@ static int unlock_game_roster(void *save, size_t size) {
     return added;
 }
 
-static int prepare_game_nro(const char *folder, const char *name, const char *id, uint64_t base,
-                            size_t image_size, const void *raw, size_t raw_size) {
-    opensmash_log("Preparing %s from the game archive (%zu bytes)", name, raw_size);
+static int prepare_mod_files(int finished) {
     PyGILState_STATE gil = PyGILState_Ensure();
-    PyObject *module = PyImport_ImportModule("player_files");
-    PyObject *data = module ? PyBytes_FromStringAndSize(raw, (Py_ssize_t)raw_size) : NULL;
-    PyObject *result = data ? PyObject_CallMethod(module, "prepare_nro", "sssKKO", folder, name, id,
-                                                  (unsigned long long)base, (unsigned long long)image_size, data) : NULL;
+    PyObject *module = PyImport_ImportModule("skyline_callbacks");
+    PyObject *result = module ? PyObject_CallMethod(module, finished ? "finish" : "begin", NULL) : NULL;
     int ok = result != NULL;
-    if (ok) opensmash_log("Prepared %s on PS5 from the game archive", name);
-    else log_python_error();
+    if (!ok) log_python_error();
     Py_XDECREF(result);
-    Py_XDECREF(data);
     Py_XDECREF(module);
     PyGILState_Release(gil);
     return ok;
+}
+
+static int prepare_game_nro(void *image, const char *name, const char *id, uint64_t base,
+                            size_t image_size, const void *raw, size_t raw_size) {
+    opensmash_log("Preparing %s from the game archive (%zu bytes)", name, raw_size);
+    const char *error = ssu_stock_image(image, image_size, raw, raw_size, id, base);
+    if (error) opensmash_log("Error preparing %s: %s", name, error);
+    else opensmash_log("Prepared %s on PS5 from the game archive", name);
+    return !error;
 }
 #endif
 static int read_player_files(void *source, uint64_t offset, void *dst, size_t size) {
@@ -286,10 +300,8 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
              * creates the game's swapchain on the same display. */
             close_screen();
             ps5_prepare_nro = prepare_game_nro;
+            ps5_mod_files = prepare_mod_files;
             ps5_unlock_roster = unlock_game_roster;
-#ifndef SSU_PLAYER_DIR
-#define SSU_PLAYER_DIR "/data/opensmash/build/13.0.5/player"
-#endif
             char *player_dir = SSU_PLAYER_DIR;
 #ifdef SSU_CONSOLE_BUILD
             extern int ssu_plugin_player(void);
@@ -334,8 +346,10 @@ void opensmash_build_progress(const char *message) {
         show_boot(BOOT_BUILD, message);
 }
 
-static void refresh(PyObject *setup, int pad) {
 #ifdef OPENSMASH_GAME_PLAYER
+/* The compiler can publish a new overlay for a stage or a fighter's CSK
+ * registrations. Capture the actual final selection once, before mounting. */
+static void prepare_services(int pad) {
     opensmash_services_pad(pad);
     int account_user = -1;
     sceUserServiceGetInitialUser(&account_user);
@@ -348,7 +362,10 @@ static void refresh(PyObject *setup, int pad) {
     Py_XDECREF(mode);
     Py_XDECREF(services);
     opensmash_log("Launch selection: %s", signed_in ? "online" : online_play ? "offline until sign-in" : "local");
+}
 #endif
+
+static void refresh(PyObject *setup, int pad) {
     PyObject *result = PyObject_CallMethod(setup, "inspect_inputs", "sO", "/app0", Py_False);
     const char *base, *update, *program;
     if (result && PyArg_ParseTuple(result, "sss", &base, &update, &program)) {
@@ -369,6 +386,15 @@ static void refresh(PyObject *setup, int pad) {
             action = "Local build interrupted. See launch.log";
         }
         if (ready) {
+        /* Release unreachable build objects before starting the renderer. */
+        PyGC_Collect();
+        struct ps5_heap_stats after_build = {0};
+        ps5_heap_stats(&after_build);
+        opensmash_log("After build: title heap %zu MiB in use, peak %zu MiB, libc fallbacks %llu",
+                      after_build.in_use_bytes >> 20, after_build.peak_bytes >> 20, after_build.libc_fallbacks);
+#endif
+#ifdef OPENSMASH_GAME_PLAYER
+        prepare_services(pad);
 #endif
         show_boot(BOOT_PLAY, "Starting the game");
         action = run_mounted_player(setup, &program);
@@ -412,18 +438,52 @@ static void refresh(PyObject *setup, int pad) {
     Py_XDECREF(result);
 }
 
+/* Some mounts expose /app0 read-only. Keep all streams in one folder. */
+static const char *open_log_folder(void) {
+    const char *folders[] = {
+        "/app0/SSU Log", "/data/homebrew/PPSA96505/SSU Log", "/data/SSU Log"
+    };
+    for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); ++i) {
+        char path[128];
+        const char *dir = folders[i];
+        mkdir(dir, 0755);
+        snprintf(path, sizeof path, "%s/launch.log", dir);
+        FILE *launch = fopen(path, "w");
+        if (!launch) continue;
+#ifdef OPENSMASH_GAME_PLAYER
+        snprintf(path, sizeof path, "%s/player.log", dir);
+        FILE *err = fopen(path, "w");
+        snprintf(path, sizeof path, "%s/player-stdout.log", dir);
+        FILE *out = err ? fopen(path, "w") : NULL;
+        if (!out) {
+            fprintf(launch, "Could not open player logs (errno %d). Trying next folder.\n", errno);
+            if (err) fclose(err);
+            fclose(launch);
+            continue;
+        }
+        __wrap___stderrp = err;
+        __wrap___stdoutp = out;
+#endif
+        logfile = launch;
+        return dir;
+    }
+    return NULL;
+}
+
+static void ensure_dlc_folder(void) {
+    /* Updates that only replace the executable can omit the packaged folder. */
+    if (mkdir("/app0/dlc", 0755) == 0 || errno == EEXIST) return;
+    if (mkdir("/data/homebrew/PPSA96505/dlc", 0755) == 0 || errno == EEXIST) return;
+    opensmash_log("Could not create dlc folder (errno %d). Scanning existing files.", errno);
+}
+
 int main(void) {
     mkdir("/data/opensmash", 0755);
-    logfile = fopen("/data/opensmash/launch.log", "w");
-    if (!logfile) logfile = fopen("/app0/launch.log", "w");
-    opensmash_log("OpenSmash PS5 startup");
+    const char *log_dir = open_log_folder();
+    if (!log_dir) return 1;
+    opensmash_log("SSU 1.0.5. Logs in %s", log_dir);
+    ensure_dlc_folder();
 #ifdef OPENSMASH_GAME_PLAYER
-    __wrap___stderrp = fopen("/data/opensmash/player.log", "w");
-    __wrap___stdoutp = fopen("/data/opensmash/player-stdout.log", "w");
-    if (!__wrap___stderrp || !__wrap___stdoutp) {
-        opensmash_log("Could not open player logs (errno %d)", errno);
-        return 1;
-    }
     /* Several game and renderer threads log through these streams. On PS5 an
      * unbuffered shader message can issue one disk write per character while
      * the renderer lock is held. The periodic status and fatal paths flush. */
@@ -442,15 +502,24 @@ int main(void) {
         }
         opensmash_log("Offline roster test using %s and a separate save", test_matches);
     }
+    /* SSU_PLAYER_DIR in Python changes to the linked module directory.
+     * Keep the menu and the relay on the same settings across both players. */
+    if (setenv("SSU_CONFIG_ROOT", SSU_PLAYER_DIR, 1)) {
+        opensmash_log("Could not set the shared configuration root (errno %d)", errno);
+        return 1;
+    }
     if (setenv("SSBU_DATA_ROOT", save_root, 1)) {
         opensmash_log("Could not set the save root to %s (errno %d)", save_root, errno);
         return 1;
     }
     if (access("/data/opensmash/roster-report.enabled", R_OK) == 0)
         setenv("SSBU_CSS_LOG", "1", 1);
-    if (access("/data/opensmash/input-trace.enabled", F_OK) == 0 &&
-        setenv("SSBU_LAT_TRACE", "/data/opensmash/input-trace.log", 1) != 0)
-        opensmash_log("Could not enable the input trace (errno %d)", errno);
+    if (access("/data/opensmash/input-trace.enabled", F_OK) == 0) {
+        char trace[128];
+        snprintf(trace, sizeof trace, "%s/input-trace.log", log_dir);
+        if (setenv("SSBU_LAT_TRACE", trace, 1) != 0)
+            opensmash_log("Could not enable the input trace (errno %d)", errno);
+    }
     if (chdir("/data/opensmash") != 0)
         opensmash_log("Cannot set the player working directory (errno %d)", errno);
 #endif

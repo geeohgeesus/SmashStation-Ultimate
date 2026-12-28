@@ -20,7 +20,11 @@
 #include <string.h>
 
 #include "hle_paramconfig.h"
+#include "csk_roster.h"
 #include "host.h"
+#ifdef __PROSPERO__
+#include "ps5/romfs.h"
+#endif
 
 u64 rt_wrap_symbol(const char *name, GuestFn *fn);   /* (host.c) */
 void fs_mount_sd(void);                              /* (hle_fs.c) */
@@ -708,7 +712,7 @@ static Agent agent_of(u64 object, int kind) {
 
 #ifdef __PROSPERO__
 #include "ps5/skyline_order.h"
-int rt_ssu_plugin_linked(const char *name);
+const char *rt_ssu_linked_name(unsigned index);
 
 #include "ps5/stage_routes.h"
 static SsuStageRoutes ssu_stages;
@@ -729,7 +733,7 @@ static void ssu_stage_requested(Cpu *c, u64 unused) {
 }
 
 static void ssu_install_stages(void) {
-    const char *set = ssu_local_set();
+    const char *set = ssu_gameplay_set();
     const char *ready = getenv("SSU_STAGE_GENERATION");
     if (!set || !ready || strcmp(set, ready)) return;
     char path[256];
@@ -738,6 +742,7 @@ static void ssu_install_stages(void) {
     int valid = file && ssu_stage_read(&ssu_stages, file, P(SsuStageRow, MAIN_BASE + SSU_STAGE_TABLE));
     if (file) fclose(file);
     if (!valid) {
+        if (!ssu_local_set()) rt_fatal("The advertised stage table could not be loaded");
         fprintf(stderr, "[stages] invalid stage table. No resources redirected.\n");
         return;
     }
@@ -822,7 +827,9 @@ static void ssu_push_value(Cpu *c) {
 }
 
 u64 ssu_mod_import(const char *module, const char *name, u64 original) {
-    if (ssu_skyline_active() || !ssu_rule_module(module)) return original;
+    /* The launcher selects the fallback only when the original plugin is absent.
+     * Unrelated plugins do not change the costume rule for this module. */
+    if (!ssu_rule_module(module)) return original;
     if (!strcmp(name, "_ZN3lib8L2CAgent15clear_lua_stackEv")) {
         ssu_clear_original = rt_lookup(original);
         return ssu_clear_original ? rt_native(ssu_clear_value, "SSU clear costume effect") : original;
@@ -1397,11 +1404,15 @@ static int arc_file(u64 hash, u8 **data, size_t *size) {
     snprintf(path, sizeof path, "%s/../skyline/arc/%010llx.in", rt_data_dir, (unsigned long long)hash);
     FILE *f = fopen(path, "rb");
     if (!f || arc_now_n == 64) { if (f) fclose(f); return 0; }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return 0; }
     long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (n < 0 || fseek(f, 0, SEEK_SET)) { fclose(f); return 0; }
     u8 *buf = malloc(n > 0 ? (size_t)n : 1);
-    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) n = 0;
+    if (!buf || (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n)) {
+        free(buf);
+        fclose(f);
+        return 0;
+    }
     fclose(f);
     arc_now[arc_now_n].hash = hash; arc_now[arc_now_n].data = buf; arc_now[arc_now_n++].size = n > 0 ? (size_t)n : 0;
     *data = buf; *size = n > 0 ? (size_t)n : 0;
@@ -1424,14 +1435,31 @@ static void run_file_callbacks(Cpu *c) {
     char path[1200];
     snprintf(path, sizeof path, "%s/../skyline/callbacks.txt", rt_data_dir);
     FILE *list = fopen(path, "w");
+    int complete = list != NULL;
     for (u32 i = 0; i < file_callback_n; i++) {
         u64 h = file_callbacks[i].hash;
-        if (list) fprintf(list, "%010llx %llx\n", (unsigned long long)h, (unsigned long long)file_callbacks[i].size);
+        if (list && fprintf(list, "%010llx %llx\n", (unsigned long long)h, (unsigned long long)file_callbacks[i].size) < 0)
+            complete = 0;
+    }
+    if (list && fclose(list)) complete = 0;
+#ifdef __PROSPERO__
+    if (!complete || !ps5_mod_files || !ps5_mod_files(0)) {
+        LOG("Could not prepare the registered file inputs. Check launch.log.");
+        return;
+    }
+#endif
+    for (u32 i = 0; i < file_callback_n; i++) {
+        u64 h = file_callbacks[i].hash;
         u8 *d; size_t n;
         if (!arc_file(h, &d, &n)) { LOG("file callback for %#llx: no skyline/arc/%010llx.in yet (the next apply writes it)", (unsigned long long)h, (unsigned long long)h); continue; }
         size_t room = file_callbacks[i].size > n ? file_callbacks[i].size : n;
         u64 buf = rt_callsym(c, "malloc", 1, (u64)room), out = rt_callsym(c, "malloc", 1, (u64)8);
-        if (!buf || !out) continue;
+        if (!buf || !out) {
+            if (buf) rt_callsym(c, "free", 1, buf);
+            if (out) rt_callsym(c, "free", 1, out);
+            complete = 0;
+            continue;
+        }
         memcpy(G2H(buf), d, n);
         *P(u64, out) = n;
         c->x[0] = h; c->x[1] = buf; c->x[2] = room; c->x[3] = out;
@@ -1440,18 +1468,29 @@ static void run_file_callbacks(Cpu *c) {
         size_t got = ok ? *P(u64, out) : 0;
         LOG("file callback for %#llx: %s (%zu -> %zu bytes)", (unsigned long long)h, ok ? "changed it" : "left it", n, got);
         snprintf(path, sizeof path, "%s/../skyline/arc/%010llx.out", rt_data_dir, (unsigned long long)h);
+        /* A later callback that declines the file must keep an earlier
+         * callback's output for this same hash. */
+#ifndef __PROSPERO__
         if (!ok) remove(path);
+#endif
         if (ok) {   /* (the next callback for this file, and the .out, get what this one made) */
             u8 *now = malloc(got ? got : 1);
-            memcpy(now, G2H(buf), got);
-            for (u32 k = 0; k < arc_now_n; k++) if (arc_now[k].hash == h) { free(arc_now[k].data); arc_now[k].data = now; arc_now[k].size = got; }
-            FILE *f = fopen(path, "wb");
-            if (f) { fwrite(now, 1, got, f); fclose(f); }
+            if (!now) complete = 0;
+            else {
+                memcpy(now, G2H(buf), got);
+                for (u32 k = 0; k < arc_now_n; k++) if (arc_now[k].hash == h) { free(arc_now[k].data); arc_now[k].data = now; arc_now[k].size = got; }
+                FILE *f = fopen(path, "wb");
+                if (!f || fwrite(now, 1, got, f) != got) complete = 0;
+                if (f && fclose(f)) complete = 0;
+            }
         }
         rt_callsym(c, "free", 1, buf);
         rt_callsym(c, "free", 1, out);
     }
-    if (list) fclose(list);
+#ifdef __PROSPERO__
+    if (complete) complete = ps5_mod_files(1);
+#endif
+    if (!complete) LOG("Incomplete plugin file callback pass");
 }
 HLE(arcrop_register_callback_with_path) {
     LOG("arcrop_register_callback_with_path for %#llx: NOT SUPPORTED yet, left out", (unsigned long long)c->x[0]);
@@ -1543,8 +1582,7 @@ static DWORD WINAPI probe_timer(void *unused) {   /* (SSBU_SKYLINE_PROBE with th
     ExitProcess(0);
 }
 static u64 csk_current;   /* (the ui_chara_id of the entry being written) */
-typedef struct { u64 ui_chara, base; int start; } Redirect;   /* (base: the fighter's own ui_chara, found when needed) */
-static Redirect redirects[64];
+static Redirect redirects[CSK_ROSTER_CAPACITY];
 static u32 redirect_n;
 static int csk_items;
 
@@ -1601,8 +1639,13 @@ static void json_map(FILE *f, int type, u64 map, int *first) {
         u32 tag = *P(u32, v);
         u64 val = tag == 0 ? v + FTYPE[vtype].payload : tag == 1 ? option_value(vtype, v + FTYPE[vtype].payload) : 0;
         if (!val) continue;
-        if (key == 0x11895f00fcull && redirect_n < 64 && csk_current)   /* (color_start_index: csk redirect) */
-            redirects[redirect_n++] = (Redirect){csk_current, 0, *P(u8, val)};
+        if (key == 0x11895f00fcull && csk_current) {   /* color_start_index */
+            u8 start = *P(u8, val);
+            int old = csk_set_costume(redirects, &redirect_n, csk_current, start);
+            if (old >= 0 && start && old != start)
+                LOG("roster update: character %#llx changed from c%02d to c%02d",
+                    (unsigned long long)csk_current, old, (int)start);
+        }
         fprintf(f, "%s\"%#llx\": [\"%s\", ", *first ? "" : ", ", (unsigned long long)key, FTYPE[vtype].prc);
         json_value(f, vtype, val);
         fputc(']', f);
@@ -1611,7 +1654,7 @@ static void json_map(FILE *f, int type, u64 map, int *first) {
 }
 
 /* An entry struct: id (u64), clone-from id (Option<u64>), then the fields, repr(C)-aligned. */
-static u64 csk_kinds[64][2];   /* (ui_chara, its fighter_kind hash) */
+static u64 csk_kinds[CSK_ROSTER_CAPACITY][2];   /* (ui_chara, its fighter_kind hash) */
 static u32 csk_kind_n;
 /* The plugin module that called (its return address), for csk.json: tools/mods.py keeps the entries
  * of turned-on mods' plugins only. */
@@ -1641,8 +1684,8 @@ static void json_entry(Cpu *c, const char *kind, const char *id_key, const Field
             if (tag <= 1) json_map(csk, fl->type, p, &first);
         } else {
             u64 val = tag == 0 ? p : tag == 1 ? option_value(fl->type, p) : 0;
-            if (val && csk_current && !strcmp(fl->name, "fighter_kind") && csk_kind_n < 64)
-                csk_kinds[csk_kind_n][0] = csk_current, csk_kinds[csk_kind_n++][1] = *P(u64, val) & 0xFFFFFFFFFFull;
+            if (val && csk_current && !strcmp(fl->name, "fighter_kind"))
+                csk_set_kind(csk_kinds, &csk_kind_n, csk_current, *P(u64, val), redirects, redirect_n);
             if (val) {
                 fprintf(csk, "%s\"%s\": [\"%s\", ", first ? "" : ", ", fl->name, FTYPE[fl->type].prc);
                 json_value(csk, fl->type, val);
@@ -1676,7 +1719,7 @@ static void csk_record_added(Cpu *c) {
                 if (b >= 8 && b <= 200) { start = b; break; }
             }
         }
-        if (!start || redirect_n >= 64) return;
+        if (!start || redirect_n >= CSK_ROSTER_CAPACITY) return;
         redirects[redirect_n++] = (Redirect){id, 0, start};
         LOG("redirect recorded: character %#llx uses costumes from c%02d", (unsigned long long)id, start);
         return;
@@ -1884,7 +1927,7 @@ static void load_prcxml_redirects(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return;
     char line[128];
-    while (fgets(line, sizeof line, f) && redirect_n < 64) {
+    while (fgets(line, sizeof line, f) && redirect_n < CSK_ROSTER_CAPACITY) {
         unsigned long long id;
         int start, known = 0;
         if (sscanf(line, "%llx %d", &id, &start) != 2 || start < 1 || start > 255) continue;
@@ -1959,7 +2002,7 @@ void skyline_load_plugins(Cpu *c) {
     if (!set) return;
     ssu_install_stages();
     const char *plugin_list[64];
-    int plugin_count = ssu_skyline_order(plugin_list, rt_ssu_plugin_linked);
+    int plugin_count = ssu_skyline_order(plugin_list, rt_ssu_linked_name);
     if (!plugin_count) {
         if (ssu_skyline_active() && !ssu_stage_only()) rt_fatal("Incomplete SSU plugin table");
         char list_path[256];
@@ -2061,8 +2104,7 @@ void skyline_load_plugins(Cpu *c) {
         /* Keep the verified module in the cached player, but let OpenSmash's
          * native CSK imports handle registration before the next overlay build.
          * Loading the guest module publishes its exports even without main,
-         * shadowing the native writers. Its ARC hooks depend on the desktop
-         * file callback pass, which isn't available on this launch path. */
+         * shadowing the native writers. Keep one CSK writer per launch. */
         if (!strcmp(name, CSK_NAME)) {
             LOG("PS5: using OpenSmash's native CSK character and layout registration");
             continue;

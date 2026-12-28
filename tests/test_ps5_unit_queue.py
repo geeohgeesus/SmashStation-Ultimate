@@ -91,6 +91,80 @@ def run(folder, compiler, units, workers=None, cpp=False, compact=True):
 
 
 class UnitQueueTests(unittest.TestCase):
+    def test_stock_cache_reuses_only_unchanged_units_in_both_player_variants(self):
+        import standalone
+        with tempfile.TemporaryDirectory() as root, patch.object(standalone, "ROOT", root):
+            stock = Path(root, "full/main")
+            stock.mkdir(parents=True)
+            original = sources(15)
+            run(str(stock), ParallelCompiler(), original)
+            before = {p.name: p.read_bytes() for p in stock.iterdir()}
+            changed = list(original)
+            for i in (0, 5, 9, 14):
+                changed[i] += " /* variant */"
+            for variant, compiler in [("skyline", ParallelCompiler()), ("stage-cache", SerialCompiler())]:
+                local = Path(root, "player", variant, "full/main")
+                local.mkdir(parents=True)
+                got = run(str(local), compiler, changed)
+                self.assertEqual(got, [(i, obj_for(s, False, True)) for i, s in enumerate(changed)])
+                self.assertEqual(len(compiler.compiled), 4)
+                self.assertEqual(len(list(local.glob("*.o"))), 4)
+                repeat = ParallelCompiler()
+                self.assertEqual(run(str(local), repeat, changed), got)
+                self.assertFalse(repeat.compiled)
+            self.assertEqual(before, {p.name: p.read_bytes() for p in stock.iterdir()})
+
+    def test_missing_or_bad_stock_objects_are_recompiled_in_the_variant(self):
+        import standalone
+        with tempfile.TemporaryDirectory() as root, patch.object(standalone, "ROOT", root):
+            stock = Path(root, "full/sdk")
+            local = Path(root, "player/skyline/full/sdk")
+            stock.mkdir(parents=True)
+            local.mkdir(parents=True)
+            inputs = sources(5)
+            expected = run(str(stock), SerialCompiler(), inputs)
+            (stock / "unit-0000.o").write_bytes(b"truncated")
+            (stock / "unit-0001.json").write_bytes(b"{")
+            (stock / "unit-0002.o").unlink()
+            info = stock / "unit-0003.json"
+            info.write_text(json.dumps(dict(json.loads(info.read_bytes()), abi="other")))
+            compiler = ParallelCompiler()
+            self.assertEqual(run(str(local), compiler, inputs), expected)
+            self.assertEqual(len(compiler.compiled), 4)
+            self.assertFalse((local / "unit-0004.o").exists())
+            self.assertEqual((stock / "unit-0000.o").read_bytes(), b"truncated")
+
+    def test_native_reader_scope_and_local_priority(self):
+        import launch_io
+        import standalone
+        root = "/test/console"
+        primary = root + "/player/skyline/full/subsdk0/"
+        stock = root + "/full/subsdk0/"
+        files = {stock + "unit-0001.o": b"stock", stock + "part-0002.json": b"part",
+                 stock + "unit-0002.o": b"other", primary + "unit-0002.o": b"local"}
+        def size(p):
+            if p.endswith("unit-0001.json"):
+                raise PermissionError(p)
+            if p not in files:
+                raise FileNotFoundError(p)
+            return len(files[p])
+        backend = SimpleNamespace(size=size, read=lambda p, a, b: files[p][a:a+b])
+        with patch.object(standalone, "ROOT", root), patch.object(launch_io, "native", backend):
+            with launch_io.reader(primary + "unit-0001.o") as f:
+                self.assertEqual(f.read(), b"stock")
+            with launch_io.reader(primary + "unit-0002.o") as f:
+                self.assertEqual(f.read(), b"local")
+            with launch_io.reader(primary + "part-0002.json") as f:
+                self.assertEqual(f.read(), b"part")
+            with self.assertRaises(PermissionError):
+                launch_io.reader(primary + "unit-0001.json")
+            for file in ("table.o", "main.o", "subsdk0.json", "plugin.o", "unit-01.o",
+                         "unit-0001.o.partial", "unit-abcd.o", "unit-0002.so"):
+                self.assertIsNone(launch_io._stock_cache_file(primary + file))
+            for directory in (root + "/full/subsdk0/", "/other" + primary, primary.replace("subsdk0", "unrelated"),
+                              primary.replace("skyline", "custom"), primary.replace("/full/", "/plugin/")):
+                self.assertIsNone(launch_io._stock_cache_file(directory + "unit-0001.o"))
+
     def test_wait_for_any_skips_slow_ticket_and_limits_large_sources(self):
         compiler = ParallelCompiler(workers=4)
         compiler.compiler_window = lambda: (6, True)
@@ -304,6 +378,32 @@ class FullProgramPipelineTests(unittest.TestCase):
         runner = full_tests.FullProgramTests("test_link_limited_groups_inputs")
         with patch.object(full_tests.full_program, "UNIT_BUDGET", 1), patch.object(full_tests.full_program, "LINK_BATCH", 16):
             return runner.build(folder, compiler, self.LAYOUT)
+
+    def test_part_and_unit_reuse_matches_a_clean_variant_link(self):
+        import standalone
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as clean, \
+                patch.object(standalone, "ROOT", root):
+            self.build(root, ParallelFull())
+            original = tree(Path(root, "full"))
+            changed = dict(self.LAYOUT, main=dict(self.LAYOUT["main"], calls={
+                0: [4, 0x10000], 184: [12], 420: [8], 896: [400]}))
+            local = os.path.join(root, "player", "skyline")
+            mixed, cold = ParallelFull(4), ParallelFull(4)
+            mixed.wait_compiled = lambda tickets: len(tickets) - 1
+            mixed.compiler_window = lambda: (6, True)
+            with patch.object(self, "LAYOUT", changed):
+                expected = self.build(clean, cold)
+                actual = self.build(local, mixed)
+                repeat = ParallelFull()
+                self.assertEqual(self.build(local, repeat), actual)
+            self.assertFalse(repeat.compiled or repeat.links or mixed.open)
+            self.assertEqual({k: Path(p).read_bytes() for k, p in expected.items()},
+                             {k: Path(p).read_bytes() for k, p in actual.items()})
+            self.assertGreater(mixed.next, 0)
+            self.assertLess(mixed.next, cold.next)
+            self.assertLess(len(mixed.links), len(cold.links))
+            self.assertEqual(original, tree(Path(root, "full")))
+            self.assertTrue(Path(local, "full/main/main.json").is_file())
 
     def test_reordered_program_preserves_link_and_cache(self):
         with tempfile.TemporaryDirectory() as serial, tempfile.TemporaryDirectory() as parallel:

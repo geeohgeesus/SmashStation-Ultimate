@@ -489,6 +489,15 @@ static void fight_ping(float w, float h) {
 static double history[HISTORY];   /* milliseconds per frame, newest at [head - 1] */
 static unsigned head, filled;
 
+#ifdef __PROSPERO__
+void overlay_present_interval(unsigned long long ns) {
+    if (!ns) return;
+    history[head] = ns / 1e6;
+    head = (head + 1) % HISTORY;
+    if (filled < HISTORY) ++filled;
+}
+#endif
+
 #ifndef __PROSPERO__
 static void draw(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x0, unsigned y0, unsigned w, unsigned h);
 void overlay_present(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x0, unsigned y0, unsigned w,
@@ -523,6 +532,7 @@ void overlay_present(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTa
  * quads as overlay_present, handed over instead of drawn. Returns the number of vertices (triangle list,
  * in the picture's pixels: x, y, atlas u, v, colour 0xAABBGGRR), 0 when nothing is to be drawn. */
 unsigned overlay_quads(unsigned w, unsigned h, int show, const char *detail, const OverlayVertex **verts) {
+#ifndef __PROSPERO__
     static LARGE_INTEGER freq, last;
     LARGE_INTEGER now;
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -533,6 +543,7 @@ unsigned overlay_quads(unsigned w, unsigned h, int show, const char *detail, con
         if (filled < HISTORY) filled++;
     }
     last = now;
+#endif
     int menu = menu_visible(), ping = !menu && badge_wanted(), fping = !menu && fight_ping_wanted(), msg = message[0] != 0;
     int tab = !menu && menu_tab_visible();   /* (the NEWS tab on the main menu: the badges stay) */
     *verts = (const OverlayVertex *)verts_out();

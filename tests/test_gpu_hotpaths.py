@@ -263,6 +263,15 @@ GfxBackend gfx_backend = {
     .display_output = mock_disp,
 };
 
+#ifdef TEST_PS5_COPIES
+#define __PROSPERO__ 1
+static int checked_lists;
+static int rt_checked_guest_buffer(void *local, const void *guest, size_t size, int compare, uint64_t *fault) {
+    ++checked_lists;
+    memcpy(local, guest, size);
+    return 0;
+}
+#endif
 #include "gpu.c"
 
 static u32 hdr(u32 mode, u32 sub, u32 method, u32 count) {
@@ -430,6 +439,22 @@ int main(void) {
     cmd_mem[1] = CLASS_DMA;
     gpu_submit(3, entries, 2);
     if (channels[3].sub[0] || !channels[3].sub[1] || channels[3].sub[1]->cls != CLASS_DMA) return 15;
+#ifdef TEST_PS5_COPIES
+    /* A previously copied packet must not survive a remap or a new submission. */
+    int prior = checked_lists;
+    memset(cmd_mem, 0, 8192);
+    cmd_mem[0] = hdr(0, 2, 0, 1);
+    cmd_mem[1] = CLASS_DMA;
+    u64 wide = gpfifo_entry(VA_CMD, 2048);
+    gpu_submit(4, &wide, 1);
+    cmd_mem[0] = hdr(0, 3, 0, 1);
+    cmd_mem[1] = CLASS_3D;
+    gpu_submit(4, &wide, 1);
+    if (checked_lists != prior+2 || !channels[4].sub[2] || channels[4].sub[2]->cls != CLASS_DMA ||
+        !channels[4].sub[3] || channels[4].sub[3]->cls != CLASS_3D) return 18;
+    cmd_mem[0] = hdr(0, 1, 0, 1);
+    cmd_mem[1] = CLASS_DMA;
+#endif
     gpu_release_channels();
     gpu_release_channels();
     if (channels[1].sub[0] || channels[3].sub[1]) return 16;
@@ -440,6 +465,7 @@ int main(void) {
 }
 """
         compile_and_run(src)
+        compile_and_run("#define TEST_PS5_COPIES 1\n" + src)
 
 
 if __name__ == '__main__':

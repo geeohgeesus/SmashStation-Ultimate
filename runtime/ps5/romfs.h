@@ -9,7 +9,10 @@ typedef int (*Ps5RomRead)(void *source, uint64_t offset, void *dst, size_t bytes
 int ps5_mount_romfs(void *source, uint64_t bytes, Ps5RomRead read);
 void ps5_unmount_romfs(void);
 
-/* Produce the data image for a compiled module when the game opens its NRO. */
-typedef int (*Ps5PrepareNro)(const char *folder, const char *name, const char *build_id,
+/* Fill the module's final data buffer synchronously. The input belongs to the
+ * game and remains read-only throughout the call. */
+typedef int (*Ps5PrepareNro)(void *image, const char *name, const char *build_id,
                              uint64_t base, size_t image_size, const void *raw, size_t raw_size);
 extern Ps5PrepareNro ps5_prepare_nro;
+/* Called synchronously while Skyline owns the registered file list. */
+extern int (*ps5_mod_files)(int finished);

@@ -581,6 +581,7 @@ static int mods_count = -1;
 #define PS5_MODS_NONE "/data/opensmash/marketplace/files/.ssu-no-mod"   /* (never a mod folder: not found) */
 #define PS5_MODS_LINE_MAX 127
 #define PS5_MODS_MAX 4096
+static char *ps5_mod_labels[PS5_MODS_MAX];
 static int ps5_mods_ok;   /* the list was read and every line was valid */
 
 static int ps5_mod_line_ok(const char *s, size_t n) {
@@ -593,6 +594,31 @@ static int ps5_mod_line_ok(const char *s, size_t n) {
     if (d != 32 || i >= n || s[i++] != '/') return 0;                    /* <32 lowercase hex> '/' */
     for (d = 0; i < n && s[i] >= '0' && s[i] <= '9'; i++) d++;          /* <3+ digits> */
     return d >= 3 && i == n;
+}
+
+/* A plugin may open sd:/ultimate/mods/hdr/... by name. Labels have no
+ * authority over the host paths, which only ever come from mods.txt. */
+static void ps5_read_mod_labels(void) {
+    char path[1024], line[PS5_MODS_LINE_MAX + 260];
+    snprintf(path, sizeof path, "%s/../skyline/mod_labels.txt", rt_data_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    int at = 0;
+    while (at < mods_count && fgets(line, sizeof line, f)) {
+        char *tab = strchr(line, '\t'), *nl = strchr(line, '\n');
+        if (!tab || !nl || tab >= nl) break;
+        *tab++ = 0;
+        *nl = 0;
+        if (!*tab || nl - tab > 255 || strpbrk(tab, "\\/:\r\t") ||
+            !strcmp(tab, ".") || !strcmp(tab, "..")) continue;
+        while (at < mods_count && strcmp(mods_list[at], line)) at++;
+        if (at == mods_count) break;
+        size_t n = (size_t)(nl - tab) + 1;
+        ps5_mod_labels[at] = malloc(n);
+        if (ps5_mod_labels[at]) memcpy(ps5_mod_labels[at], tab, n);
+        at++;
+    }
+    fclose(f);
 }
 
 static void ps5_load_mods_list(void) {
@@ -639,6 +665,7 @@ done:
         fprintf(stderr, "[fs] PS5 plugin test: no valid skyline/mods.txt, no mods shown at mods: or sd:/ultimate/mods\n");
     } else
         fprintf(stderr, "[fs] PS5 plugin test: %d enabled mod folder(s) from the marketplace library, read-only\n", mods_count);
+    if (ok) ps5_read_mod_labels();
     ps5_mods_ok = ok;
 }
 
@@ -700,7 +727,11 @@ static void load_mods_list(void) {
 
 /* sd:/ultimate/mods as ARCropolis sees it: the turned-on mods only (dump/skyline/mods.txt), each data
  * root a folder of its own - a pack's "Pack/(Moveset) X" is "Pack - (Moveset) X" there. */
-static void mod_folder_name(char *out, size_t n, const char *root) {
+static void mod_folder_name(char *out, size_t n, int i) {
+    const char *root = mods_list[i];
+#ifdef __PROSPERO__
+    if (ps5_mod_labels[i]) { snprintf(out, n, "%s", ps5_mod_labels[i]); return; }
+#endif
     if (*root == '.') { snprintf(out, n, "WindowSmash %s", root + 1); return; }   /* (mods/.characters: tools/mods.py; a dot would hide it) */
     snprintf(out, n, "%s", root);
     for (char *p = out; *p; p++) if (*p == '/') { memmove(p + 3, p + 1, strlen(p + 1) + 1); memcpy(p, " - ", 3); p += 2; }
@@ -709,7 +740,7 @@ static const char *mod_root_named(const char *name, size_t len) {
     char flat[4200];
     load_mods_list();
     for (int i = 0; i < mods_count; i++) {
-        mod_folder_name(flat, sizeof flat, mods_list[i]);
+        mod_folder_name(flat, sizeof flat, i);
         if (strlen(flat) == len && !_strnicmp(flat, name, len)) return mods_list[i];
     }
     return NULL;
@@ -2183,7 +2214,7 @@ HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {   /* (handle*, path,
         load_mods_list();   /* (the turned-on mods only) */
         char flat[4200];
         for (int i = 0; i < mods_count && (mode & LIST_DIRS) && !h.list_failed; i++) {
-            mod_folder_name(flat, sizeof flat, mods_list[i]);
+            mod_folder_name(flat, sizeof flat, i);
             listing_add(&h, flat, strlen(flat), DIR_ENTRY, 0);
         }
     } else if (!strcmp(m->name, "mods")) {

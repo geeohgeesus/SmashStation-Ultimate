@@ -35,6 +35,14 @@ typedef int SOCKET;
 #include "host.h"
 #include "net.h"
 #include "settings.h"
+#if defined(__PROSPERO__) || defined(OPENSMASH_PS5_STARTUP)
+#include "config_folder.h"
+/* The console does not guarantee a writable process working directory. */
+#undef NET_REGION_FILE
+#undef NET_REGION_AUTO_FILE
+#define NET_REGION_FILE config_path(CONFIG_REGION)
+#define NET_REGION_AUTO_FILE config_path(CONFIG_REGION_AUTO)
+#endif
 
 const NetRegion NET_REGIONS[NET_REGION_COUNT] = {NET_REGION_TABLE};
 

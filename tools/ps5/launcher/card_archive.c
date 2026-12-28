@@ -1,6 +1,7 @@
 /* Read one game-card member without allocating or writing an entire 7z block. */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <errno.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -97,7 +98,7 @@ typedef struct {
     UInt32 cached;
     Byte *block;
     size_t block_size;
-    Byte read_buffer[65536];
+    Byte read_buffer[CHUNK];
 } ModArchive;
 
 static void close_mod(ModArchive *mod) {
@@ -110,15 +111,17 @@ static const char mod_capsule[] = "opensmash.mod_archive";
 static void drop_mod(PyObject *obj) { close_mod(PyCapsule_GetPointer(obj, mod_capsule)); }
 
 PyObject *smash_mod_7z(PyObject *self, PyObject *args) {
-    const char *path;
-    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+    PyObject *path;
+    if (!PyArg_ParseTuple(args, "O&", PyUnicode_FSConverter, &path)) return NULL;
     ModArchive *m = calloc(1, sizeof(*m));
-    if (!m) return PyErr_NoMemory();
+    if (!m) { Py_DECREF(path); return PyErr_NoMemory(); }
     m->budget = (Budget){{budget_alloc, budget_free}, 512u << 20};
     m->file.api.Read = file_read;
     m->file.api.Seek = file_seek;
-    m->file.fp = fopen(path, "rb");
-    if (!m->file.fp) { free(m); return PyErr_SetFromErrno(PyExc_OSError); }
+    m->file.fp = fopen(PyBytes_AS_STRING(path), "rb");
+    int open_error = errno;
+    Py_DECREF(path);
+    if (!m->file.fp) { free(m); errno = open_error; return PyErr_SetFromErrno(PyExc_OSError); }
     m->cached = UINT32_MAX;
     LookToRead2_CreateVTable(&m->input, False);
     m->input.realStream = &m->file.api;
@@ -129,7 +132,7 @@ PyObject *smash_mod_7z(PyObject *self, PyObject *args) {
     SzArEx_Init(&m->archive);
     SRes rc = SzArEx_Open(&m->archive, &m->input.vt, &m->budget.api, &m->budget.api);
     if (rc != SZ_OK || m->archive.NumFiles > 16000) {
-        close_mod(m); return PyErr_Format(PyExc_ValueError, "Unsupported 7z mod archive");
+        close_mod(m); return PyErr_Format(PyExc_ValueError, "Unsupported 7z archive");
     }
     PyObject *capsule = PyCapsule_New(m, mod_capsule, drop_mod);
     if (!capsule) close_mod(m);
@@ -157,8 +160,8 @@ PyObject *smash_mod_members(PyObject *self, PyObject *obj) {
 }
 
 PyObject *smash_unpack_member(PyObject *self, PyObject *args) {
-    PyObject *obj; unsigned index; const char *dest;
-    if (!PyArg_ParseTuple(args, "OIs", &obj, &index, &dest)) return NULL;
+    PyObject *obj; unsigned index; const char *dest = NULL;
+    if (!PyArg_ParseTuple(args, "OI|s", &obj, &index, &dest)) return NULL;
     ModArchive *m = PyCapsule_GetPointer(obj, mod_capsule);
     if (!m) return NULL;
     if (index >= m->archive.NumFiles || SzArEx_IsDir(&m->archive,index) || SzArEx_GetFileSize(&m->archive,index) > (384u << 20))
@@ -167,6 +170,10 @@ PyObject *smash_unpack_member(PyObject *self, PyObject *args) {
     SRes rc = SzArEx_Extract(&m->archive, &m->input.vt, index, &m->cached, &m->block, &m->block_size,
                               &offset, &size, &m->budget.api, &m->budget.api);
     if (rc != SZ_OK) return PyErr_Format(PyExc_ValueError, "7z extraction failed (%d)", (int)rc);
+    /* DLC inspection only needs this entry until the next one is read.
+     * Copy out of the shared solid block without writing an archive path. */
+    if (!dest)
+        return PyBytes_FromStringAndSize(size ? (const char *)m->block + offset : "", (Py_ssize_t)size);
     FILE *out = fopen(dest, "wb");
     if (!out) return PyErr_SetFromErrno(PyExc_OSError);
     int ok = !size || fwrite(m->block + offset, 1, size, out) == size;

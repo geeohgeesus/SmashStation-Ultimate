@@ -9,10 +9,20 @@
 #include "../linux/posix_init.inc"
 #endif
 
+/* Conditions have a stable address and a single owner until the native wait
+ * returns. Reuse them under wait_lock instead of allocating and destroying a
+ * kernel condition on every queue handoff. Overflow still gets its own slot. */
+typedef struct WaitSlot {
+    struct WaitSlot *next;
+    pthread_cond_t changed;
+} WaitSlot;
+static WaitSlot slots[64], *available;
+static unsigned used_slots;
+
 typedef struct Waiter {
     struct Waiter *next;
     CONDITION_VARIABLE *cv;
-    pthread_cond_t changed;
+    WaitSlot *slot;
     int signalled;
 } Waiter;
 
@@ -41,7 +51,7 @@ static void wake(CONDITION_VARIABLE *cv, int all) {
     for (Waiter *w = waiting; w; w = w->next) {
         if (w->cv != cv || w->signalled) continue;
         w->signalled = 1;
-        pthread_cond_signal(&w->changed);
+        pthread_cond_signal(&w->slot->changed);
         if (!all) break;
     }
     pthread_mutex_unlock(&wait_lock);
@@ -60,22 +70,38 @@ static BOOL sleep_on(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, SRWLOCK *srw,
         end.tv_nsec += (long)(ms % 1000) * 1000000;
         if (end.tv_nsec >= 1000000000) { end.tv_nsec -= 1000000000; end.tv_sec++; }
     }
-    if (pthread_cond_init(&waiter.changed, wait_attr)) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    WaitSlot overflow;
     pthread_mutex_lock(&wait_lock);
+    if (available) {
+        waiter.slot = available;
+        available = available->next;
+    } else {
+        waiter.slot = used_slots < sizeof slots / sizeof *slots ? &slots[used_slots] : &overflow;
+        if (pthread_cond_init(&waiter.slot->changed, wait_attr)) {
+            pthread_mutex_unlock(&wait_lock);
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (waiter.slot != &overflow) ++used_slots;
+    }
     waiter.next = waiting;
     waiting = &waiter;
     if (cs) LeaveCriticalSection(cs);
     else pthread_rwlock_unlock(&srw->l);
     int rc = 0;
     while (!waiter.signalled && !rc) {
-        rc = ms == INFINITE ? pthread_cond_wait(&waiter.changed, &wait_lock)
-                            : pthread_cond_timedwait(&waiter.changed, &wait_lock, &end);
+        rc = ms == INFINITE ? pthread_cond_wait(&waiter.slot->changed, &wait_lock)
+                            : pthread_cond_timedwait(&waiter.slot->changed, &wait_lock, &end);
     }
     Waiter **link = &waiting;
     while (*link != &waiter) link = &(*link)->next;
     *link = waiter.next;
+    if (waiter.slot != &overflow) {
+        waiter.slot->next = available;
+        available = waiter.slot;
+    }
     pthread_mutex_unlock(&wait_lock);
-    pthread_cond_destroy(&waiter.changed);
+    if (waiter.slot == &overflow) pthread_cond_destroy(&overflow.changed);
     if (cs) EnterCriticalSection(cs);
     else if (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) AcquireSRWLockShared(srw);
     else AcquireSRWLockExclusive(srw);

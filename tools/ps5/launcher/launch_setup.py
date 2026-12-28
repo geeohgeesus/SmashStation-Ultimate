@@ -111,9 +111,17 @@ def selected_update(selected):
     return matches[0] if len(matches) == 1 else None
 
 
+def _scan_optional_dlc(root, paths, keys, folder):
+    from addons import refresh_addons
+    try:
+        refresh_addons(root, paths, keys, folder)
+    except (ValueError, OSError) as error:
+        report(f"DLC scan interrupted. Keeping the previous list. {error}")
+
+
 @contextmanager
 def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
-    from addons import apply_base_roster, refresh_addons
+    from addons import apply_base_roster
     from archive_program import UpdateExeFS, personal_keys
     from game_assets import open_updated_image, resource_info
     from game_card import card_filesystem, open_card
@@ -126,10 +134,7 @@ def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
     # Building an overlay opens another reader while the player is running.
     # That reader must never rewrite the live add-on list or roster.
     if with_mods:
-        try:
-            refresh_addons(root, paths, keys, os.environ.get("SSU_PLAYER_DIR", "/data/opensmash/build/13.0.5/player"))
-        except (ValueError, OSError) as error:
-            report(f"DLC scan interrupted; keeping the previous list: {error}")
+        _scan_optional_dlc(root, paths, keys, os.environ.get("SSU_PLAYER_DIR", "/data/opensmash/build/13.0.5/player"))
     with reader(path) as update, open_card(paths) as card:
         if card is None:
             raise ValueError("Place the extracted .xci beside the app")
@@ -160,7 +165,6 @@ def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
 
 
 def build_from_backup(base_status, update_status, root="/app0", folder="/data/opensmash/build/13.0.5", *, full=False):
-    from addons import refresh_addons
     from archive_program import UpdateExeFS, personal_keys
     from build_identity import COMPILER_ABI, FIGHTER_ABI, PLAYER_ABI
     from fighter_build import build_stock, selected_modules
@@ -185,7 +189,7 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
                 return "Personal keys needed", "Place your prod.keys beside eboot.bin, then press X"
             raise
         native.progress("Checking supplied DLC for the player")
-        refresh_addons(root, selected, keys, os.path.join(folder, "player"))
+        _scan_optional_dlc(root, selected, keys, os.path.join(folder, "player"))
         if full:
             import standalone
             if standalone.build(archive, root, selected, keys, native, folder):
@@ -219,6 +223,8 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
 
 def console_player(base, update):
     import standalone
+    # Only prepare online services after the linked player and mod set agree.
+    os.environ["OPENSMASH_SESSION_MODE"] = "local"
     os.environ.pop("SSU_PLUGIN_RECOVERY", None)
     os.environ.pop("SSU_SKYLINE_GENERATION", None)
     os.environ["SSU_PLAYER_DIR"] = os.path.join(standalone.ROOT, "player")
