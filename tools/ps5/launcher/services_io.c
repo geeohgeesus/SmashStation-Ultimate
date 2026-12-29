@@ -96,10 +96,10 @@ static void mod_text(char *out, size_t size, const char *in) {
 
 PyObject *smash_mod_view(PyObject *self, PyObject *args) {
     Ps5ServiceView v = {0};
-    PyObject *cards, *rows;
+    PyObject *cards, *rows, *warnings = NULL;
     const char *query, *hint;
-    if (!PyArg_ParseTuple(args, "isiiiO!O!s", &v.kind, &query, &v.page, &v.pages, &v.index,
-                          &PyList_Type, &cards, &PyList_Type, &rows, &hint)) return NULL;
+    if (!PyArg_ParseTuple(args, "isiiiO!O!s|O!", &v.kind, &query, &v.page, &v.pages, &v.index,
+                          &PyList_Type, &cards, &PyList_Type, &rows, &hint, &PyList_Type, &warnings)) return NULL;
     if (v.kind < MOD_CATALOG || v.kind > MOD_ABOUT || PyList_GET_SIZE(cards) > MOD_CARDS ||
         PyList_GET_SIZE(rows) > PS5_SERVICE_ROWS)
         return PyErr_Format(PyExc_ValueError, "Invalid mod page");
@@ -107,6 +107,18 @@ PyObject *smash_mod_view(PyObject *self, PyObject *args) {
     mod_text(v.hint, sizeof v.hint, hint);
     v.card_count = (int)PyList_GET_SIZE(cards);
     v.count = (int)PyList_GET_SIZE(rows);
+    if (warnings) {
+        int grid = v.kind == MOD_CATALOG || v.kind == MOD_LIBRARY;
+        int count = grid ? v.card_count : v.count;
+        if (count > MOD_CARDS || count != PyList_GET_SIZE(warnings) ||
+            (!grid && v.kind != MOD_FILES && v.kind != MOD_CONFIRM && v.kind != MOD_MANAGE))
+            return PyErr_Format(PyExc_ValueError, "Invalid mod warning list");
+        for (int j = 0; j < count; ++j) {
+            const char *note = PyUnicode_AsUTF8(PyList_GET_ITEM(warnings, j));
+            if (!note) return NULL;
+            mod_text(v.rows[PS5_WARNING_ROW(j)], sizeof v.rows[0], note);
+        }
+    }
     for (int j=0; j<v.card_count; ++j) {
         const char *name, *author, *category;
         Ps5ModCard *c = &v.cards[j];
@@ -117,7 +129,16 @@ PyObject *smash_mod_view(PyObject *self, PyObject *args) {
         mod_text(c->category, sizeof c->category, category);
     }
     for (int j=0; j<v.count; ++j) {
-        const char *line = PyUnicode_AsUTF8(PyList_GET_ITEM(rows,j));
+        PyObject *row = PyList_GET_ITEM(rows,j);
+        const char *line;
+        if (v.kind == MOD_FILES && j < 5 && PyTuple_Check(row)) {
+            const char *label, *action;
+            if (!PyArg_ParseTuple(row, "sss", &line, &label, &action)) return NULL;
+            mod_text(v.downloads[j].label, sizeof v.downloads[j].label, label);
+            mod_text(v.downloads[j].action, sizeof v.downloads[j].action, action);
+        } else {
+            line = PyUnicode_AsUTF8(row);
+        }
         if (!line) return NULL;
         mod_text(v.rows[j], sizeof v.rows[j], line);
     }

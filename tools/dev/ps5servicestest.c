@@ -65,6 +65,9 @@ static int cancel_serve(void) {
     assert(ps5_mod_choose(&files)==PS5_LIBRARY);
     Ps5ServiceView about = {.kind=MOD_ABOUT,.count=2,.page=1,.pages=2};
     assert(ps5_mod_choose(&about)==PS5_NEXT);
+    strcpy(files.rows[PS5_WARNING_ROW(1)], "Not compatible with this mode");
+    assert(ps5_mod_choose(&files)==PS5_SEARCH);
+    assert(files.index==1);
     assert(ps5_mod_download_cancel_state()==0);
     mark(13); wait_step(14);
     /* A finished download is no longer cancellable, and the next one starts fresh. */
@@ -278,6 +281,10 @@ int main(void) {
     tap(PS5_LIBRARY);
     wait_for(MOD_ABOUT);
     tap(PS5_NEXT);
+    wait_for(MOD_FILES);
+    tap(PS5_SEARCH); /* the clean file ignores Triangle */
+    tap(PS5_DOWN);
+    tap(PS5_SEARCH);
     wait_step(13);
     mark(14);
     wait_step(15);

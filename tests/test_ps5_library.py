@@ -140,7 +140,8 @@ class Workspace(unittest.TestCase):
         def lookup(mid):
             if mid == 8:
                 raise OSError()
-            return {"_aFiles": [{"_idRow": 25, "_tsDateAdded": 200}, {"_idRow": 20, "_tsDateAdded": 100}]}
+            return {"_aFiles": [{"_idRow": 25, "_tsDateAdded": 200, "_sFile": "Pack_v2.zip"},
+                                {"_idRow": 20, "_tsDateAdded": 100, "_sFile": "Pack.zip"}]}
         updates, offline = library.updates(self.book, lookup)
         self.assertEqual((updates[0][0], updates[0][2]["_idRow"], offline), (A, 25, ["Other"]))
         self.book["installed"][C] = record("Pack", {"001": "Red", "000": "Blue"})
@@ -151,6 +152,63 @@ class Workspace(unittest.TestCase):
         self.assertIn(A, updated["installed"])
         self.assertEqual(updated["enabled"], [C, B])
         self.assertEqual(updated["installed"][C]["selected_folders"], ["000"])
+
+    def test_newest_file_does_not_turn_a_skin_into_a_fighter(self):
+        def file(fid, name, when, **extra):
+            return dict(_idRow=fid, _sFile=name, _tsDateAdded=when, **extra)
+        skin = file(20, "shadow_c07.zip", "90")
+        echo = file(29, "shadow_echo.rar", "108")
+        update = file(26, "shadow_c07_v2.1.7z", "105")
+        old = file(35, "shadow_old.zip", "133", _sDescription="(Outdated)")
+        archived = file(36,"shadow.zip", "159", _bIsArchived=True)
+        p = {"_aFiles": [skin, old, archived, file(42,"config.json",160),echo]}
+        entry = dict(file="shadow_c07.zip")
+        self.assertEqual(library.update_files(p,A,entry), [])
+        p["_aFiles"].append(update)
+        files = library.archives(p)
+        self.assertEqual([f["_idRow"] for f in files],[29,26,20,35])
+        self.assertEqual([f["_ssuRank"] for f in files],["Newest","","","Older"])
+        self.assertEqual([f["_idRow"] for f in library.update_files(p,A,entry)], [26])
+        self.assertNotIn("_ssuRank", echo)
+        self.assertEqual(library.update_files({"_aFiles":[echo]}, A, dict(entry, uploaded=110)), [])
+
+    def test_update_stops_at_unverified_newest_and_preserves_slots(self):
+        self.book["installed"].pop(B)
+        current = dict(_idRow=20,_sFile="Pack.zip",_tsDateAdded=100)
+        latest = dict(_idRow=29,_sFile="Pack_v3.zip",_tsDateAdded=300,_sAvResult="unknown")
+        page = {"_aFiles":[current,dict(_idRow=23,_sFile="Pack_v2.zip",_tsDateAdded=200),latest]}
+        self.assertEqual(library.updates(self.book, lambda _:page), ([],["Pack"]))
+        self.assertEqual(library.archives(page)[0]["_ssuRank"], "Unavailable")
+        latest["_sAvResult"] = "clean"
+        self.assertEqual([f["_idRow"] for _,_,f in library.updates(self.book, lambda _:page)[0]],[29])
+        self.assertNotEqual(library._variant("Pack_p2_c01_v1.0.rar"),library._variant("Pack_p2_c02_v1.1.rar"))
+        self.assertNotEqual(library._variant("Pack_p2_v1.0.rar"),library._variant("Pack_p1_v1.1.rar"))
+        self.assertEqual(library.updates(self.book, lambda _:{"_aFiles":[dict(current,_bIsArchived=True)]}),
+                         ([],["Pack"]))
+
+    def test_obsolete_submissions_do_not_offer_clean_archives_as_updates(self):
+        self.book["installed"].pop(B)
+        page = dict(_bIsObsolete=True, _aFiles=[dict(_idRow=35, _tsDateAdded=200,
+                    _sFile="Pack.zip", _sAvResult="clean")])
+        self.assertEqual(library.archives(page)[0]["_ssuRank"], "Obsolete")
+        self.assertEqual(library.updates(self.book, lambda _:page), ([], ["Pack"]))
+
+    def test_newest_variant_precedes_revised_contents_at_old_id(self):
+        prior = dict(_idRow=20, _sFile="Pack_v1.zip", _tsDateAdded=50, _sMd5Checksum="f"*32)
+        later = dict(_idRow=30, _sFile="Pack_v2.zip", _tsDateAdded=80, _sMd5Checksum="b"*32)
+        found = library.update_files({"_aFiles":[prior, later]}, A, dict(file="Pack_v1.zip"))
+        self.assertEqual([f["_idRow"] for f in found], [30])
+
+    def test_replaced_file_with_the_same_id_and_updated_checksum(self):
+        f = dict(_idRow=20, _sFile="Pack.zip", _tsDateAdded=50, _sMd5Checksum="f"*32)
+        self.book["installed"].pop(B)
+        def lookup(_):
+            return {"_aFiles":[f]}
+        found, _ = library.updates(self.book, lookup)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][2]["_sMd5Checksum"], "f"*32)
+        self.book["installed"]["9-20-" + "f"*32] = record("Pack", {"000":"Red"})
+        self.assertEqual(library.updates(self.book, lookup), ([], []))
 
     def test_manifest_validation_before_download(self):
         folder = Path(library.list_dir())

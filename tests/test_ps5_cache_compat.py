@@ -15,6 +15,24 @@ from startup_build import cached_unit
 
 
 class VerifiedResume(unittest.TestCase):
+    def test_no_mixed_receipts_or_unrelated_builds_after_logging_changes(self):
+        from cache_compat import PUBLIC_105, FILTERED_TEST, STORAGE_TEST, OVERLAY_TEST, CACHE_106, stock_player_identity
+        def receipt(ids):
+            return dict(compiler=ids[0], fighter=ids[1], console=ids[2], program={"main": "main"}, interface="stub")
+        current = receipt(CACHE_106)
+        for prior in (PUBLIC_105, FILTERED_TEST, STORAGE_TEST, OVERLAY_TEST):
+            stored = receipt(prior)
+            self.assertTrue(stock_player_identity(stored, current))
+            self.assertFalse(stock_player_identity(current, stored))
+            for key in current:
+                self.assertFalse(stock_player_identity(dict(stored, **{key: "changed"}), current))
+                self.assertFalse(stock_player_identity(stored, dict(current, **{key: "changed"})))
+            for i, abi in enumerate(prior):
+                for j, new in enumerate(CACHE_106):
+                    self.assertEqual(compatible(abi, new), i == j)
+        mixed = dict(receipt(PUBLIC_105), fighter=FILTERED_TEST[1])
+        self.assertFalse(stock_player_identity(mixed, current))
+
     def test_no_cross_compiler_or_reverse_reuse(self):
         self.assertEqual(len(PREVIOUS), 2)
         for current, prior in PREVIOUS.items():

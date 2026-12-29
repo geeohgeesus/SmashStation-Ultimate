@@ -30,9 +30,18 @@ def state():
 def save(book):
     os.makedirs(ROOT, exist_ok=True)
     path = os.path.join(ROOT, "library.json")
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(book, f)
-    os.replace(path + ".tmp", path)
+    tmp = path + ".tmp"
+    f = open(tmp, "w", encoding="utf-8")
+    try:
+        with f:
+            json.dump(book, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def patches(book):
@@ -66,10 +75,15 @@ def display_title(entry):
     return entry["title"]
 
 
-def snapshot():
+def snapshot(pending=None):
     book = state()
-    return (patches(book), [(display_title(entry), k in book["enabled"], k in _running)
-                            for k, entry in book["installed"].items()])
+    rows = []
+    for key, entry in book["installed"].items():
+        changed = pending is not None and key in pending
+        enabled = pending[key] is not None if changed else key in book["enabled"]
+        row = (display_title(entry), enabled, key in _running)
+        rows.append((*row, changed) if pending is not None else row)
+    return patches(book), rows
 
 
 def stage_routes(book):
@@ -259,7 +273,7 @@ def prepare_online(book, native):
         return True
     except (KeyError, OSError, TypeError, ValueError, RuntimeError, MemoryError, OverflowError, ImportError) as exc:
         _net_error = str(exc) if isinstance(exc, ValueError) else ""
-        native.log("Keeping this session local. Mod matching failed (%s)." % exc)
+        native.log("Keeping this session local. Mod matching failed (%s)." % type(exc).__name__)
         return False
 
 
@@ -431,6 +445,55 @@ def _rar_extract(native, path, output, members, planned):
         raise ValueError("Incomplete RAR archive.")
 
 
+def ftp_folder():
+    """The drop folder belongs to the player. Only read from it during import."""
+    path = os.path.dirname(ROOT)
+    for name in ("ultimate", "mods"):
+        path = os.path.join(path, name)
+        os.makedirs(path, exist_ok=True)
+        if not stat.S_ISDIR(entry_stat(path).st_mode):
+            raise ValueError("The FTP mods path must be a real directory.")
+    return path
+
+
+def ftp_sources():
+    folder = ftp_folder()
+    sources = []
+    for name in sorted(os.listdir(folder), key=str.casefold):
+        if name.startswith(".") or name == "__MACOSX":
+            continue
+        mode = entry_stat(os.path.join(folder, name)).st_mode
+        if stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and name.lower().endswith((".zip", ".7z", ".rar"))):
+            sources.append(name)
+    return sources
+
+
+def _folder_members(path):
+    # Use the same file and plugin rules as GameBanana. Do not traverse links
+    # or silently skip an unreadable directory and install half of a mod.
+    def walk(folder, prefix):
+        if len(prefix) > 768:
+            raise ValueError("FTP folder path too long.")
+        for name in sorted(os.listdir(folder)):
+            if name.startswith(".") or name == "__MACOSX":
+                continue
+            if "\\" in name:
+                raise ValueError("Invalid FTP file name.")
+            filename = os.path.join(folder, name)
+            info = entry_stat(filename)
+            if stat.S_ISDIR(info.st_mode):
+                walk(filename, prefix + name + "/")
+            elif stat.S_ISREG(info.st_mode):
+                members.append((filename, prefix + name, info.st_size))
+                if len(members) > 16000:
+                    raise ValueError("Too many files in this mod.")
+            else:
+                raise ValueError("FTP mods cannot contain links or special files.")
+    members = []
+    walk(path, "")
+    return members
+
+
 def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=None, plugin=None,
            confirm_plugins=None):
     import zipfile
@@ -440,7 +503,10 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
     fmt = "ZIP"
     info_out = {}
     with ExitStack() as stack:
-        if zipfile.is_zipfile(path):
+        if stat.S_ISDIR(entry_stat(path).st_mode):
+            fmt = "folder"
+            members = _folder_members(path)
+        elif zipfile.is_zipfile(path):
             archive = stack.enter_context(zipfile.ZipFile(path))
             info = archive.infolist()
             if len(info) > 16000 or any(stat.S_ISLNK(m.external_attr >> 16) for m in info):
@@ -494,7 +560,7 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
             info_out["skyline"] = plugin
         elif plugins:
             profile = None
-            if confirm_profile is not None and not mod_compat.plugin_build():
+            if fmt != "folder" and confirm_profile is not None and not mod_compat.plugin_build():
                 profile = mod_compat.PROFILES.get(native.file_sha256(path).hex())
             choice = None
             if confirm_plugins and mod_compat.plugin_build():
@@ -531,6 +597,13 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
         with _ModOutput(folder, progress, len(planned), unpack_size, fmt != "7z") as output:
             if fmt == "RAR":
                 _rar_extract(native, path, output, members, planned)
+            elif fmt == "folder":
+                for m, parts in planned:
+                    with open(m, "rb") as source:
+                        output.begin(parts, sizes[m])
+                        shutil.copyfileobj(source, output, _UNPACK_BLOCK)
+                        if source.tell() != sizes[m]:
+                            raise ValueError("FTP files changed during import. Finish copying and try again.")
             elif fmt == "7z":
                 # The SDK caches one solid block. Appending a selected plugin
                 # out of order can otherwise decompress that block twice.
@@ -559,9 +632,18 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
     return info_out
 
 
-def download(file, dest, progress=None):
-    from urllib.parse import urlsplit, urljoin
-    import _opensmash_io as native
+def _download_host(url):
+    from urllib.parse import urlsplit
+    if not isinstance(url, str) or "\\" in url or any(ord(c) < 32 for c in url):
+        raise ValueError("Invalid GameBanana download address")
+    u = urlsplit(url)
+    if (u.scheme != "https" or not (u.hostname == "gamebanana.com" or (u.hostname or "").endswith(".gamebanana.com"))
+            or "@" in u.netloc or u.port not in (None, 443)):
+        raise ValueError("This file is hosted outside GameBanana")
+
+
+def download_info(file):
+    """Offline metadata checks shared by the installer and catalog tests."""
     url = file.get("_sDownloadUrl", "")
     size = int(file.get("_nFilesize") or 0)
     digest = str(file.get("_sMd5Checksum") or "").lower()
@@ -569,13 +651,19 @@ def download(file, dest, progress=None):
         raise ValueError("GameBanana flagged this file")
     if size <= 0 or size > 0x7fffffff or not re.fullmatch("[0-9a-f]{32}", digest):
         raise ValueError("GameBanana did not provide a verifiable download")
+    _download_host(url)
+    return url, size, digest
+
+
+def download(file, dest, progress=None):
+    from urllib.parse import urljoin
+    import _opensmash_io as native
+    url, size, digest = download_info(file)
     for _ in range(6):
-        u = urlsplit(url)
-        if u.scheme != "https" or not (u.hostname == "gamebanana.com" or (u.hostname or "").endswith(".gamebanana.com")) or u.username or u.password or u.port not in (None, 443):
-            raise ValueError("This file is hosted outside GameBanana")
         status, location, received, checksum = native.download(url, dest, size)
         if status in (301, 302, 303, 307, 308):
             url = urljoin(url, location)
+            _download_host(url)
             continue
         if status != 200:
             raise OSError("Download returned HTTP %d" % status)
@@ -631,15 +719,36 @@ def _support_files(progress, retry):
                 raise InterruptedError("Support download cancelled") from exc
 
 
+def ftp_key(name):
+    import _opensmash_io as native
+    # A stable local identity, never advertised as a GameBanana checksum.
+    return "0-1-" + native.sha256(os.fsencode(name)).hex()[:32]
+
+
 def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=None, confirm_plugins=None,
-            retry_support=None):
+            retry_support=None, ftp_name=None):
     import mods
     import mod_compat
-    digest = str(file.get("_sMd5Checksum") or "").lower()
-    if not re.fullmatch("[0-9a-f]{32}", digest):
-        raise ValueError("Missing download checksum")
-    key = "%d-%d-%s" % (int(mod["_idRow"]), int(file["_idRow"]), digest)
+    if ftp_name is not None:
+        if not ftp_name or ftp_name.startswith(".") or "/" in ftp_name or "\\" in ftp_name or "\0" in ftp_name:
+            raise ValueError("Select a folder or archive under ultimate/mods.")
+        archive = os.path.join(ftp_folder(), ftp_name)
+        mode = entry_stat(archive).st_mode
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise ValueError("Invalid FTP mod source.")
+        key = ftp_key(ftp_name)
+    else:
+        digest = str(file.get("_sMd5Checksum") or "").lower()
+        if not re.fullmatch("[0-9a-f]{32}", digest):
+            raise ValueError("Missing download checksum")
+        key = "%d-%d-%s" % (int(mod["_idRow"]), int(file["_idRow"]), digest)
+        import mod_warnings
+        notices = file.get("_ssuWarnings")
+        if notices is None:
+            notices = mod_warnings.download(file, mod_warnings.profile(mod))
     book = state()
+    if key in book.get("pending_delete", ()):
+        raise ValueError("Restart SSU to finish deleting this mod before reinstalling.")
     plugin = mod_compat.PACKAGES.get(key) if mod_compat.plugin_build() else None
     existing = book["installed"].get(key)
     offer_plugins = confirm_plugins if mod_compat.plugin_build() else None
@@ -647,6 +756,9 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
     if existing and not upgrade and (not plugin or existing.get("skyline") == plugin):
         if existing.get("skyline"):
             _support_files(progress, retry_support)
+        if ftp_name is None and existing.get("warnings") != list(notices):
+            existing["warnings"] = list(notices)
+            save(book)
         return key
     if existing and key in book["enabled"]:
         raise ValueError("Disable the older copy and restart SSU before upgrading this mod.")
@@ -655,13 +767,14 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
     tmp = os.path.join(ROOT, ".install-%d" % time.monotonic_ns())
     os.mkdir(tmp)
     try:
-        archive = os.path.join(tmp, "download")
-        start = time.monotonic()
-        download(file, archive, progress)
-        fetched = time.monotonic()
         if progress:
             import _opensmash_io as native
-            native.log("Mod archive verified in %.2f s including redirects and transfer" % (fetched - start))
+        if ftp_name is None:
+            archive = os.path.join(tmp, "download")
+            start = time.monotonic()
+            download(file, archive, progress)
+            if progress:
+                native.log("Mod archive verified in %.2f s including redirects and transfer" % (time.monotonic() - start))
         unpacked = os.path.join(tmp, "unpacked")
         os.mkdir(unpacked)
         info = unpack(archive, unpacked, confirm_costume, confirm_profile, progress, plugin, offer_plugins)
@@ -688,7 +801,15 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         folders = []
         # Avoid replacing the files of an older resource-only copy until the
         # new plugin pack and its library entry are both ready.
-        offset = 1000 if existing else 0
+        final = os.path.join(library, key)
+        offset = 0
+        if existing:
+            # An interrupted upgrade can have left unpublished subfolders.
+            # Only claim fresh names, even if an old folder looks empty.
+            offset = 1000
+            occupied = set(os.listdir(final))
+            while any("%03d" % (offset + i) in occupied for i in range(len(roots))):
+                offset += len(roots)
         leaves = {}
         for i, root in reversed(list(enumerate(roots))):
             folder = "%03d" % (i + offset)
@@ -710,22 +831,107 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
             _support_files(progress, retry_support)
         if progress:
             progress("Saving to Installed")
-        final = os.path.join(library, key)
-        if existing:
-            for sub in folders:
-                os.rename(os.path.join(pack, sub), os.path.join(final, sub))
-        elif not os.path.isdir(final):
-            os.rename(pack, final)
-        else:
-            raise ValueError("Mod folder already exists without a library entry.")
         book["installed"][key] = {"title": mod["_sName"], "file": file["_sFile"],
                                   "folders": folders, "leaves": leaves, **info}
+        if ftp_name is None:
+            book["installed"][key]["warnings"] = list(notices)
+        if ftp_name is None and str(file.get("_tsDateAdded") or "").isdecimal():
+            book["installed"][key]["uploaded"] = int(file["_tsDateAdded"])
         book["installed"][key]["author"] = (mod.get("_aSubmitter") or {}).get("_sName") or ""
         book["installed"][key]["category"] = (mod.get("_aRootCategory") or {}).get("_sName") or ""
-        save(book)
+        if ftp_name is not None:
+            book["installed"][key]["category"] = "FTP import"
+        # Publish only after all metadata is ready. On any failed move or
+        # save, return this attempt's folders to its own scratch directory.
+        moved = []
+        if existing:
+            moves = [(os.path.join(pack, sub), os.path.join(final, sub)) for sub in folders]
+        elif not os.path.isdir(final):
+            moves = [(pack, final)]
+        else:
+            raise ValueError("Mod folder already exists without a library entry.")
+        try:
+            for src, dst in moves:
+                os.rename(src, dst)
+                moved.append((src, dst))
+            save(book)
+        except BaseException:
+            for src, dst in reversed(moved):
+                try:
+                    os.rename(dst, src)
+                except OSError:
+                    # Keep the original failure and never remove older files.
+                    pass
+            raise
         return key
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _managed_key(key):
+    return isinstance(key, str) and re.fullmatch(r"(?:[1-9][0-9]*-[0-9]+|0-1)-[0-9a-f]{32}", key)
+
+
+def _remove_pack(path):
+    # shutil.rmtree can require lstat even when the title can read its own
+    # folder. Use the console's no-follow checks on every child as well.
+    for name in os.listdir(path):
+        child = os.path.join(path, name)
+        try:
+            if stat.S_ISDIR(entry_stat(child).st_mode):
+                _remove_pack(child)
+            else:
+                os.unlink(child)
+        except FileNotFoundError:
+            continue
+    os.rmdir(path)
+
+
+def collect_deletes(book):
+    # The boot overlay can still read files until SSU exits. A failed cleanup
+    # stays queued, including a crash after publishing the new library.
+    pending = book.get("pending_delete", [])
+    keep = []
+    for key in pending:
+        if not _managed_key(key) or key in book["installed"]:
+            continue
+        if key in _at_boot or key in _running:
+            keep.append(key)
+            continue
+        parent = os.path.join(ROOT, "files")
+        path = os.path.join(parent, key)
+        try:
+            if not all(stat.S_ISDIR(entry_stat(p).st_mode) for p in (ROOT, parent, path)):
+                keep.append(key)
+                continue
+            _remove_pack(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            keep.append(key)
+    if keep != pending:
+        book["pending_delete"] = keep
+        save(book)
+    return keep
+
+
+def delete_mod(key, progress=None):
+    book = state()
+    if (not _managed_key(key) or key not in book["installed"] or book["installed"][key].get("hdr")
+            or book.get("play_mode", "regular") != "regular"):
+        raise ValueError("Select an installed mod in Regular mode.")
+    del book["installed"][key]
+    if "folder_order" in book:
+        book["folder_order"] = [p for p in book["folder_order"] if not p.startswith(key + "/")]
+    if "regular_enabled" in book:
+        book["regular_enabled"] = [k for k in book["regular_enabled"] if k != key]
+    book.setdefault("pending_delete", []).append(key)
+    # Do not touch any files until the replacement overlay and library are durable.
+    if key in book["enabled"]:
+        apply_enabled(book, [k for k in book["enabled"] if k != key], progress)
+    else:
+        save(book)
+    return key not in collect_deletes(book)
 
 
 def _menu_frame(frame, length):
@@ -745,9 +951,10 @@ def _menu_frame(frame, length):
 
 
 class MenuTextImage:
-    """Apply small read-only menu text replacements to the selected filesystem."""
+    """Apply read-only replacements without changing the mounted files or their offsets."""
     def __init__(self, image, patches):
         self.image, self.size = image, image.size
+        self.stage_ranges = getattr(image, "stage_ranges", ())
         self.patches = sorted(patches)
         self.start = self.patches[0][0]
         self.end = self.patches[-1][0] + len(self.patches[-1][1])
@@ -864,6 +1071,77 @@ class ModImage:
         return b"".join(chunks)
 
 
+def _read_stage_ranges(folder, size, *, legacy_textures=None):
+    """Optional read diagnostics from this exact generation. Avoid unbounded input."""
+    try:
+        with open(os.path.join(folder, "applied.json"), "rb") as f:
+            raw = f.read(2 * 1024 * 1024 + 1)
+        if len(raw) <= 2 * 1024 * 1024 and b'"stage_ranges"' in raw:
+            summary = json.loads(raw)
+            ranges = summary.get("stage_ranges")
+            if legacy_textures is not None and not summary.get("stage_texture_flags"):
+                import mods
+                legacy_textures.update(mods.added_stage_textures(summary.get("added", {})))
+            if isinstance(ranges, list) and len(ranges) <= 8192:
+                # Aliases may give the same bytes different uses. Split only at
+                # boundaries and mark the shared part instead of losing a label.
+                events = []
+                for start, end, kind in ranges:
+                    if (any(type(n) is not int for n in (start, end, kind))
+                            or not 0 <= start < end <= size or not 1 <= kind <= 4):
+                        return ()
+                    events.extend(((start, kind, 1), (end, kind, -1)))
+                result, active, prev = [], [0] * 5, 0
+                for point, kind, change in sorted(events):
+                    if point > prev and any(active):
+                        present = [i for i, count in enumerate(active) if count]
+                        label = present[0] if len(present) == 1 else 5  # shared
+                        if result and result[-1][1:] == (prev, label):
+                            result[-1] = (result[-1][0], point, label)
+                        elif len(result) < 8192:
+                            result.append((prev, point, label))
+                        else:
+                            return ()  # Never publish an incomplete diagnostic index.
+                    active[kind] += change
+                    prev = point
+                return tuple(result)
+    except (OSError, ValueError, TypeError, RecursionError, AttributeError):
+        pass
+    return ()
+
+
+def _repair_stage_textures(image, wanted, native):
+    """Correct older selections in memory. Preserve the original overlay and all file offsets."""
+    import arc
+    import mods
+    import struct
+    root = arc.data_arc_offset(image)
+    index = arc.Arc(lambda pos, n: image.read(root + pos, n))
+    offsets = mods.misplaced_stage_textures(index, wanted)
+    if not offsets:
+        return image
+    at = root + index.header[4]
+    skip, rawlen, limit, _ = struct.unpack("<4I", image.read(at, 16))
+    if skip != 16 or rawlen != len(index.t) or at + skip + limit > image.size:
+        raise ValueError("Stage index is incomplete. Reapply the selected mods.")
+    table = bytearray(index.t)
+    del index
+    for offset in offsets:
+        struct.pack_into("<I", table, offset, mods.TEXTURE_INFO)
+    # Level 1 can grow past the original table by a few bytes after the flag edits.
+    for level in (3, 9):
+        frame = native.zstd_compress(table, False, level)
+        if len(frame) <= limit:
+            break
+    else:
+        raise ValueError("Stage index needs more space. Reapply the selected mods.")
+    if native.zstd_decompress(frame) != table:
+        raise ValueError("Stage index verification failed. Reapply the selected mods.")
+    record = struct.pack("<4I", skip, rawlen, len(frame), (len(frame) + 3) & ~3) + frame
+    native.log("Stage texture flags corrected: %d" % len(offsets))
+    return MenuTextImage(image, [(at, record)])
+
+
 @contextmanager
 def mount(base):
     global _mounted, _running, _at_boot, _mounted_image
@@ -890,18 +1168,25 @@ def mount(base):
         raise ValueError("Invalid mod library generation")
     linked = os.environ.get("SSU_SKYLINE_NAMES", "").split(",") if needs_plugins else ()
     rule = _legacy_rule(book, linked)
-    image = ModImage(base, os.path.join(ROOT, generation))
+    folder = os.path.join(ROOT, generation)
+    image = ModImage(base, folder)
+    legacy_textures = set()
     _mounted_image = image
     _mounted, _running = generation, tuple(book["enabled"])
     _at_boot = _running
     try:
+        image.stage_ranges = _read_stage_ranges(folder, image.size, legacy_textures=legacy_textures)
+        selected = image
+        if legacy_textures:
+            import _opensmash_io as native
+            selected = _repair_stage_textures(image, legacy_textures, native)
         # Only the currently mounted generation supplies runtime rules.
         os.environ["SSU_ONLINE_MOD_SET" if online else "SSU_LOCAL_MOD_SET"] = generation
         if online and (needs_plugins or stages or rule):
             os.environ["SSU_MATCHED_GAMEPLAY_SET"] = generation
         if rule:
             os.environ["SSU_MOD_RULES"] = rule
-        yield image
+        yield selected
     finally:
         os.environ.pop("SSU_MOD_RULES", None)
         os.environ.pop("SSU_MATCHED_GAMEPLAY_SET", None)
@@ -1027,6 +1312,33 @@ def apply_changes(book, changes, progress=None):
     return apply_enabled(book, enabled, progress)
 
 
+STAGE_LAYOUT = 3
+ROSTER_LAYOUT = 1
+
+
+def refresh_stage_layout(native):
+    """Repack an older stage or roster selection once, before plugin setup."""
+    book = state()
+    stages = book.get("stage_layout", 0) < STAGE_LAYOUT
+    roster = book.get("roster_layout", 0) < ROSTER_LAYOUT
+    if not book["enabled"] or not (stages or roster):
+        return
+    if os.environ.get("OPENSMASH_SESSION_MODE") != "local":
+        return
+    for key, sub in ordered_folders(book, book["enabled"]):
+        if not re.fullmatch(r"[0-9]+-[0-9]+-[0-9a-f]{32}", key) or not re.fullmatch(r"[0-9]{3,}", sub):
+            continue
+        folder = os.path.join(ROOT, "files", key, sub)
+        stage = stages and os.path.isdir(folder) and any(name.lower() == "stage" for name in os.listdir(folder))
+        database = os.path.join(folder, "ui", "param", "database")
+        if stage or (roster and os.path.isdir(database) and any(
+                name.lower() in ("ui_chara_db.prc", "ui_chara_db.prcx", "ui_chara_db.prcxml")
+                for name in os.listdir(database))):
+            native.progress("Updating stage files" if stage else "Updating character select layout")
+            apply_enabled(book, book["enabled"], at_start=True)
+            return
+
+
 def apply_enabled(book, enabled, progress=None, *, at_start=False, callbacks=None):
     import mods
     from launch_setup import player_filesystem
@@ -1093,18 +1405,30 @@ def apply_enabled(book, enabled, progress=None, *, at_start=False, callbacks=Non
                     mods.ONE_SLOT_PLUGIN, mods.STAGES = previous_effects, previous_stages
             if not plugins and not summary["files"] and not params and not any(summary.get("merged", {}).values()):
                 raise ValueError("No resources in this mod apply to this game")
-        except BaseException:
+            if type(summary.get("bytes")) is int:
+                native.log("Mod overlay written: %d bytes" % summary["bytes"])
+        except BaseException as exc:
+            if isinstance(exc, OSError):
+                for filename in ("overlay.bin.tmp", "overlay.bin"):
+                    try:
+                        staged = os.path.getsize(os.path.join(folder, filename))
+                    except OSError:
+                        continue
+                    native.log("Mod overlay staged before failure: %d bytes" % staged)
+                    break
             shutil.rmtree(folder, ignore_errors=True)
             raise
-    if progress:
-        progress("Saving mod selection")
-    book.update(enabled=enabled, generation=generation)
     try:
-        save(book)
+        if progress:
+            progress("Saving mod selection")
+        selection = dict(enabled=enabled, generation=generation, stage_layout=STAGE_LAYOUT,
+                         roster_layout=ROSTER_LAYOUT)
+        save(dict(book, **selection))
     except BaseException:
         if generation:
             shutil.rmtree(folder, ignore_errors=True)
         raise
+    book.update(selection)
     if previous != _mounted and re.fullmatch(r"set-[0-9]+", previous):
         shutil.rmtree(os.path.join(ROOT, previous), ignore_errors=True)
     if at_start:

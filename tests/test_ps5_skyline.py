@@ -35,6 +35,30 @@ class SkylineTests(TestCase):
         with self.assertRaisesRegex(ValueError, "Reinstall"):
             sp.selected(self.book, self.lib)
 
+    def test_old_and_new_smashline_use_distinct_receipts_and_exact_digests(self):
+        import skyline_deps
+        from types import SimpleNamespace
+        self.assertIn("/v2.0.1/", skyline_deps.DOWNLOADS["smashline"][0])
+        old = b"0"*16 + b"NRO0" + b"old"
+        new = b"0"*16 + b"NRO0" + b"new"
+        path = self.root/"libsmashline_plugin.nro"
+        native = SimpleNamespace(sha256=lambda data: hashlib.sha256(data).digest())
+        releases = {"smashline": (path.name, hashlib.sha256(new).hexdigest())}
+        with patch.object(sb, "RELEASES", releases), patch.object(sb, "SMASHLINE_200", hashlib.sha256(old).hexdigest()):
+            self.assertNotEqual(sb.dependency_hashes(True), sb.dependency_hashes(False))
+            self.assertFalse(sb.legacy_smashline(self.root))
+            path.write_bytes(old)
+            self.assertTrue(sb.legacy_smashline(self.root))
+            self.assertEqual(sb.verified_sources(self.root,native)["smashline"],old)
+            path.write_bytes(new)
+            self.assertFalse(sb.legacy_smashline(self.root))
+            self.assertEqual(sb.verified_sources(self.root,native)["smashline"],new)
+            with self.assertRaises(ValueError):
+                list(sb._verified_modules(self.root,native,legacy=True))
+            path.write_bytes(b"0"*16 + b"NRO0" + b"other")
+            with self.assertRaises(ValueError):
+                sb.verified_sources(self.root,native)
+
     def test_single_slot_never_creates_an_echo(self):
         self.book["enabled"] = ["skin"]
         self.book["installed"]["skin"] = {"folders": ["000"]}

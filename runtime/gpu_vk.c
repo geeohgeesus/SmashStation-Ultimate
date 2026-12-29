@@ -7359,6 +7359,17 @@ static void ps5_vk_profile_capture(void) {
     __atomic_store_n(&ps5_sample_state, SAMPLE_READY, __ATOMIC_RELEASE);
 }
 
+/* Read counters only. A hung renderer must not block the status thread. */
+void ps5_vk_diagnostics(char *out, unsigned capacity) {
+    snprintf(out, capacity, "shaders=%llu failed=%llu, pipelines=%llu failed=%llu, textures=%llu, device MiB=%llu",
+             (unsigned long long)__atomic_load_n(&vk_stat_shaders, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_shader_failures, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_pipelines, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_pipeline_failures, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_textures, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_device_bytes, __ATOMIC_RELAXED) >> 20);
+}
+
 void ps5_vk_profile_report(void) {
     static Ps5RendererSample previous;
     unsigned state = __atomic_load_n(&ps5_sample_state, __ATOMIC_ACQUIRE);

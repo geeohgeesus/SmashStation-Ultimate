@@ -1,4 +1,5 @@
 """DualSense launcher for the upstream OpenSmash account, lobbies and GameBanana."""
+import errno
 import json
 import os
 import time
@@ -21,13 +22,7 @@ def status(title, text):
 
 
 def notice(title, text):
-    words = str(text).split()
-    lines = [""]
-    for word in words:
-        if len(lines[-1]) + len(word) > 65:
-            lines.append("")
-        lines[-1] += (" " if lines[-1] else "") + word
-    menu(title, lines[:6], "X or Circle to return")
+    native.choose(title, ["Back"], " ".join(str(text).split()), 0)
 
 
 def public_json(url):
@@ -175,7 +170,7 @@ def lobby_status():
             rows.append("%s    %d online    %d open rooms    %s" % (title, info["online"], info["open_rooms"], latency))
         except (OSError, ValueError, KeyError):
             rows.append(title + "    Unavailable")
-    native.log("Official lobby status: " + " / ".join(rows))
+    native.log("Lobby check completed")
     menu("Regional lobbies", rows, "X or Circle to return")
 
 
@@ -188,10 +183,24 @@ PER_PAGE = 8
 API = "https://gamebanana.com/apiv12/Mod/"
 _preview_jobs = []
 _preview_busy = False
+_legacy_notices = {}
 
 
-def browser(kind, query="", page=1, pages=1, cursor=0, cards=None, rows=None, message=""):
-    return native.mod_view(kind, query, page, pages, cursor, cards or [], rows or [], message)
+def browser(kind, query="", page=1, pages=1, cursor=0, cards=None, rows=None, message="", warnings=()):
+    # The native UI scrolls locally. Match each preview to its row and return
+    # to the same file, page and button after reading a long notice.
+    if not any(warnings):
+        return native.mod_view(kind, query, page, pages, cursor, cards or [], rows or [], message)
+    import mod_warnings
+    summaries = [mod_warnings.preview(notes) for notes in warnings]
+    if kind in (LIBRARY, CATALOG):
+        return native.mod_view(kind, query, page, pages, cursor, cards or [], rows or [], message, summaries)
+    while True:
+        result = native.mod_view(kind, query, page, pages, cursor, cards or [], rows or [], message, summaries)
+        press, cursor, _ = result
+        if press != SEARCH or not 0 <= cursor < len(warnings) or not warnings[cursor]:
+            return result
+        _about(cards[0], warnings[cursor], warnings=True)
 
 
 def _preview_urls(item):
@@ -271,12 +280,21 @@ def _size(file):
     return ("%.1f MB" % (size/(1 << 20))) if size >= 1 << 20 else ("%d KB" % ((size+1023)//1024))
 
 
+def _installed_file(mid, file, book):
+    """The selected archive must match, even on a page with several variants."""
+    key = "%s-%s-%s" % (mid, file.get("_idRow"), str(file.get("_sMd5Checksum") or "").lower())
+    if key not in book["installed"] or key in book.get("pending_delete", ()):
+        return ""
+    return "Enabled" if key in book["enabled"] else "Installed"
+
+
 def _file_label(file):
     # An author may publish both a skin and an Echo fighter in the same post.
     # Keep their per-download description visible before the filename truncates.
     description = " ".join(str(file.get("_sDescription") or "").split())
     label = (description[:48] + "  /  ") if description else ""
-    return _size(file) + "   " + label + file["_sFile"]
+    badge = (file["_ssuRank"] + "  /  ") if file.get("_ssuRank") else ""
+    return badge + _size(file) + "   " + label + file["_sFile"]
 
 
 def _progress(stage, done=0, total=0):
@@ -284,13 +302,18 @@ def _progress(stage, done=0, total=0):
     unit = "folders" if stage == "Writing changed folders" else "files"
     if stage == "Unpacking mod":
         unit = "unpack_kib"
-    query = "download" if stage.startswith("Downloading support file ") else ""
+    query = "download" if stage.startswith("Downloading support file ") else "selection" if stage == "Applying mod selection" else ""
     browser(WAIT, unit if total else query, page=done, pages=total, message=stage)
 
 
 def _description(mod):
     """Read the author's profile text without loading links or embedded media."""
     from html.parser import HTMLParser
+    if mod.get("_bIsObsolete"):
+        prefix = "The author marked this mod obsolete."
+        notice = _description({"_sText": mod.get("_sObsolescenceNotice")})
+        details = _description(dict(mod, _bIsObsolete=False))
+        return " ".join(x for x in (prefix, notice, details) if x)
 
     class PlainText(HTMLParser):
         hidden = None
@@ -315,6 +338,10 @@ def _description(mod):
             if not self.hidden:
                 parts.append(text)
 
+    hint = {
+        "642813": "Layout only. Install the fighters separately. Missing fighters leave blank slots and can freeze Random.",
+        "573626": "Layout only. Expands the grid for installed fighters. Incompatible with Squad Strike.",
+    }.get(str(mod.get("_idRow")), "")
     for field in ("_sText", "_sDescription", "_sBlurb"):
         value = mod.get(field)
         if not isinstance(value, str) or not value:
@@ -328,34 +355,38 @@ def _description(mod):
             continue
         text = " ".join("".join(parts).replace("\0", " ").split())
         if text:
-            return text
-    return ""
+            return (hint + " " + text).strip()
+    return hint
 
 
-def _about(card, text):
+def _about(card, text, *, warnings=False):
     # Each native row has 192 bytes. Keep words together when possible, never
     # split a UTF-8 character, and bound the number of pages for huge posts.
-    raw = text.encode("utf-8", "replace")[:32768]
     chunks = []
-    while raw:
-        end = min(len(raw), 138)
-        if end < len(raw):
-            space = raw.rfind(b" ", end//2, end+1)
-            if space >= 0:
-                end = space
-            while raw[end] & 0xc0 == 0x80:
-                end -= 1
-        chunks.append(raw[:end].decode("utf-8", "ignore"))
-        raw = raw[end:].lstrip()
+    for i, line in enumerate(text if warnings else [text]):
+        if warnings and len(text) > 1:
+            line = "%d. %s" % (i+1, line)
+        raw = line.encode("utf-8", "replace")[:32768]
+        while raw:
+            end = min(len(raw), 116 if warnings else 138)
+            if end < len(raw):
+                space = raw.rfind(b" ", end//2, end+1)
+                if space >= 0:
+                    end = space
+                while raw[end] & 0xc0 == 0x80:
+                    end -= 1
+            chunks.append(raw[:end].decode("utf-8", "ignore"))
+            raw = raw[end:].lstrip()
     page, pages = 1, (len(chunks)+3)//4
     while chunks:
-        press, _, _ = browser(ABOUT, page=page, pages=pages, cards=[card], rows=chunks[4*page-4:4*page])
+        press, _, _ = browser(ABOUT, "warnings" if warnings else "", page=page, pages=pages,
+                              cards=[card], rows=chunks[4*page-4:4*page])
         if press not in (PREV, NEXT):
             return
         page = min(pages, max(1, page+(1 if press == NEXT else -1)))
 
 
-def _install_file(item, chosen, card):
+def _install_file(item, chosen, card, *, ftp_name=None):
     import service_mods
 
     def confirm_costume(slots):
@@ -403,39 +434,237 @@ def _install_file(item, chosen, card):
 
     def retry_support(message):
         result = browser(CONFIRM, "compatible", cards=[card], rows=["Retry support files", "Cancel"],
-                         message=message + " Your mod is already downloaded.")
+                         message=message + " Your mod is already on disk.")
         return result[:2] == (X, 0)
 
     return service_mods.install(item, chosen, confirm_costume=confirm_costume, confirm_profile=confirm_profile,
-                                progress=_progress, confirm_plugins=confirm_plugins, retry_support=retry_support)
+                                progress=_progress, confirm_plugins=confirm_plugins, retry_support=retry_support,
+                                **({"ftp_name": ftp_name} if ftp_name is not None else {}))
 
 
 def _gamebanana_page(mid):
     mod = public_json(API + "%d/ProfilePage" % mid)
-    if int(mod["_aGame"]["_idRow"]) != 6498 or int(mod.get("_idRow", mid)) != mid:
+    if (not isinstance(mod, dict) or not isinstance(mod.get("_aGame"), dict)
+            or str(mod["_aGame"].get("_idRow")) != "6498" or str(mod.get("_idRow", mid)) != str(mid)):
         raise ValueError("This submission does not match the selected mod.")
     mod["_idRow"] = mid
     return mod
 
 
+def _download_choice(item, chosen, card):
+    import service_mods
+    if chosen.get("_ssuRank") == "Unavailable":
+        browser(NOTICE, rows=["Back"], message="GameBanana has not cleared this file for download. Your installed files are unchanged.")
+        return False
+    press, answer, _ = browser(CONFIRM, cards=[card], rows=["Install  " + _size(chosen), "Cancel"],
+                               warnings=[chosen.get("_ssuWarnings", ())] * 2,
+                               message=_file_label(chosen) if chosen.get("_sDescription") or chosen.get("_ssuRank") else chosen["_sFile"])
+    if press != X or answer != 0:
+        return False
+    browser(WAIT, "download", cards=[card], message="Downloading mod")
+    ref = "GameBanana submission %d, file %d" % (card[0], chosen["_idRow"])
+    native.log("Checking " + ref)
+    try:
+        key = _install_file(item, chosen, card)
+    except InterruptedError:
+        native.log("Cancelled " + ref)
+        return False
+    except TimeoutError as exc:
+        native.log("Timed out " + ref)
+        browser(NOTICE, rows=["Back"], message=str(exc))
+        return False
+    except ValueError as exc:
+        if isinstance(exc.__cause__, OSError):
+            native.log("Download failed for " + ref + " (%s)" % type(exc.__cause__).__name__)
+        else:
+            native.log("Rejected " + ref + " (%s)" % type(exc).__name__)
+        browser(NOTICE, rows=["Back"], message=str(exc))
+        return False
+    if key is None:
+        return False
+    entry = service_mods.state()["installed"][key]
+    limited = entry.get("costume_only")
+    native.log("Installed " + ref + (" as costume only" if limited else ""))
+    message = ("Plugin installed. Enable it in Installed and restart SSU to build." if entry.get("skyline") else
+               "Costume only. Enable it in Installed." if limited else
+               "Installed. Enable it in Installed. Online players must run matching mods.")
+    if entry.get("desktop_libraries"):
+        message = "Desktop libraries skipped. Features that require them may differ on PS5. " + message
+    browser(NOTICE, rows=["Back"], message=message)
+    return True
+
+
+def _archives(mod):
+    from mod_library import archives
+    return archives(mod)
+
+
+def _pick_archive(files, card, description):
+    if not files:
+        browser(NOTICE, rows=["Back"], message="No ZIP, 7z or RAR download is available here.")
+        return None
+    if len(files) == 1:
+        return files[0]
+    page, pages, cursor = 1, (len(files)+4)//5, 0
+    while True:
+        part = files[(page-1)*5:page*5]
+        press, cursor, _ = browser(FILES, page=page, pages=pages, cursor=cursor, cards=[card],
+                                   warnings=[f.get("_ssuWarnings", ()) for f in part],
+                                   rows=[_file_label(f) for f in part], message=description[:260])
+        if press == X:
+            return part[cursor]
+        if press == INSTALLED and description:
+            _about(card, description)
+        elif press in (PREV, NEXT):
+            page = min(pages, max(1, page+(1 if press == NEXT else -1)))
+            cursor = 0
+        else:
+            return None
+
+
+def _support_choice(card, name, target, ready):
+    import mod_requirements as req
+    if target is None or target in req.BUILTIN:
+        text = ("Already built in SSU. " + req.BUILTIN[target] if target in req.BUILTIN else
+                "SSU has no automatic installer for " + name[:90] + ". Check the author's instructions.")
+        browser(NOTICE, rows=["Back"], message=text)
+        return
+    if target in ready:
+        browser(NOTICE, rows=["Back"], message="Verified support file installed. SSU loads it with compatible plugins.")
+        return
+    import service_mods, skyline_deps
+    result = browser(CONFIRM, "support", cards=[card], rows=["Download support file", "Cancel"],
+                     message=req.SUPPORT_TITLES.get(target, name) + "  /  Verified support file shared by compatible plugins.")
+    if result[:2] != (X, 0):
+        return
+    browser(WAIT, "download", cards=[card], message="Downloading support file")
+    skyline_deps.ensure(service_mods.ROOT, _progress, only=target)
+
+
+def _requirements_page(item, card, files, description, needs):
+    import mod_requirements as req
+    import mod_warnings
+    import service_mods
+    common = mod_warnings.profile(item)
+    main = files[0].get("_ssuWarnings", common) if len(files) == 1 else common
+    if len(files) > 1 and any(f.get("_ssuWarnings") != common for f in files):
+        main = mod_warnings.combine(common, ("Check the warnings for individual files before installing.",))
+    primary = req.SUPPORT.get(card[0])
+    page, cursor = 1, 0
+    while True:
+        book = service_mods.state()
+        support = {t for _, _, t in needs if isinstance(t, str) and t not in req.BUILTIN}
+        if primary:
+            support.add(primary)
+        ready = set()
+        if support:
+            import skyline_deps
+            ready = skyline_deps.available(service_mods.ROOT, support)
+        # Keep the primary download visible on every page. Do not let a long
+        # list of archive variants push the requirements off the first page.
+        pages = max(1, (len(needs)+3)//4)
+        part = needs[(page-1)*4:page*4]
+        label, action = "No supported archive", "Details"
+        if primary:
+            label = req.SUPPORT_TITLES[primary]
+            action = req.action(primary, book, ready)
+        elif len(files) == 1:
+            label, action = _file_label(files[0]), _installed_file(card[0], files[0], book) or "Download"
+            if files[0]["_ssuRank"] == "Unavailable":
+                action = "Unavailable"
+        elif files:
+            label, action = "%d files available" % len(files), "Choose file"
+        kind = ("Updated version" if card[0] == 394173 else "Support file") if primary else "Main mod"
+        rows = [(label, kind, action)]
+        rows.extend((name, req.LABELS[rank], req.action(target, book, ready)) for rank, name, target in part)
+        press, cursor, _ = browser(FILES, "requirements", page=page, pages=pages, cursor=cursor,
+                                   warnings=[main] + [common] * len(part),
+                                   cards=[card], rows=rows, message=description[:260])
+        if press == BACK:
+            return
+        if press == INSTALLED and description:
+            _about(card, description)
+            continue
+        if press in (PREV, NEXT):
+            page = min(pages, max(1, page+(1 if press == NEXT else -1)))
+            cursor = 0
+            continue
+        if press != X:
+            continue
+        try:
+            if cursor == 0:
+                if primary:
+                    _support_choice(card, label, primary, ready)
+                    continue
+                chosen = _pick_archive(files, card, description)
+                if chosen:
+                    _download_choice(item, chosen, card)
+                continue
+            rank, name, target = part[cursor-1]
+            if not isinstance(target, int):
+                _support_choice(card, name, target, ready)
+                continue
+            browser(WAIT, cards=[card], message="Checking required files")
+            child = _gamebanana_page(target)
+            child_card = _card(child)
+            _previews([(target, child)])
+            # Flatten further requirements onto the original page. No
+            # recursive requests, even if two submissions list each other.
+            needs = req.requirements(child, card[0], needs, inherited=rank)
+            pos = next(i for i, row in enumerate(needs) if row[2] == target)
+            page, cursor = pos//4+1, pos%4+1
+            child_files = _archives(child)
+            if not child_files:
+                _unavailable(child, child_card)
+                continue
+            chosen = _pick_archive(child_files, child_card, _description(child))
+            if chosen:
+                _download_choice(child, chosen, child_card)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError):
+            browser(NOTICE, rows=["Back"], message="Could not verify this download. Select it again to retry.")
+
+
+def _unavailable(mod, card):
+    import mod_warnings
+    from mod_library import unavailable_reason
+    notes = mod_warnings.profile(mod)
+    if notes:
+        _about(card, (unavailable_reason(mod), *notes), warnings=True)
+    else:
+        browser(NOTICE, rows=["Back"], message=unavailable_reason(mod))
+
+
 def mod_files(item, card):
+    import mod_requirements
     import service_mods
     browser(WAIT, cards=[card], message="Checking available files")
     mod = _gamebanana_page(card[0])
+    # A sparse profile may omit the display name, author or rating. Keep the
+    # index description in that case, but never source downloads from it.
+    for field in ("_sName", "_aSubmitter", "_aCategory", "_aRootCategory", "_sDescription",
+                  "_bIsNsfw", "_bIsObsolete", "_bHasContentRatings", "_aContentRatings"):
+        if field in item:
+            mod.setdefault(field, item[field])
     description = _description(mod)
-    files = [f for f in (mod.get("_aFiles") or []) if str(f.get("_sFile", "")).lower().endswith((".zip", ".7z", ".rar"))]
+    files = _archives(mod)
+    item["_ssuWarningBadge"] = any(f["_ssuWarnings"] for f in files)
+    needs = mod_requirements.requirements(mod, card[0])
+    if needs or card[0] in mod_requirements.SUPPORT:
+        _requirements_page(mod, card, files, description, needs)
+        return
     if not files:
-        types = sorted({os.path.splitext(str(f.get("_sFile", "")))[1].lower()[:10]
-                        for f in mod.get("_aFiles") or []} - {""})
-        reason = "Unsupported file type " + ", ".join(types[:3]) if types else "No files hosted on GameBanana."
-        browser(NOTICE, rows=["Back"], message=reason + " Choose ZIP, 7z or RAR.")
+        _unavailable(mod, card)
         return
     page, cursor = 1, 0
     pages = (len(files)+4)//5
+    book = service_mods.state()
     while True:
         part = files[(page-1)*5:page*5]
-        names = [_file_label(f) for f in part]
+        names = ["  /  ".join(filter(None, (_installed_file(card[0], f, book), _file_label(f)))) for f in part]
         press, cursor, _ = browser(FILES, page=page, pages=pages, cursor=cursor, cards=[card], rows=names,
+                                   warnings=[f.get("_ssuWarnings", ()) for f in part],
                                    message=description[:260])
         if press == BACK:
             return
@@ -446,48 +675,14 @@ def mod_files(item, card):
             page = min(pages, max(1, page+(1 if press == NEXT else -1)))
             cursor = 0
             continue
-        chosen = part[cursor]
-        press, answer, _ = browser(CONFIRM, cards=[card], rows=["Install  " + _size(chosen), "Cancel"],
-                                   message=_file_label(chosen) if chosen.get("_sDescription") else chosen["_sFile"])
-        if press != X or answer != 0:
-            continue
-        browser(WAIT, "download", cards=[card], message="Downloading mod")
-        ref = "GameBanana submission %d, file %d" % (card[0], chosen["_idRow"])
-        native.log("Checking " + ref)
-        try:
-            key = _install_file(item, chosen, card)
-        except InterruptedError:
-            native.log("Cancelled " + ref)
-            continue
-        except TimeoutError as exc:
-            native.log("Timed out " + ref)
-            browser(NOTICE, rows=["Back"], message=str(exc))
-            continue
-        except ValueError as exc:
-            if isinstance(exc.__cause__, OSError):
-                native.log("Download failed for " + ref + " (%s)" % type(exc.__cause__).__name__)
-            else:
-                native.log("Rejected " + ref + " (%s)" % type(exc).__name__)
-            browser(NOTICE, rows=["Back"], message=str(exc))
-            continue
-        if key is None:
-            continue
-        entry = service_mods.state()["installed"][key]
-        limited = entry.get("costume_only")
-        native.log("Installed " + ref + (" as costume only" if limited else " " + entry.get("profile", "")))
-        message = ("Plugin installed. Enable it in Installed and restart SSU to build." if entry.get("skyline") else
-                   "Costume only. Enable it in Installed." if limited else
-                   "Installed. Enable it in Installed. Online players must run matching mods.")
-        if entry.get("desktop_libraries"):
-            message = "Desktop libraries skipped. Features that require them may differ on PS5. " + message
-        browser(NOTICE, rows=["Back"], message=message)
-        return
+        if press == X and _download_choice(mod, part[cursor], card):
+            return
 
 
 def _catalog_page(page, term):
     from urllib.parse import quote
     url = (API + "Index?_nPage=%d&_nPerpage=%d&_aFilters%%5BGeneric_Game%%5D=6498"
-           "&_csvProperties=_idRow,_sName,_aPreviewMedia,_aSubmitter,_aCategory") % (page, PER_PAGE)
+           "&_csvProperties=_idRow,_sName,_aPreviewMedia,_aSubmitter,_aCategory,_bIsObsolete,_bIsNsfw,_bHasContentRatings") % (page, PER_PAGE)
     if term:
         url += "&_aFilters%5BGeneric_Name%5D=contains," + quote(term, safe="")
     result = public_json(url)
@@ -508,9 +703,11 @@ def catalog(local=False):
             if local:
                 keys = [k for k, entry in book["installed"].items() if term.casefold() in entry["title"].casefold()]
                 count = len(keys)
+                page = min(page, max(1, (count + PER_PAGE - 1) // PER_PAGE))
                 chunk = keys[(page-1)*PER_PAGE:page*PER_PAGE]
                 cards = [_local_card(k, book) for k in chunk]
                 jobs = [(c[0], None) for c in cards]
+                flags = [book["installed"][k].get("warnings") or _legacy_notices.get(k) for k in chunk]
             else:
                 key = (term, page)
                 if key not in cached:
@@ -525,10 +722,13 @@ def catalog(local=False):
                 existing = {k.split("-", 1)[0] for k in book["installed"]}
                 cards = [_card(item, int(str(item["_idRow"]) in existing)) for item in items]
                 jobs = [(c[0], item) for c, item in zip(cards, items)]
+                flags = [any(item.get(field) for field in ("_ssuWarningBadge", "_bIsObsolete", "_bIsNsfw",
+                                                          "_bHasContentRatings", "_aContentRatings")) for item in items]
             pages = max(1, (count+PER_PAGE-1)//PER_PAGE)
             cursor = min(cursor, max(0, len(cards)-1))
             _previews(jobs[cursor:] + jobs[:cursor])
-            press, cursor, _ = browser(LIBRARY if local else CATALOG, term, page, pages, cursor, cards, message=note)
+            press, cursor, _ = browser(LIBRARY if local else CATALOG, term, page, pages, cursor, cards, message=note,
+                                       warnings=[("!",) if flag else () for flag in flags])
             at[local] = [page, cursor]
             if press == BACK:
                 if term:
@@ -594,91 +794,114 @@ def _mod_details(entry):
     return details
 
 
+# The service worker serializes settings actions. Keep unfinished edits out of
+# the persisted library and the running session until one complete apply.
+_mod_edits = {}
+
+
+def settings_snapshot():
+    import service_mods
+    return service_mods.snapshot(_mod_edits)
+
+
+def _commit_mods(book, changes):
+    import service_mods
+    if not changes:
+        return False
+    _progress("Applying mod selection")
+    started = time.monotonic()
+    try:
+        live = service_mods.apply_changes(book, changes, progress=_progress)
+    except OSError as error:
+        if isinstance(error.errno, int):
+            native.log("Mod apply OS error: %d" % error.errno)
+        if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+            raise ValueError("Console storage is full. Your saved selection is unchanged. "
+                             "Free space and retry Apply Mods.") from error
+        raise
+    native.log("Applied %d mod changes together in %.2f s" % (len(changes), time.monotonic() - started))
+    return live
+
+
+def _save_edits():
+    import service_mods
+    if not _mod_edits:
+        return
+    book = service_mods.state()
+    if book.get("play_mode", "regular") != "regular" or any(k not in book["installed"] for k in _mod_edits):
+        _mod_edits.clear()
+        raise ValueError("The mod library changed. Check the switches in Settings.")
+    _commit_mods(book, _mod_edits.copy())
+    _mod_edits.clear()
+
+
+def _installed_warnings(key, entry):
+    """Older installs predate saved notices. Resolve only the opened archive."""
+    if "warnings" in entry:
+        return entry["warnings"]
+    if key in _legacy_notices:
+        return _legacy_notices[key]
+    import mod_library
+    import mod_warnings
+    try:
+        mid, fid, checksum = mod_library.source(key)
+        if not mid:
+            return ()
+        browser(WAIT, message="Checking mod notices")
+        page = _gamebanana_page(mid)
+        notes = mod_warnings.profile(page)
+        for file in _archives(page):
+            if (str(file.get("_idRow")) == str(fid) and
+                    str(file.get("_sMd5Checksum") or "").lower() == checksum):
+                notes = file["_ssuWarnings"]
+                break
+        if len(_legacy_notices) >= 64:
+            _legacy_notices.clear()
+        _legacy_notices[key] = notes
+        return notes
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError):
+        return ()
+
+
 def toggle(key, card=None):
     import service_mods
     from mod_compat import active_folders
     book = service_mods.state()
-    if book.get("play_mode", "regular") != "regular" or book["installed"][key].get("hdr"):
+    entry = book["installed"][key]
+    if book.get("play_mode", "regular") != "regular" or entry.get("hdr"):
         return notice("Play mode", "Use Manage mod library to change play mode. Choose Regular to edit individual mods.")
-    keys = [k for k, item in book["installed"].items() if not item.get("hdr")]
-    original = {k: active_folders(book["installed"][k]) for k in book["enabled"]}
-    changes = {}
-
-    def selected(k):
-        return changes.get(k, original.get(k))
-
-    def switch(k):
-        entry = book["installed"][k]
-        folders = None
-        if selected(k) is None:
-            folders = _choose_folders(entry) if len(entry["folders"]) > 1 else active_folders(entry)
-            if folders is None:
-                return False
-        if folders == original.get(k):
-            changes.pop(k, None)
-        else:
-            changes[k] = folders
-        return True
-
-    # Keep the installed card's details and folder picker. Both entry
-    # points then edit a single draft until the player chooses Apply.
-    page, row = divmod(keys.index(key), 7)
-    cursor = row + 1
+    if card is None and key in _mod_edits:
+        # Flipping a pending switch again restores its original folders.
+        del _mod_edits[key]
+        return
+    enabled = key in book["enabled"]
     if card is not None:
-        action = "Disable" if selected(key) is not None else "Enable"
-        if browser(MANAGE, cards=[card], rows=[action, "Back"],
-                   message=_mod_details(book["installed"][key]))[:2] != (X, 0):
+        action = "Disable" if enabled else "Enable"
+        selection = browser(MANAGE, cards=[card], rows=[action, "Delete", "Back"],
+                            warnings=[_installed_warnings(key, entry)]*3,
+                            message=_mod_details(entry))[:2]
+        if selection == (X, 1):
+            if browser(CONFIRM, "delete", cards=[card], rows=["Delete installed copy", "Cancel"], cursor=1,
+                       message="Remove this mod from Installed and disable it? FTP originals are kept.")[:2] == (X, 0):
+                _progress("Removing mod")
+                removed = service_mods.delete_mod(key, _progress)
+                native.log("Mod removal: " + ("complete" if removed else "pending restart"))
+                browser(NOTICE, rows=["Back"], message="Mod deleted." if removed else
+                        "Removed from Installed. Restart SSU to finish deleting files.")
             return
-        if not switch(key):
+        if selection != (X, 0):
             return
-        cursor = 0
-
-    pages = (len(keys) + 6) // 7
-    while True:
-        chunk = keys[page*7:page*7+7]
-        rows = ["Apply changes (%d)" % len(changes) if changes else "Done"]
-        for k in chunk:
-            label = service_mods.display_title(book["installed"][k])
-            mark = "* " if k in changes else "  "
-            rows.append(mark + ("On    " if selected(k) is not None else "Off   ") + label)
-        hint = "X Toggle    Circle Back    * Pending"
-        title = "Installed mods"
-        if pages > 1:
-            title += "    %d / %d" % (page + 1, pages)
-            hint += "    Left / Right   Page"
-        button, cursor = menu(title, rows, hint, min(cursor, len(rows)-1))
-        if button in (LEFT, RIGHT):
-            page = (page + (1 if button == RIGHT else -1)) % pages
-            continue
-        if button == X and cursor:
-            switch(chunk[cursor-1])
-            continue
-        if not changes:
+    folders = None
+    if not enabled:
+        folders = _choose_folders(entry) if len(entry["folders"]) > 1 else active_folders(entry)
+        if folders is None:
             return
-        if button != X:
-            answer, action = menu("Pending mod changes", ["Apply changes (%d)" % len(changes),
-                                  "Keep editing", "Discard changes"], "X Select    Circle Keep editing")
-            if answer != X or action == 1:
-                continue
-            if action == 2:
-                return
-        _progress("Applying mod selection")
-        started = time.monotonic()
-        try:
-            live = service_mods.apply_changes(book, changes, progress=_progress)
-        except (ValueError, OSError, RuntimeError) as exc:
-            native.log("Mod selection not saved (%s)" % type(exc).__name__)
-            notice("Change selection and retry", str(exc))
-            continue
-        native.log("Applied %d mod changes together in %.2f s" % (len(changes), time.monotonic() - started))
-        break
-    text = "Close and reopen SmashStation Ultimate from PS5 Home to apply the saved selection."
-    if live:
-        text = "Local selection updated. Textures change when drawn again."
-    if card is not None:
-        browser(NOTICE, rows=["Back"], message=text)
-    else:
-        notice("Mods saved", text)
+    if card is None:
+        _mod_edits[key] = folders
+        return
+    # The Installed card already identifies the mod and the requested action.
+    # Return straight to the same grid after publishing the updated selection.
+    _commit_mods(book, {key: folders})
 
 
 def _pick_row(title, rows, start=0):
@@ -733,11 +956,44 @@ def _load_order():
 def _fetch_list_item(mid, fid, checksum):
     _progress("Checking GameBanana file")
     page = _gamebanana_page(mid)
-    file = next((f for f in page.get("_aFiles") or [] if (not fid or int(f["_idRow"]) == fid)
+    file = next((f for f in _archives(page) if (not fid or int(f["_idRow"]) == fid)
                  and (not checksum or str(f.get("_sMd5Checksum") or "").lower() == checksum)), None)
+    if file and not fid and not checksum and file["_ssuRank"] in ("Older", "Obsolete", "Unavailable"):
+        raise ValueError("No current verified file is available. No substitute was selected.")
     if not file:
         raise ValueError("The listed file is unavailable or has changed. No substitute was selected.")
     return _install_file(page, file, _card(page))
+
+
+def _import_ftp():
+    import service_mods
+    installed = service_mods.state()["installed"]
+    names = [n for n in service_mods.ftp_sources() if service_mods.ftp_key(n) not in installed]
+    if not names:
+        return notice("No new FTP mods", "Copy one folder per mod or ZIP, 7z or RAR files into "
+                      "/data/opensmash/ultimate/mods/ and select Import FTP mods again.")
+    labels = [name.encode("utf-8", "replace").decode().replace("\n", " ").replace("\r", " ") for name in names]
+    choice = _pick_row("Import FTP mods", ["Import all new mods (%d)" % len(names)] + labels)
+    if choice is None:
+        return
+    done, failed = 0, []
+    for i in (range(len(names)) if not choice else [choice - 1]):
+        title = labels[i]
+        try:
+            _progress("Importing " + title)
+            key = _install_file({"_sName": title}, {"_sFile": title}, (0, title, "", "FTP import", 0),
+                                ftp_name=names[i])
+            if key:
+                done += 1
+                native.log("FTP import installed")
+        except InterruptedError:
+            break
+        except (OSError, ValueError, RuntimeError) as error:
+            failed.append(title + " - " + str(error))
+            native.log("FTP import failed (%s)" % type(error).__name__)
+    notice("FTP import", "%d installed, %d failed. Enable imported mods in Installed." % (done, len(failed)))
+    if failed:
+        _pick_row("Could not import", failed)
 
 
 def _library_tools():
@@ -745,7 +1001,7 @@ def _library_tools():
     book = service_mods.state()
     current = book.get("play_mode", "regular")
     actions = ["Load order", "File conflicts", "Check for updates", "Export OpenSmash list",
-               "Import OpenSmash list", "Disable all mods", "Play mode   /   " + current.upper()]
+               "Import OpenSmash list", "Disable all mods", "Import FTP mods", "Play mode   /   " + current.upper()]
     if current != "regular":
         actions = actions[-1:]
     if current == "hdr":
@@ -787,14 +1043,15 @@ def _library_tools():
     elif choice == 2:
         newer, missing = mod_library.updates(book, _gamebanana_page, _progress)
         if not newer:
-            return notice("Updates", "%d pages unavailable." % len(missing) if missing else "No newer downloads found.")
+            return notice("Updates", "No current file available for %d mod(s)." % len(missing) if missing else "No newer downloads found.")
         title = "Updates" + ("   /   %d unavailable" % len(missing) if missing else "")
-        i = _pick_row(title, [page["_sName"] + "   /   " + file["_sFile"] for _, page, file in newer])
+        i = _pick_row(title, [page["_sName"] + "   /   " + _file_label(file) for _, page, file in newer])
         if i is None:
             return
         key, page, file = newer[i]
-        if menu("Review update", ["Installed   " + book["installed"][key]["file"], "New   " + file["_sFile"],
-                                  "Install new file", "Cancel"], index=3) != (X, 2):
+        if browser(CONFIRM, "update", cards=[_card(page)], rows=["Install new file", "Cancel"], cursor=1,
+                   message="Installed   " + book["installed"][key]["file"] + "   /   New   " + _file_label(file),
+                   warnings=[file.get("_ssuWarnings", ())]*2)[:2] != (X, 0):
             return
         _progress("Downloading update")
         new = _install_file(page, file, _card(page))
@@ -824,11 +1081,20 @@ def _library_tools():
         if menu("Disable all mods?", ["Disable and keep downloads", "Cancel"], index=1) == (X, 0):
             service_mods.apply_enabled(book, [], _progress)
             notice("Mods disabled", "Reopen SSU for a clean session.")
+    elif choice == 6:
+        _import_ftp()
 
 
 def in_game(page, index=0):
     import service_mods
     try:
+        if page == "discard_mods":
+            _mod_edits.clear()
+            return True
+        if page in ("apply_mods", "library", "tools", "browse", "mods", "patch"):
+            _save_edits()
+            if page == "apply_mods":
+                return True
         if page == "patch":
             service_mods.change_patches(index)
         elif page == "toggle":
@@ -850,6 +1116,48 @@ def in_game(page, index=0):
         return False
 
 
+def _log_skipped_resources(book, root):
+    """Record incomplete packs without logging paths or changing the selected mods."""
+    import re
+    generation = book.get("generation")
+    if not (book.get("enabled") and isinstance(generation, str)
+            and re.fullmatch(r"set-[0-9]+", generation)):
+        return
+    try:
+        with open(os.path.join(root, generation, "applied.json"), "rb") as f:
+            # A diagnostic must not turn a large library into a boot failure.
+            raw = f.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            native.log("Mod resource summary too large for launch log")
+            return
+        report = json.loads(raw.decode("utf-8"))
+        skipped = report.get("skipped", {}) if isinstance(report, dict) else None
+        if not isinstance(skipped, dict):
+            return
+        checks = report.get("stage_checks")
+        if type(checks) is int and 0 < checks <= 1000000:
+            native.log("Stage resources verified: %d" % checks)
+        extra = report.get("roster_additions")
+        if type(extra) is int and 0 < extra <= 1000000:
+            native.log("Additional visible roster entries: %d" % extra)
+        counts = {}
+        for folder, paths in skipped.items():
+            if not isinstance(paths, list):
+                continue
+            key = folder.partition("/")[0]
+            totals = counts.setdefault(key, [0, 0])
+            for path in paths:
+                if isinstance(path, str):
+                    totals[0] += 1
+                    totals[1] += path.lower().startswith(("stream:/sound/", "sound/"))
+        for pos, key in enumerate(book["enabled"], 1):
+            total, audio = counts.get(key, (0, 0))
+            if total:
+                native.log("Mod #%d skipped resources=%d audio=%d" % (pos, total, audio))
+    except (OSError, ValueError, RecursionError, MemoryError) as exc:
+        native.log("Mod resource summary unavailable (%s)" % type(exc).__name__)
+
+
 def home(user=-1):
     """Select the current mount once, without a launcher prompt or countdown."""
     global ACCOUNT, PUBLIC_KEY
@@ -859,6 +1167,26 @@ def home(user=-1):
     ACCOUNT = "/data/opensmash/account/%08x" % user if user >= 0 else None
     os.environ["OPENSMASH_SESSION_MODE"] = "local"
     book = service_mods.state()
+    try:
+        service_mods.collect_deletes(book)
+        service_mods.ftp_folder()
+    except (OSError, ValueError) as error:
+        native.log("Mod library maintenance deferred (%s)" % type(error).__name__)
+    mode = book.get("play_mode", "regular")
+    native.log("Mods: mode %s, %d installed, %d enabled, %d pending removal, plugin recovery %s" %
+               (mode, len(book["installed"]), len(book["enabled"]), len(book.get("pending_delete", ())),
+                "on" if os.environ.get("SSU_PLUGIN_RECOVERY") == "1" else "off"))
+    for position, key in enumerate(book["enabled"], 1):
+        item = book["installed"].get(key, {})
+        # Identify the active selection without logging personal FTP file names.
+        source = "FTP" if key.startswith("0-1-") else "GameBanana" if not item.get("hdr") else "HDR"
+        ids = key.split("-", 2)[:2]
+        public = " " + "-".join(ids) if source == "GameBanana" and len(ids) == 2 and all(x.isdecimal() for x in ids) else ""
+        native.log("Enabled #%d: %s%s, %d folders, %d plugins" %
+                   (position, source, public, len(item.get("selected_folders", item.get("folders", [])) or []),
+                    len(item.get("plugin_files", []) or [])))
+    if os.environ.get("SSU_PLUGIN_RECOVERY") != "1":
+        _log_skipped_resources(book, service_mods.ROOT)
     if book.get("play_mode") == "hdr" and os.environ.get("SSU_PLUGIN_RECOVERY") != "1":
         os.environ["SSU_HDR_MODE"] = "1"
     else:

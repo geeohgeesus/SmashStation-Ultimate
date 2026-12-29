@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "Hacl_Hash_SHA2.h"
 #include "zstd.h"
 #include "mod_index.h"
@@ -17,6 +18,7 @@ int sceKernelClose(int);
 int64_t sceKernelLseek(int, int64_t, int);
 int64_t sceKernelPread(int, void *, size_t, int64_t);
 int64_t sceKernelPwrite(int, const void *, size_t, int64_t);
+int sceKernelFsync(int);
 
 static PyObject *io_error(int64_t rc, const char *path) {
     if (((uint32_t)rc >> 16) == 0x8002u) errno = (uint32_t)rc & 0xffffu;
@@ -190,14 +192,24 @@ static PyObject *save_entry(PyObject *self, PyObject *args) {
 #endif
 
 static PyObject *message(PyObject *self, PyObject *args) {
-    const char *text;
-    if (!PyArg_ParseTuple(args, "s", &text)) return NULL;
-    opensmash_log("%s", text);
+    /* All Python callers, including callbacks used by mod tools, pass this
+     * boundary. A missing formatter drops the line, never the operation. */
+    PyObject *text;
+    if (!PyArg_ParseTuple(args, "U", &text)) return NULL;
+    PyObject *io = PyImport_ImportModule("launch_io");
+    PyObject *event = io ? PyObject_CallMethod(io, "diagnostic", "O", text) : NULL;
+    if (event && PyUnicode_Check(event)) {
+        const char *safe = PyUnicode_AsUTF8(event);
+        if (safe) opensmash_log("%s", safe);
+    }
+    Py_XDECREF(event);
+    Py_XDECREF(io);
+    PyErr_Clear();
     Py_RETURN_NONE;
 }
 
-/* CPython's buffered file checks query descriptor flags the console libc does
- * not implement. Use the same ordinary C file calls as the working SDK writer. */
+#include "build_output.h"
+
 static PyObject *write_atomic_file(PyObject *self, PyObject *args) {
     const char *path;
     Py_buffer data;
@@ -207,16 +219,10 @@ static PyObject *write_atomic_file(PyObject *self, PyObject *args) {
     if (!tmp) { PyBuffer_Release(&data); return PyErr_NoMemory(); }
     memcpy(tmp, path, plen);
     memcpy(tmp + plen, ".partial", sizeof ".partial");
-    FILE *stream = fopen(tmp, "wb");
-    int failed = stream == NULL, saved = errno;
-    if (stream) {
-        if (fwrite(data.buf, 1, (size_t)data.len, stream) != (size_t)data.len) { failed = 1; saved = errno ? errno : EIO; }
-        if (fclose(stream) != 0 && !failed) { failed = 1; saved = errno; }
-        if (!failed && rename(tmp, path) != 0) { failed = 1; saved = errno; }
-    }
+    int saved = ssu_save_output(path, tmp, data.buf, (size_t)data.len);
     free(tmp);
     PyBuffer_Release(&data);
-    if (failed) { errno = saved; return PyErr_SetFromErrnoWithFilename(PyExc_OSError, path); }
+    if (saved) { errno = saved; return PyErr_SetFromErrnoWithFilename(PyExc_OSError, path); }
     Py_RETURN_NONE;
 }
 

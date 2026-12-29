@@ -18,6 +18,7 @@
 #include "settings.h"
 #ifdef __PROSPERO__
 #include "ps5/services.h"
+#include "ps5/romfs.h"
 #endif
 
 #define CREATE_SYSTEM_EVENT "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"
@@ -378,7 +379,9 @@ HLE(_ZN2nn4pctl32CheckFreeCommunicationPermissionEb) { c->x[0] = 1; }
  * per line of <data dir>/aoc.cfg, which tools/nca.py aoc-cfg writes from the installed DLC.
  * The game only counts and lists them: Smash's DLC data ships in the game's own RomFS, and an
  * add-on content package just unlocks it. No aoc.cfg means no DLC. */
-static i32 aoc_index[512], aoc_count;
+/* Match addon_record's complete index range. A sparse ID is not a count. */
+enum { AOC_END = 0x1000 };
+static i32 aoc_index[AOC_END - 1], aoc_count;
 
 static void aoc_load(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
@@ -388,12 +391,22 @@ static void aoc_load(void) {
     char path[1024], line[256];
     snprintf(path, sizeof path, "%s/aoc.cfg", rt_data_dir);
     FILE *f = fopen(path, "r");
-    while (f && aoc_count < (i32)(sizeof aoc_index / sizeof *aoc_index) && fgets(line, sizeof line, f)) {
-        int index;
-        if (line[0] != '#' && sscanf(line, "%d", &index) == 1 && index > 0) aoc_index[aoc_count++] = index;
+    unsigned char seen[AOC_END / 8] = {0};
+    while (f && fgets(line, sizeof line, f)) {
+        char *end;
+        long index = strtol(line, &end, 10);
+        if (index <= 0 || index >= AOC_END || (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n')) continue;
+        unsigned bit = 1u << (index & 7);
+        if (seen[index >> 3] & bit) continue;
+        seen[index >> 3] |= bit;
+        aoc_index[aoc_count++] = (i32)index;
     }
     if (f) fclose(f);
     if (aoc_count) fprintf(stderr, "[aoc] %d add-on contents installed (%s)\n", aoc_count, path);
+#ifdef __PROSPERO__
+    snprintf(line, sizeof line, "DLC index loaded, %d unique entries", (int)aoc_count);
+    ps5_note(line);
+#endif
     InitOnceComplete(&once, 0, NULL);
 }
 

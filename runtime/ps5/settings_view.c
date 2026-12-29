@@ -81,17 +81,9 @@ static void action(const SsuSettings *v,float x,float y,float width,int index,co
     target(v,index==1?SSU_APPLY:SSU_QUIT,0,x,y,width,56,0);
 }
 
-static const SsuSettings *drawn;
-void ps5_settings_draw(const SsuSettings *v,float w,float h) {
-    if (w<=0 || h<=0) return;
-    drawn=v;
+static void panel(float w,float h,float y,float height,float list,float body) {
     scale=w/1920 < h/1080 ? w/1920 : h/1080;
     left=(w-1920*scale)*.5f;
-    int visible=v->count-v->first;
-    if (visible>SSU_VISIBLE) visible=SSU_VISIBLE;
-    int slots=visible<5?5:visible;
-    float body=slots*64+50, height=body+286, y=(1080-height)*.5f;
-    float list=y+190, footer=list+body;
     ovl_rect(0,0,w,h,OVL_RGBA(1,6,15,118));
     box(108,y+10,1704,height,OVL_RGBA(0,2,14,95));
     box(108,y,1704,height,PANEL);
@@ -106,6 +98,73 @@ void ps5_settings_draw(const SsuSettings *v,float w,float h) {
     box(108,y+101,1704,4,RED);
     text(165,y+27,50,262,INK,1,"SETTINGS");
     text(162,y+23,50,262,WHITE,1,"SETTINGS");
+}
+
+/* Account, library, folder and confirmation dialogs share the SSU settings
+ * artwork. Keep the worker's original cursor, actions and localized hints. */
+void ps5_settings_service(const Ps5ServiceView *v,float w,float h) {
+    if (w<=0 || h<=0) return;
+    int info = !v->count || (v->count==1 && !strcmp(v->rows[0],"Back"));
+    int count=v->count>SSU_VISIBLE?SSU_VISIBLE:v->count;
+    int start=v->index-count+1;
+    if (start<0) start=0;
+    float body=info?284:76*(count<3?3:count)+52;
+    float height=body+216, y=(1080-height)*.5f, list=y+104, footer=list+body;
+    panel(w,h,y,height,list,body);
+    text(559,y+28,39,1010,GOLD,1,v->title);
+    if (info) {
+        box(162,list+36,7,body-72,BLUE);
+        wrap(207,list+55,32,1490,WHITE,5,v->hint);
+    } else {
+        char pos[48];
+        snprintf(pos,sizeof pos,"%d / %d",v->index+1,v->count);
+        centered(1689,y+33,30,185,MUTED,0,pos);
+        for (int i=0;i<count;++i) {
+            int row=start+i, on=row==v->index;
+            float at=list+25+76*i;
+            slash(145,at,1596,69,15,on?RED:OVL_RGBA(56,86,134,115));
+            if (on) slash(145,at,9,69,15,YELLOW);
+            const char *label=v->rows[row];
+            int yes=!strncmp(label,"On    ",6), no=!strncmp(label,"Off   ",6);
+            if (yes || no) {
+                text(1584,at+17,27,121,on?WHITE:yes?BLUE:MUTED,0,yes?"On":"Off");
+                label+=6;
+            }
+            float area=(yes || no)?1350:1490;
+            int long_row=measure(label,30,0)>area;
+            wrap(192,at+(long_row?3:15),long_row?25:30,area,WHITE,2,label);
+        }
+        if (v->count>count) {
+            float track=76*count-7, thumb=track*count/v->count;
+            box(1772,list+25,5,track,HAIR);
+            box(1772,list+25+(track-thumb)*start/(v->count-count),5,thumb,BLUE);
+        }
+    }
+    box(108,footer,1704,112,INK);
+    box(108,footer,1704,2,HAIR);
+    if (!v->count) {
+        for(int i=0;i<3;++i) slash(166+i*27,footer+37,17,38,19,i==2?YELLOW:RED);
+        text(287,footer+38,27,1370,PAPER,0,"SmashStation Ultimate");
+    } else if (info) {
+        button(178,footer+57,'X');
+        text(221,footer+39,27,476,WHITE,0,"Back");
+    } else {
+        badge(161,footer+34,109,"D-pad");
+        text(297,footer+38,27,253,WHITE,0,"Navigate");
+        wrap(568,footer+28,25,1180,PAPER,2,v->hint);
+    }
+}
+
+static const SsuSettings *drawn;
+void ps5_settings_draw(const SsuSettings *v,float w,float h) {
+    if (w<=0 || h<=0) return;
+    drawn=v;
+    int visible=v->count-v->first;
+    if (visible>SSU_VISIBLE) visible=SSU_VISIBLE;
+    int slots=visible<5?5:visible;
+    float body=slots*64+50, height=body+286, y=(1080-height)*.5f;
+    float list=y+190, footer=list+body;
+    panel(w,h,y,height,list,body);
     if (v->message && *v->message) wrap(562,y+23,25,1196,GOLD,2,v->message);
     else text(564,y+34,32,1150,GOLD,1,"SMASHSTATION ULTIMATE");
     tab_strip(v,y+104);

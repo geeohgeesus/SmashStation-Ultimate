@@ -4,12 +4,12 @@
 
 <h1 align="center">SmashStation Ultimate (SSU)</h1>
 
-<p align="center"><strong>V1.0.5</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
+<p align="center"><strong>V1.0.6</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
 
 SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Open SSU from Home to build the game from your own backup and 13.0.5 update. The PS5 compiles the game and saves the result. After that, the same tile starts the game.
 
 <p align="center">
-  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5"><strong>SSU 1.0.5 release</strong></a> ·
+  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.6"><strong>SSU 1.0.6 release</strong></a> ·
   <a href="#install-and-play">Install and play</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#debug-menu">Debug menu</a> ·
@@ -20,24 +20,24 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
   <a href="#credits-and-license">Credits</a>
 </p>
 
-## What's new in 1.0.5
+## What's new in 1.0.6
 
-SSU was tested on a **base PS5 running 13.60** and a **PS5 Pro running 14.42**. [See stress test results and average FPS](#average-gameplay-fps).
+**Bring your own mods.** Copy a mod folder or archive to the PS5 by FTP. [Import it into SSU](#importing-and-deleting-mods), then enable it alongside GameBanana downloads. Deleting an installed copy leaves your original files in place.
 
-- **Performance.** SSU prepares more shaders before the fight and spends less time holding frames during stage entry. Turn on the [FPS counter](#fps-counter) to see how your match runs.
-- **Mods.** Resume interrupted downloads, change several mods at once, choose variants and load order, check conflicts and share OpenSmash mod lists.
-- **Online.** Compatible fighter plugins and extra stage slots now use [OpenSmash’s matching rules](#playing-with-the-same-mods) for PC and PS5 players.
-- **Setup.** The ZIP includes a `dlc/` folder. The [logs](#report-a-bug) now go in `SSU Log/` beside `eboot.bin`.
+- **GameBanana** shows required, recommended and optional files on the mod page. Download supported requirements there. Press **Triangle** on a file to read its warnings.
+- **Stage mods** load with corrected texture information. SSU now checks each stage replacement before saving a selection. [Blizzfield](https://gamebanana.com/mods/440768) ran on a base PS5 with nine mods enabled.
+- **Character select** adjusts the grid for supported expanded rosters. A layout mod can still supply its own grid.
+- **Large DLC collections** can exceed 512 entries. SSU also improves recovery after interrupted saves. SSU keeps the [previous launch’s logs](#report-a-bug) for one restart.
 
-[All changes since 1.0.4](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5) · [Update an existing installation](#update-an-existing-installation)
+[All changes since 1.0.5](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.6) · [Update an existing installation](#update-an-existing-installation) · [Performance results](#average-gameplay-fps)
 
 ## What you need
 
 | Requirement | Details |
 | --- | --- |
-| Console | A PS5 that can launch folder-based homebrew. Tested on **base PS5 13.60** and **PS5 Pro 14.42**. |
+| Console | A PS5 that can launch folder-based homebrew. SSU 1.0.6 was tested on a **base PS5 running 13.60**. See [PS5 Pro results for 1.0.5](#average-gameplay-fps). |
 | Required launcher | Run **ShadowMount** to register the Home tile and mount the app. See [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus). |
-| Player | The [SSU 1.0.5 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5) has `PPSA96505.zip` and `SHA256SUMS.txt`. |
+| Player | Open **Assets** on the [SSU 1.0.6 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.6) for `PPSA96505.zip` and its checksum, `SHA256SUMS.txt`. |
 | Game | Your own extracted **`.xci`** game card backup and **one 13.0.5 update `.nsp`**. A 13.0.4 backup works with the separate 13.0.5 update. SSU targets 13.0.5 only. The update package must include its original `.cnmt.xml` metadata and program. SSU reads both inside the NSP. |
 | Encrypted files | Your own Switch’s **`prod.keys`** if the game, update or DLC is encrypted. Extracting a ZIP or 7z archive can still leave encrypted game files inside. |
 | Optional DLC | Extracted packages (`.nsp` or `.nsz`), ZIP archives or 7z archives. |
@@ -49,15 +49,15 @@ The download contains the PS5 app and build tools. You supply the game, update, 
 
 ### Update an existing installation
 
-1. Close SSU from PS5 Home. Download `PPSA96505.zip` from the [1.0.5 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5) and extract it once.
+1. Close SSU from PS5 Home. Open the [1.0.6 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.6), expand **Assets** and download `PPSA96505.zip`. Extract it once.
 2. **Merge** the contents of the extracted `PPSA96505` folder into `/data/homebrew/PPSA96505/`. Overwrite matching app files. Keep your game files, DLC, keys and everything under `/data/opensmash/`, including saves, settings, mods and the compiled game.
-3. Open the same Home tile. SSU checks and reuses a valid 1.0.4 base build. If you use plugins, the first launch can take several minutes while SSU rebuilds the modded player. Leave SSU open until it finishes.
+3. Open the same Home tile. SSU checks the existing build and reuses compatible files. The first offline launch can update older stage or character select mods. Leave SSU open while it prepares the files. Large packs and plugins can take several minutes.
 
 Your existing DLC can stay beside `eboot.bin`. Use the included `dlc/` folder for new packs and keep just one copy of each file.
 
 ### New installation
 
-1. Start **ShadowMount**. Download `PPSA96505.zip` from the [1.0.5 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.5) and extract it once. The ZIP already contains the `PPSA96505` folder.
+1. Start **ShadowMount**. Open the [1.0.6 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.6), expand **Assets** and download `PPSA96505.zip`. Extract it once. The ZIP already contains the `PPSA96505` folder.
 2. Open that folder and find **`eboot.bin`**. Put your extracted `.xci`, the extracted 13.0.5 update `.nsp` and any required `prod.keys` **right beside it**. Drop optional DLC into the included **`dlc/`** folder. Keep all the app files from the ZIP.
 3. Copy the whole **`PPSA96505`** folder to **`/data/homebrew/`** on the PS5. If the app is already there, copy only your own files into `/data/homebrew/PPSA96505/`.
 4. Open **SmashStation Ultimate** from Home. SSU checks the update, scans the supplied DLC and starts compiling automatically. Leave the app open through the final link and verification. The game starts automatically when the build passes.
@@ -107,7 +107,9 @@ The PS5 compiles the main program, two SDK modules and 98 fighter and shared mod
 | Settings | D-pad left / right | Change a value |
 | Mod browser | Triangle / Square | Search / switch between GameBanana and Installed |
 | GameBanana | L1 / R1 | Previous / next page |
-| Mod file list | Square | Read the author's description. Use L1 / R1 to turn pages and X to return. |
+| Mod file list | Square | Read the author’s description. |
+| Mod file list | Triangle | Read warnings for the highlighted file, when available. |
+| Description or warnings | L1 / R1, then X | Turn pages and return to the selected file. |
 | Mod download | X | Cancel and return to the file list |
 | Installed mods | D-pad left / right | Previous / next page |
 
@@ -157,7 +159,7 @@ For an unmodded room, choose **Vanilla** in [Manage mod library](#manage-mod-lib
 
 **Check the file you choose.** A single GameBanana page can offer both a costume and a version with custom moves. The browser lists files for other platforms too.
 
-| Mod type | Support in 1.0.5 |
+| Mod type | Support in 1.0.6 |
 | --- | --- |
 | Skins, costumes and portraits | Compatible replacements use the fighter and color listed by the author. A mod marked **Costume only** changes the appearance and leaves the original moveset in place. |
 | Effects, UI, sound and music | SSU can replace existing resources. Some costume-specific effects require [One Slot Effects](#plugin-support). |
@@ -170,9 +172,15 @@ For an unmodded room, choose **Vanilla** in [Manage mod library](#manage-mod-lib
 
 For **online play**, see [playing with the same mods](#playing-with-the-same-mods).
 
+### Character select layouts
+
+SSU sizes the character select screen (CSS) for supported roster changes, including packs that replace the full roster. An enabled custom layout takes priority. Use one layout at a time.
+
+A preset can display names or blank slots for missing fighters. Install the corresponding fighters and any separate portraits or announcer files the author specifies. Check the author’s warnings before using Random or Squad Strike.
+
 ### Added stages
 
-Choose the **added slot** download in **Installed**, enable it and select **Apply changes**. Close SSU from PS5 Home and reopen it. SSU prepares the stage files using the existing base build. You can use an added stage without installing a fighter mod.
+Choose the **added slot** download in **Installed** and select **Enable**. Close SSU from PS5 Home and reopen it. SSU prepares the stage files using the existing base build. You can use an added stage without installing a fighter mod.
 
 - **Missing tile after updating?** Disable and re-enable the pack, apply the changes and restart SSU.
 - **Tested on PS5.** [Granny’s House](https://gamebanana.com/mods/739916) (Celeste Prologue, file `1915315`) appeared as a separate tile in Stage Select and loaded for a local match.
@@ -181,27 +189,41 @@ Choose the **added slot** download in **Installed**, enable it and select **Appl
 
 ### Installing mods
 
-The browser accepts ZIP, 7z and single-file RAR archives, including RAR5. Check the author’s slot and dependency notes before downloading.
+The browser accepts ZIP, 7z and single-file RAR archives, including RAR5. SSU refreshes file details when you open a mod. **Newest** marks the latest active upload when dates are available. Archived files are hidden. Check the author's file descriptions when a page offers multiple versions, such as a costume and an Echo fighter.
 
 Select the **GameBanana** shopping bag beside **Online** on the main menu. It replaces the Nintendo eShop shortcut and opens a grid of mod previews. **Settings → Mods** opens the same library.
+
+When a mod lists dependencies, **Files & requirements** keeps the main download at the top. Select **Download** beside a requirement to install it and return to the same page. Use **L1 / R1** for more requirements. **Built in** means SSU already handles that feature. **External** means SSU has no verified download for that entry. Enable separately installed mods in **Installed**. SSU loads shared support files automatically with compatible plugins.
+
+**Warnings appear in red.** Highlight a file and press **Triangle** to read the notices for that version. The author’s listing may contain additional instructions in images, comments or linked pages.
 
 1. Browse the picture grid or press **Triangle** to search. Select a mod with **Circle** to see its files. When a description is available, press **Square** to read it and **X** to return to your selected file.
 2. Choose a file and confirm. SSU checks the completed download, unpacks it and adds it to **Installed** with the new mod switched **off**. Press **X** during the download to cancel.
 3. From the grid, press **Square** to open **Installed**, select the mod and choose **Enable**. For a costume, select the fighter and color listed by the author. Slot `c00` is the first color, `c01` the second.
 4. If **Mod folders** appears, review the selected variants and add-ons. SSU starts with OpenSmash’s defaults. Press **Circle** to toggle a folder, then choose **Enable selected**. Press **X** to cancel.
-5. Select any other mods you want to change. An asterisk marks each pending change. Choose **Apply changes** once for the entire selection. You can also go back to keep editing or discard your changes. If a build fails, your previous selection stays active.
+5. **Installed** saves the selected mod directly. To change several mods together, use the switches in **Settings → Mods**. Each change shows **Pending**. Choose **Apply changes** or leave the tab to save them together. Switch a mod back to undo one edit or choose **Discard changes** to undo them all.
 6. If SSU says **Next launch**, finish the match, close SSU from Home and reopen it. Check **Settings → Mods → Running now** to confirm which mods loaded.
 
 **Interrupted download?** Choose **Resume download** to keep the parts already received. If a plugin dependency fails, choose **Retry support files** to keep the downloaded mod. Both options apply while the installer is open. Cancelling or closing SSU discards the unfinished install.
 
 **Installed** counts downloads. **On** counts mods selected for the next launch. **Running now** shows what the current game has loaded. Leave **ARCropolis code patches** on **Auto** for extra costume slots when playing with mods.
 
+### Importing and deleting mods
+
+Start SSU once to create `/data/opensmash/ultimate/mods/`. Use **Regular** play mode to edit installed mods.
+
+1. Copy the contents of an existing `ultimate/mods/` folder into that directory. Each mod gets its own folder, such as `ultimate/mods/My costume/fighter/`. ZIP, 7z and single-file RAR packs can go there too.
+2. After the transfer finishes, open **Settings → Mods → Manage mod library → Import FTP mods**. Select a mod or choose **Import all new mods**. SSU checks the files, asks before installing plugins and stores a separate copy. Leave room for that copy.
+3. Enable the imported mods in **Settings → Mods** and choose **Apply changes**. Restart if prompted. Import skips names that already have a library copy.
+
+To remove a mod, open **GameBanana**, press **Square** for **Installed**, select the mod and choose **Delete → Delete installed copy**. SSU disables the mod and removes it from the library. Files still in use are removed on restart. The original FTP files stay in place. To replace an import with a newer copy of the same name, delete the installed copy first and import again after any requested restart.
+
 ### Manage mod library
 
 Open **Settings → Mods → Manage mod library**. Return to **Regular** to edit your main selection.
 
 - **Load order** lets you move a folder to a new position. Choose **Save order** at the top of the first page. **File conflicts** shows which mod wins when several replace the same path. The last folder wins.
-- **Check for updates** compares installed files to their GameBanana pages. Review the file before installing it. SSU keeps the previous download and matches the selected variants by folder name when possible.
+- **Check for updates** compares installed files with current GameBanana uploads. Review the filename and variant before installing. SSU keeps the previous download and matches selected folders by name when possible. Shared lists that specify a file ID or checksum still require an exact match.
 - **Export OpenSmash list** writes a JSON file under `/data/opensmash/marketplace/lists/`. Place a list from another player there and choose **Import OpenSmash list**. The list contains names, download IDs and selections. It contains no mod data. Missing downloads come from GameBanana. SSU reports any unmatched folders.
 - **Play mode** offers Regular, Vanilla, HDR and Combined. Vanilla remembers your regular selection. HDR runs HewDraw Remix on its own. Combined loads it first, then your regular mods. Restart SSU after a mode change.
 
@@ -234,13 +256,15 @@ Some plugins register file changes or character data on their first launch. Reop
 ### Installing a mod with custom code
 
 1. Disable any older costume-only or local-rule copy, close SSU from Home and reopen it. Select the download and choose **Install full mod** or **Install original plugin** when prompted.
-2. After SSU verifies the support files, choose **Enable** in **Installed**, select **Apply changes**, close SSU and reopen it.
+2. After SSU verifies the support files, choose **Enable** in **Installed**, close SSU and reopen it.
 3. Allow several minutes for the PS5 to build a separate player for mods with custom code. It reuses your existing fighter libraries. If a new portrait is missing after the first launch, reopen SSU once more to apply the roster entries.
 4. For online play, check **Running now** and [match the other players’ selections](#playing-with-the-same-mods).
 
 ## Performance and known issues
 
 ### Average gameplay FPS
+
+**SSU 1.0.6** averaged **60.0 FPS** over a 63-second sample of a Blizzfield match on the base PS5 running 13.60. Nine mods were enabled. The longer tests below cover version 1.0.5.
 
 SSU 1.0.5 ran for **over 14 hours on PS5 Pro** and **over 8 hours on base PS5** without a crash, freeze or restart. Each match ran on one stage with eight CPU fighters.
 
@@ -258,7 +282,9 @@ SSU targets **60 FPS**. Stage layout, fighter count, mods and shaders encountere
 | Area | PS5 testing |
 | --- | --- |
 | Frame pacing | In a base PS5 playtest, SSU reached 60 FPS on a stage where frame rates had previously dropped into the 20s and 30s. Some matches still hitch during stage entry or when new effects appear. |
-| Startup | One base PS5 test crashed during the intro or title screen. The next launch reached a match. If this happens, [save the logs](#report-a-bug) before retrying. |
+| Startup | [#4](https://github.com/geeohgeesus/SmashStation-Ultimate/issues/4) reported a memory setup failure after a successful build on 1.0.4. If **Player memory permission denied** appears, keep the build and include the **Player loader** lines from `launch.log` in the report. |
+| Relaunch | [#6](https://github.com/geeohgeesus/SmashStation-Ultimate/issues/6) reported a mid-match crash followed by repeated startup crashes on 1.0.5. Recovery has changed in 1.0.6. The cause of the original crash is still under investigation. |
+| Title screen | An earlier base PS5 test stopped during the intro. The next launch reached a match. If this happens, [save the logs](#report-a-bug) before retrying. |
 | Graphics | Some stages and effects can appear late. A costume-specific projectile tint can still show part of the original effect. |
 | Online | PS5 uses delay-based netplay. Check [mod selections](#playing-with-the-same-mods) if a room reports a mismatch. |
 | Mods | A successful download confirms the archive passed the installer checks. Individual costumes, effects and dependencies still vary by mod. |
@@ -269,14 +295,17 @@ Testing has yet to cover eight physical controllers, all firmware versions, HDR 
 
 ## Report a bug
 
-[Open a bug report](https://github.com/geeohgeesus/SmashStation-Ultimate/issues/new?template=bug_report.yml). Include your SSU version, PS5 model and firmware, what you last saw and the steps to reproduce it. For a mod issue, include the GameBanana link, file ID or filename, selected folders and whether you installed the plugin or only the costume. Mention the fighter, color or stage you selected.
+[Open a bug report](https://github.com/geeohgeesus/SmashStation-Ultimate/issues/new?template=bug_report.yml). Include your SSU version, PS5 model and firmware, what you last saw and the steps to reproduce it. For a mod issue, say whether it came from GameBanana or FTP. Include the listing and file ID when available, selected folders and whether you installed the plugin or only the costume. Mention the fighter, color or stage you selected.
 
-**Copy the logs before reopening SSU.** Each launch replaces them. Open `/data/homebrew/PPSA96505/SSU Log/` beside `eboot.bin` in your PS5 file manager or FTP client.
+Open `/data/homebrew/PPSA96505/SSU Log/` beside `eboot.bin` in your PS5 file manager or FTP client. SSU 1.0.6 keeps the prior run under `previous/`. If the game has already reopened once, look there. Copy the relevant logs before a second restart. On older versions, copy them before reopening.
+
+Look for **Filtered diagnostics** at the top of `launch.log`. These logs keep DLC names, public GameBanana IDs, timing, memory setup results and crash details. They omit controller user IDs, account details, IP addresses and local folder paths. Check any custom DLC names before posting. Logs created by older builds may still contain personal information.
 
 | Problem | Log |
 | --- | --- |
 | Setup, game build, DLC detection, mod install or launch | `launch.log` |
 | Intro crash, in-game crash, freeze, graphics or performance | `player.log` and any relevant lines from `player-stdout.log` |
+| Crash in 1.0.6 | Match the run number in `launch.log` to `faults.log` and `last-crash.txt` or `last-stopped.txt`, when present. Include the final status lines and the console error message. |
 
 If the app folder is read-only, check `/data/SSU Log/`. Versions through 1.0.4 wrote logs under `/data/opensmash/`. Keep that folder for your saves and compiled game.
 

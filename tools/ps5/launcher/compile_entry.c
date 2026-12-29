@@ -46,7 +46,7 @@ void *opensmash_compile_unit(const char *source, size_t length, size_t *out_size
     size_t size = 0;
     unsigned char *obj = cc1_compile_with(args, nargs, path, source, length,
                                           opensmash_headers, opensmash_header_count, &size, &diagnostics);
-    if (diagnostics && *diagnostics) opensmash_log("Clang: %.1200s", diagnostics);
+    if (diagnostics && *diagnostics) opensmash_log("Compiler emitted a diagnostic");
     free(diagnostics);
     if (!obj) return NULL;
     if (size < 64 || memcmp(obj, "\x7f" "ELF", 4) || obj[4] != 2 || obj[5] != 1 ||

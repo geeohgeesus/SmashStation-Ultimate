@@ -11,6 +11,8 @@ from startup_build import write_atomic
 
 
 def source(key):
+    if re.fullmatch(r"0-1-[0-9a-f]{32}", key):
+        return None, None, None
     match = re.fullmatch(r"([0-9]+)-([0-9]+)-([0-9a-f]{32})", key)
     if not match:
         raise ValueError("Invalid mod source in library")
@@ -165,10 +167,92 @@ def import_list(rows, fetch, progress=None):
     return downloaded, len(changes), missing
 
 
+def _number(value):
+    return int(value) if str(value).isascii() and str(value).isdigit() and len(str(value)) <= 12 else 0
+
+
+def _superseded(file):
+    return bool(re.search(r"\b(outdated|obsolete|deprecated|old version|previous version)\b",
+                          str(file.get("_sDescription") or ""), re.I))
+
+
+def archives(page):
+    """Prefer current files, newest upload first. Keep distinct variants selectable."""
+    import mod_warnings
+    common = mod_warnings.profile(page)
+    files = [f for f in page.get("_aFiles") or [] if isinstance(f, dict) and not f.get("_bIsArchived")
+             and str(f.get("_sFile", "")).lower().endswith((".zip", ".7z", ".rar"))]
+    files.sort(key=lambda f: (_superseded(f), -_number(f.get("_tsDateAdded")), -_number(f.get("_idRow"))))
+    result = []
+    for i, f in enumerate(files):
+        badge = ""
+        if f.get("_sAvResult") not in ("clean", "", None):
+            badge = "Unavailable"
+        elif page.get("_bIsObsolete"):
+            badge = "Obsolete"
+        elif _superseded(f):
+            badge = "Older"
+        elif not i and len(files) > 1 and _number(f.get("_tsDateAdded")):
+            badge = "Newest"
+        row = dict(f, _ssuRank=badge)
+        row["_ssuWarnings"] = mod_warnings.download(row, common)
+        result.append(row)
+    return result
+
+
+def unavailable_reason(page):
+    rows = page.get("_aFiles") or []
+    if rows and all(isinstance(f,dict) and f.get("_bIsArchived") for f in rows):
+        return "All downloads are archived. The author has no current file here."
+    return ("No ZIP, 7z or RAR file is listed." if rows else
+            "There are no current downloads on this GameBanana page.")
+
+
+def _variant(filename):
+    # Only collapse explicit version suffixes. Slot numbers and labels such as
+    # "Echo" and "WiFi" are part of the identity of a file.
+    stem = os.path.splitext(filename)[0].casefold()
+    return re.sub(r"[-_ .]+(?:v(?:ersion)?[-_ .]*[0-9]+(?:[._-][0-9]+)*|[0-9]+(?:[._][0-9]+){1,3})$", "", stem)
+
+
+def update_files(page, key, entry):
+    _, fid, checksum = source(key)
+    files = [f for f in archives(page) if f["_ssuRank"] not in ("Older", "Obsolete") and _number(f.get("_idRow"))]
+    current = next((f for f in files if _number(f["_idRow"]) == fid), None)
+    new_digest = str((current or {}).get("_sMd5Checksum") or "").lower()
+    date = _number(entry.get("uploaded")) or _number((current or {}).get("_tsDateAdded"))
+    newer = []
+    for f in files:
+        uploaded, candidate = _number(f.get("_tsDateAdded")), _number(f["_idRow"])
+        if candidate == fid or str(f.get("_sMd5Checksum") or "").lower() == checksum:
+            continue
+        if (date and uploaded and (uploaded,candidate) <= (date,fid)) or (not (date and uploaded) and candidate <= fid):
+            continue
+        newer.append(f)
+    old = _variant(entry.get("file") or (current or {}).get("_sFile", ""))
+    same = [f for f in newer if old and _variant(f["_sFile"]) == old]
+    # An author can fix an older upload in place and publish a newer release
+    # on the same page. Prefer the newer release of the selected variant.
+    if current and not same and re.fullmatch("[0-9a-f]{32}", new_digest) and new_digest != checksum:
+        return [current]
+    # An active sibling upload is not evidence of a replacement. If the old
+    # file disappeared, offer the surviving choices for explicit review.
+    choices = {}
+    for file in (same if same or current else newer):
+        # Multiple versions of the same file share one update row. Preserve
+        # named alternatives when the author uses identical filenames.
+        label = str(file.get("_sDescription") or "").strip().casefold()
+        label = re.sub(r"\b(?:version\s*|v)?\d+(?:[._]\d+)+\b", "", label).strip()
+        choices.setdefault((_variant(file["_sFile"]), label), file)
+    return list(choices.values())
+
+
 def updates(book, lookup, progress=None):
     pages, newer, unavailable = {}, [], []
     for key, entry in book["installed"].items():
-        mid, fid, _ = source(key)
+        mid, _, _ = source(key)
+        if not mid or key in book.get("pending_delete", ()):
+            continue
         if mid not in pages:
             if progress:
                 progress("Checking " + entry["title"])
@@ -179,9 +263,20 @@ def updates(book, lookup, progress=None):
                 unavailable.append(entry["title"])
         page = pages[mid]
         if page:
-            latest = mods.newest_update(page.get("_aFiles") or [], fid)
-            if latest and not any(source(k)[:2] == (mid, int(latest["_idRow"])) for k in book["installed"]):
-                newer.append((key, page, latest))
+            choices = update_files(page, key, entry)
+            if not any(f["_ssuRank"] in ("", "Newest") for f in archives(page)) or (
+                    choices and choices[0]["_ssuRank"] == "Unavailable"):
+                if entry["title"] not in unavailable:
+                    unavailable.append(entry["title"])
+                continue
+            for latest in choices:
+                if latest["_ssuRank"] == "Unavailable":
+                    continue
+                candidate = int(latest["_idRow"])
+                digest = str(latest.get("_sMd5Checksum") or "").lower()
+                if not any(source(k)[:2] == (mid, candidate) and (not digest or source(k)[2] == digest)
+                           for k in book["installed"]):
+                    newer.append((key, page, latest))
     return newer, unavailable
 
 

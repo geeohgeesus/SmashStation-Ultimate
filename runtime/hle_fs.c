@@ -22,6 +22,10 @@
 #include "mod_refresh.h"
 #ifdef __PROSPERO__
 #include "ps5/skyline_order.h"   /* (ssu_skyline_active: the local original-plugin test) */
+#define SSU_SAVE_SESSION
+#endif
+#ifdef SSU_SAVE_SESSION
+#include "ps5/save_session.h"
 #endif
 
 #ifndef _WIN32   /* (the save journal's few calls Windows has no stand-in for in runtime/linux) */
@@ -487,6 +491,9 @@ static struct Mount {
     char work[540];         /* save: the working folder (the journal, below) */
     char **tomb; int ntomb; /* save: paths deleted since the last commit */
     int pending;            /* save: a commit was decided but not all of it applied yet */
+#ifdef SSU_SAVE_SESSION
+    int session;            /* save only, protected by jlock */
+#endif
 } mounts[16];
 
 typedef struct Handle {
@@ -553,6 +560,9 @@ static u32 add_mount(const char *name, MountKind kind, const char *root, const c
             snprintf(mounts[i].work, sizeof mounts[i].work, "%s", work ? work : "");
             mounts[i].tomb = NULL;
             mounts[i].ntomb = mounts[i].pending = 0;
+#ifdef SSU_SAVE_SESSION
+            mounts[i].session = -1;
+#endif
             mounts[i].accessor = accessor;
             mounts[i].id = ++serial;
             if (kind == M_HOST) make_dirs(root);
@@ -1062,7 +1072,9 @@ static SaveLock lock_saves(const char *root) {   /* (flock: the shim's objects h
 }
 static int saves_locked(SaveLock fd) { return fd >= 0; }
 static void unlock_saves(SaveLock fd) { if (fd >= 0) close(fd); }
+#ifndef SSU_SAVE_SESSION
 static int pid_alive(DWORD pid) { return pid && pid <= 0x7FFFFFFF && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }
+#endif
 /* The names in a folder: POSIX makes them durable only so. 0 if that failed (an I/O error). Some
  * file systems cannot flush a folder at all (EINVAL, ENOTSUP, ENOSYS: some network and FUSE
  * ones): there the save goes on as it did before folders were flushed, with no promise about a
@@ -1507,7 +1519,7 @@ static int journal_settle(struct Mount *m) {
 
 /* Before a save is mounted: finish a commit that was decided, then drop the working folders
  * and half-written journals of processes that no longer run. */
-static u32 journal_recover(const char *root) {
+static u32 journal_recover(const char *root, int clean_stale) {
     char pat[1024], parent[1024], path[1024];
     const char *leaf = strrchr(root, '\\') ? strrchr(root, '\\') + 1 : root;
     size_t n = strlen(leaf);
@@ -1515,6 +1527,7 @@ static u32 journal_recover(const char *root) {
     int decided = attributes(path) != INVALID_FILE_ATTRIBUTES, applied = journal_apply(root);
     if (applied < 0) return R_HOST_FAILURE;   /* (nothing is dropped while a commit still needs its files) */
     if (decided && applied) fprintf(stderr, "[fs] finished applying a save that was committed but cut short (%s)\n", root);
+    if (!clean_stale) return 0;
     snprintf(pat, sizeof pat, "%s.*", root);
     parent_of(parent, sizeof parent, root);
     WIN32_FIND_DATAA fd;
@@ -1527,7 +1540,12 @@ static u32 journal_recover(const char *root) {
         else if (!_strnicmp(name + n + 1, "journal.", 8)) pid = name + n + 9;
         if (!pid || !pid[0] || strlen(pid) > 10 || strspn(pid, "0123456789") != strlen(pid)) continue;
         unsigned long long id = strtoull(pid, NULL, 10);
-        if (id > 0xFFFFFFFFull || (DWORD)id == GetCurrentProcessId() || pid_alive((DWORD)id)) continue;
+        if (id > 0xFFFFFFFFull || (DWORD)id == GetCurrentProcessId()) continue;
+#ifndef SSU_SAVE_SESSION
+        if (pid_alive((DWORD)id)) continue;
+#else
+        ps5_note("Recovering uncommitted files from a previous save session");
+#endif
         join(path, sizeof path, parent, name);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree(path); else delete_file(path);
         fprintf(stderr, "[fs] dropped %s, not committed by a run that ended (process %llu)\n", name, id);
@@ -1634,8 +1652,27 @@ static u32 journal_mount(const char *name, const char *where) {
     u32 r = mount_named(name) || save_mounted(root) ? R_MOUNT_EXISTS : 0;
     if (!r) {
         make_dirs(root);
+        int clean_stale = 1;
+#ifdef SSU_SAVE_SESSION
+        char unix_root[1024];
+        ps5_note("Opening save session");
+        int session = ps5_save_session(rt_unix_path(root, unix_root, sizeof unix_root));
+        if (session < 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                ps5_note("Save already mounted by another session");
+                LeaveCriticalSection(&jlock);
+                return R_MOUNT_EXISTS;
+            }
+            clean_stale = 0;
+            ps5_note("Save session lock unavailable. Keeping old work folders");
+        }
+#endif
         SaveLock l = lock_saves(root);
-        r = saves_go_on(l, root, "the save is not mounted") ? journal_recover(root) : R_HOST_FAILURE;   /* (strict: nothing recovered or dropped without it) */
+#ifdef SSU_SAVE_SESSION
+        clean_stale = clean_stale && saves_locked(l);
+        ps5_note("Recovering save journal");
+#endif
+        r = saves_go_on(l, root, "the save is not mounted") ? journal_recover(root, clean_stale) : R_HOST_FAILURE;
         if (!r) {   /* (left by a process that had this number before) */
             snprintf(work, sizeof work, "%s.work.%lu", root, (unsigned long)GetCurrentProcessId());
             snprintf(journal, sizeof journal, "%s.journal.%lu", root, (unsigned long)GetCurrentProcessId());
@@ -1646,6 +1683,11 @@ static u32 journal_mount(const char *name, const char *where) {
         unlock_saves(l);
         if (r) fprintf(stderr, "[fs] cannot mount the save in %s (error %lu)\n", root, (unsigned long)GetLastError());
         else r = add_mount(name, M_SAVE, root, work, 0);
+#ifdef SSU_SAVE_SESSION
+        if (!r) mount_named(name)->session = session;
+        else if (session >= 0) close(session);
+        ps5_note(r ? "Save mount failed" : "Save mounted");
+#endif
     }
     LeaveCriticalSection(&jlock);
     return r;
@@ -1833,6 +1875,9 @@ HLE(_ZN2nn2fs7UnmountEPKc) {   /* uncommitted changes to a save are discarded, a
         if (journal_settle(m)) remove_tree(m->work);
         else fprintf(stderr, "[fs] %s: a save is not all applied yet; finished at the next start\n", m->root);
         tomb_clear(m);
+#ifdef SSU_SAVE_SESSION
+        if (m->session >= 0) close(m->session);
+#endif
     }
     EnterCriticalSection(&lock);
     u64 accessor = m && m->kind == M_ARC ? m->accessor : 0;

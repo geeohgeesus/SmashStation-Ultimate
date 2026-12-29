@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import hashlib
 import importlib.util
 import io
+import errno
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,55 @@ class NativeServices(unittest.TestCase):
     def test_settings_worker_mods_and_login(self):
         self.run_native("services", "ps5servicestest")
 
+    def test_warning_overlay_tracks_row_and_uses_red_type(self):
+        with tempfile.TemporaryDirectory() as out:
+            exe = Path(out)/"warning-view"
+            Path(out, "windows.h").write_text("#define GetTickCount64() 0ull\n")
+            subprocess.run(["clang","-std=gnu11","-D__PROSPERO__", "-I"+out, "-Iruntime", "-x","c","-","-o",exe],
+                           cwd=PS5.parents[1], check=True, text=True, input=r"""
+#include <assert.h>
+#include "ps5/mod_browser.c"
+static int red, in_alert;
+void mod_images_sync(const Ps5ServiceView *v) {}
+int mod_image_draw(int id, float x, float y, float w, float h, int fit) { return 1; }
+int ps5_mod_download_cancel_state(void) { return 0; }
+void ovl_rect(float x,float y,float w,float h,unsigned c) {}
+void ovl_quad_soft(const float p[8],unsigned c) {}
+float ovl_mod_glyph(float x,float y,float px,unsigned color,int title,unsigned cp) {
+    if (color==WARNING_TEXT) {
+        assert((color&255)>((color>>8)&255)*2);
+        assert(y+px<951*scale && x<1920*scale);
+        ++red;
+        if(y>830*scale && x>1024*scale) ++in_alert;
+    }
+    return px*.55f;
+}
+int main(void) {
+    Ps5ServiceView v = {.kind=MOD_FILES, .count=5, .card_count=1};
+    strcpy(v.rows[PS5_WARNING_ROW(4)],"Not compatible with Squad Strike");
+    ps5_mod_draw(&v,1920,1080);
+    assert(!red);
+    v.index=4;
+    ps5_mod_draw(&v,1920,1080);
+    assert(in_alert>10);
+    red=in_alert=0;
+    strcpy(v.query,"requirements");
+    ps5_mod_draw(&v,1280,720);
+    assert(in_alert>10);
+    v.kind=MOD_CONFIRM; v.index=0; v.count=2; red=in_alert=0;
+    strcpy(v.rows[PS5_WARNING_ROW(0)],"Read this warning before play");
+    ps5_mod_draw(&v,1920,1080);
+    assert(in_alert>10);
+    v.kind=MOD_ABOUT; v.count=4; red=in_alert=0;
+    strcpy(v.query,"warnings");
+    strcpy(v.rows[3],"A final warning on page four");
+    ps5_mod_draw(&v,1920,1080);
+    assert(red>20);
+    return 0;
+}
+""")
+            subprocess.run([exe],check=True,timeout=10)
+
     def test_shader_writes_do_not_hold_up_first_use(self):
         self.run_native("shader_writer", "ps5shaderwritertest")
 
@@ -82,7 +132,7 @@ class NativeServices(unittest.TestCase):
 
 class PlayerServices(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "marketplace"
         self.enterContext(patch.object(mods, "ROOT", str(self.root)))
         self.enterContext(patch.dict(os.environ, {}, clear=True))
         self.native = Mock()
@@ -104,6 +154,31 @@ class PlayerServices(unittest.TestCase):
         self.book = {"installed": {"one": {"title": "Sample", "file": "effect.zip", "folders": ["000"]}},
                      "enabled": [], "generation": ""}
         mods.save(self.book)
+
+    def test_skipped_resources_match_enabled_order_and_keep_filenames_private(self):
+        generation = self.root / "set-10"
+        generation.mkdir(parents=True, exist_ok=True)
+        book = {"enabled": ["complete", "partial"], "generation": generation.name}
+        (generation / "applied.json").write_text(json.dumps({"skipped": {
+            "partial/000": ["stream:/sound/bgm/private.nus3audio", "sound/config/ignored.bin"],
+            "partial/001": ["stage/private.bin", None],
+            "inactive/000": ["stream:/sound/bgm/inactive.nus3bank"],
+        }}))
+        self.s._log_skipped_resources(book, self.root)
+        self.native.log.assert_called_once_with("Mod #2 skipped resources=3 audio=2")
+
+    def test_resource_diagnostics_do_not_block_launch_or_follow_invalid_paths(self):
+        book = {"enabled": ["one"], "generation": "../set-10"}
+        self.s._log_skipped_resources(book, self.root)
+        self.native.log.assert_not_called()
+        book["generation"] = "set-20"
+        self.s._log_skipped_resources(book, self.root)
+        self.native.log.assert_called_once_with("Mod resource summary unavailable (FileNotFoundError)")
+        generation = self.root / "set-20"
+        generation.mkdir(parents=True, exist_ok=True)
+        (generation / "applied.json").write_bytes(b"{")
+        self.s._log_skipped_resources(book, self.root)
+        self.native.log.assert_called_with("Mod resource summary unavailable (JSONDecodeError)")
 
     def test_unpacked_zip_and_progress_match_the_originals(self):
         archive = self.root / "fixture.zip"
@@ -239,6 +314,27 @@ class PlayerServices(unittest.TestCase):
         self.thread.assert_called_once()
         self.native.choose.assert_not_called()
         self.s.signin.assert_not_called()
+
+    def test_online_diagnostics_exclude_identity_credentials_and_network_errors(self):
+        import launch_io
+        self.assertEqual(self.s.home(4), "ready")
+        self.native.log.reset_mock()
+        self.s.read_private.return_value = "synthetic-refresh-token"
+        details = ("account 86420123 test@example.invalid password=synthetic-pass "
+                   "Bearer synthetic-access-token https://192.0.2.4/?session=synthetic "
+                   "[2001:db8::1] /private/test-user/session")
+        self.s.get_ticket.side_effect = [OSError(details), ("private display name", 2000000000)]
+        self.assertFalse(self.s.in_game("online"))
+        self.assertTrue(self.s.in_game("online"))
+        # Check the call site as well as the final diagnostic filter.
+        events = [call.args[0] for call in self.native.log.call_args_list]
+        self.assertEqual(events, ["Service online failed (OSError)", "OpenSmash account connected"])
+        self.assertEqual(list(filter(None, map(launch_io.diagnostic, events))),
+                         ["Service online failed (OSError)"])
+        for text in (details, "Service online failed (OSError) " + details,
+                     "Lobby check completed\n" + details, "Download failed for " + details):
+            self.assertIsNone(launch_io.diagnostic(text))
+        self.assertIn("synthetic-refresh-token", self.s.get_ticket.call_args.args)
 
     def test_unsigned_boot_no_prompt_cancel_and_retry(self):
         self.assertEqual(self.s.home(4), "ready")
@@ -671,8 +767,11 @@ class PlayerServices(unittest.TestCase):
                 patch.dict(sys.modules, {"mods": Mock(), "launch_setup": Mock(), "nca": Mock()}):
             self.assertIs(mounted, image)
             self.assertEqual(mods.snapshot()[1], [("Sample", True, True)])
-            self.native.choose.side_effect = [(self.s.X, 1), (self.s.X, 0), (self.s.BACK, 0)]
+            self.native.choose.side_effect = AssertionError("Unexpected second mod list")
             self.assertTrue(self.s.in_game("toggle", 0))
+            self.assertEqual(self.s.settings_snapshot()[1], [("Sample", False, True, True)])
+            self.assertEqual(mods.snapshot()[1], [("Sample", True, True)])
+            self.assertTrue(self.s.in_game("apply_mods"))
             self.assertEqual(mods.snapshot()[1], [("Sample", False, True)])
             self.assertEqual((folder/"overlay.bin").read_bytes(), b"test")
         image.close.assert_called_once()
@@ -719,6 +818,33 @@ class PlayerServices(unittest.TestCase):
         self.assertEqual(mods.state(), self.book)
         self.assertFalse(list(self.root.glob("set-*")))
 
+    def test_failed_final_progress_discards_overlay_before_retry(self):
+        overlay = Mock()
+        overlay._apply.return_value = {"files": 1}
+        setup = Mock()
+        setup.player_filesystem.return_value = nullcontext(SimpleNamespace(size=1))
+        def stop(stage):
+            if stage == "Saving mod selection":
+                raise InterruptedError("menu closed")
+        with patch.dict(sys.modules, {"mods": overlay, "launch_setup": setup, "nca": Mock()}), \
+                self.assertRaises(InterruptedError):
+            mods.apply_enabled(self.book, ["one"], stop)
+        self.assertEqual(mods.state(), self.book)
+        self.assertFalse(list(self.root.glob("set-*")))
+
+    def test_failed_selection_commit_preserves_input_and_cleans_scratch(self):
+        overlay = Mock()
+        overlay._apply.return_value = {"files": 1}
+        setup = Mock()
+        setup.player_filesystem.return_value = nullcontext(SimpleNamespace(size=1))
+        with patch.dict(sys.modules, {"mods": overlay, "launch_setup": setup, "nca": Mock()}), \
+                patch.object(os, "replace", side_effect=OSError(errno.ENOSPC, "full")), \
+                self.assertRaises(OSError):
+            mods.apply_enabled(self.book, ["one"])
+        self.assertEqual(mods.state(), self.book)
+        self.assertFalse((self.root / "library.json.tmp").exists())
+        self.assertFalse(list(self.root.glob("set-*")))
+
     def test_settings_batch_keeps_priority_and_builds_once(self):
         s = self.s
         book = mods.state()
@@ -727,16 +853,19 @@ class PlayerServices(unittest.TestCase):
         book["enabled"] = ["three"]
         book["folder_order"] = ["two/001", "one/000", "two/000", "three/000"]
         mods.save(book)
-        edits = [(s.X, 1), (s.X, 2), (s.X, 3), (s.X, 0)]
-        with patch.object(s, "menu", side_effect=edits) as menu, patch.object(s, "notice"), \
+        with patch.object(s, "menu", side_effect=AssertionError("Unexpected second mod list")), \
              patch.object(s, "_choose_folders", return_value=["001"]), \
              patch.object(mods, "apply_enabled", return_value=False) as apply:
-            s.in_game("toggle", 0)
+            for index in range(3):
+                self.assertTrue(s.in_game("toggle", index))
+            apply.assert_not_called()
+            self.assertEqual(len(s._mod_edits), 3)
+            self.assertTrue(s.in_game("apply_mods"))
         apply.assert_called_once()
         updated, enabled = apply.call_args.args[:2]
         self.assertEqual(enabled, ["two", "one"])
         self.assertEqual(updated["installed"]["two"]["selected_folders"], ["001"])
-        self.assertEqual(menu.call_args.args[1][0], "Apply changes (3)")
+        self.assertFalse(s._mod_edits)
         self.assertEqual(updated["folder_order"], book["folder_order"])
         self.assertEqual(mods.state(), book)
 
@@ -787,28 +916,74 @@ class PlayerServices(unittest.TestCase):
         book = mods.state()
         book["installed"]["many"] = {"title": "Two", "folders": ["000", "001"], "file": "two.zip"}
         mods.save(book)
-        for edits in ([(s.X, 1), (s.BACK, 1), (s.X, 2)],
-                      [(s.X, 1), (s.X, 1), (s.X, 0)], [(s.X, 2), (s.BACK, 2)]):
-            with self.subTest(edits=edits), patch.object(s, "menu", side_effect=edits), \
-                 patch.object(s, "_choose_folders", return_value=None), patch.object(mods, "apply_enabled") as apply:
-                s.toggle("one")
-                apply.assert_not_called()
-                self.assertEqual(mods.state(), book)
+        with patch.object(s, "menu", side_effect=AssertionError("Unexpected second mod list")), \
+             patch.object(s, "_choose_folders", return_value=None), patch.object(mods, "apply_enabled") as apply:
+            self.assertTrue(s.in_game("toggle", 0))
+            self.assertTrue(s.in_game("discard_mods"))
+            self.assertFalse(s._mod_edits)
+            for index in (0, 0, 1):
+                self.assertTrue(s.in_game("toggle", index))
+            self.assertFalse(s._mod_edits)
+            self.assertTrue(s.in_game("apply_mods"))
+            apply.assert_not_called()
+            self.assertEqual(mods.state(), book)
 
-    def test_card_batch_can_correct_failure_across_pages(self):
+    def test_settings_batch_survives_error_and_can_be_corrected(self):
         s = self.s
         book = mods.state()
         for n in range(2, 10):
             book["installed"][str(n)] = {"title": str(n), "folders": ["000"], "file": "file.zip"}
         mods.save(book)
-        edits = [(s.RIGHT, 0), (s.X, 2), (s.X, 0), (s.X, 2), (s.BACK, 2), (s.X, 0)]
-        self.native.mod_view.return_value = (s.X, 0, "")
-        with patch.object(s, "menu", side_effect=edits), patch.object(s, "notice") as notice, \
+        with patch.object(s, "menu", side_effect=AssertionError("Unexpected second mod list")), \
+             patch.object(s, "notice") as notice, \
              patch.object(mods, "apply_enabled", side_effect=[ValueError("conflict"), True]) as apply:
-            s.toggle("one", s._local_card("one", book))
+            self.assertTrue(s.in_game("toggle", 0))
+            self.assertTrue(s.in_game("toggle", 8))
+            self.assertFalse(s.in_game("apply_mods"))
+            self.assertEqual(len(s._mod_edits), 2)
+            self.assertTrue(s.in_game("toggle", 8))
+            self.assertTrue(s.in_game("apply_mods"))
+            self.assertFalse(s._mod_edits)
         self.assertEqual([c.args[1] for c in apply.call_args_list], [["one", "9"], ["one"]])
-        notice.assert_called_once_with("Change selection and retry", "conflict")
-        self.assertIn("Textures change", self.native.mod_view.call_args.args[-1])
+        notice.assert_called_once_with("SmashStation Ultimate", "conflict")
+
+    def test_no_space_keeps_pending_switches_and_safe_error_code(self):
+        import launch_io
+        s = self.s
+        error = OSError(errno.ENOSPC, "sensitive path", "private output")
+        with patch.object(s, "notice") as notice, patch.object(mods, "apply_enabled", side_effect=[error, False]):
+            self.assertTrue(s.in_game("toggle", 0))
+            self.assertFalse(s.in_game("apply_mods"))
+            self.assertEqual(list(s._mod_edits), ["one"])
+            self.assertEqual(mods.state()["enabled"], [])
+            self.assertIn("storage is full", notice.call_args.args[1])
+            self.assertTrue(s.in_game("apply_mods"))
+            self.assertFalse(s._mod_edits)
+        event = "Mod apply OS error: %d" % errno.ENOSPC
+        self.native.log.assert_any_call(event)
+        for line in (event, "Additional visible roster entries: 60", "Mod overlay written: 732168192 bytes",
+                     "Mod overlay staged before failure: 2000 bytes"):
+            self.assertEqual(launch_io.diagnostic(line), line)
+            self.assertIsNone(launch_io.diagnostic(line + " private output"))
+
+    def test_css_and_classic_route_descriptions_explain_missing_fighters(self):
+        import mod_requirements as req
+        self.assertIn("freeze Random", self.s._description({"_idRow":642813, "_sText":"Author note"}))
+        self.assertIn("Squad Strike", self.s._description({"_idRow":573626}))
+        self.assertEqual(req.requirements({}, 764329), [(0, "Conker (Moveset)", 719884)])
+        self.assertEqual(req.requirements({"_idRow":764329}, 123, inherited=2), [(2, "Conker (Moveset)", 719884)])
+        self.assertEqual(req.requirements({"_idRow":719884}, 764329), [])
+
+    def test_card_does_not_reopen_installed_list(self):
+        s = self.s
+        with patch.object(s, "menu", side_effect=AssertionError("Unexpected second mod list")), \
+             patch.object(s, "browser", return_value=(s.X, 0, "")) as browser, \
+             patch.object(mods, "apply_enabled", return_value=True) as apply:
+            s.toggle("one", s._local_card("one", mods.state()))
+        apply.assert_called_once()
+        self.assertEqual(apply.call_args.args[1], ["one"])
+        self.assertEqual(browser.call_args_list[0].args[0], s.MANAGE)
+        self.assertFalse(s._mod_edits)
 
     def test_shop_and_settings_share_the_same_library(self):
         self.s.public_json = Mock(return_value={"_aRecords": [], "_aMetadata": {"_nRecordCount": 0}})
@@ -897,6 +1072,118 @@ class PlayerServices(unittest.TestCase):
                 self.assert_no_new_install()
         retry.assert_called_once()
 
+    def test_ftp_batch_uses_installed_without_downloading_or_enabling(self):
+        import mod_library
+        s = self.s
+        mods.save(dict(self.book, installed={}))
+        source = Path(mods.ftp_folder())
+        self.assertEqual(source, self.root.parent / "ultimate/mods")
+        asset = "fighter/sample/model/body/c01/test.nutexb"
+        folder = source / "First Mod" / asset
+        folder.parent.mkdir(parents=True)
+        folder.write_bytes(b"first")
+        with zipfile.ZipFile(source / "Second.zip", "w") as z:
+            z.writestr("pack/" + asset, b"second")
+        (source / ".DS_Store").touch()
+        with patch.object(s, "_pick_row", return_value=0), patch.object(s, "notice") as note:
+            s._import_ftp()
+            self.assertIn("2 installed", note.call_args.args[-1])
+            s._import_ftp()
+            self.assertEqual(note.call_args.args[0], "No new FTP mods")
+        self.native.download.assert_not_called()
+        book = mods.state()
+        self.assertEqual(book["enabled"], [])
+        self.assertEqual(len(book["installed"]), 2)
+        for name, value in (("First Mod", b"first"), ("Second.zip", b"second")):
+            key = mods.ftp_key(name)
+            self.assertEqual((self.root / "files" / key / "000" / asset).read_bytes(), value)
+            self.assertEqual(book["installed"][key]["category"], "FTP import")
+            self.assertEqual(mod_library.source(key), (None, None, None))
+        self.assertEqual(mod_library.updates(book, self.fail), ([], []))
+        self.assertTrue(mods.delete_mod(mods.ftp_key("First Mod")))
+        self.assertEqual(folder.read_bytes(), b"first")
+        self.assertFalse((self.root / "files" / mods.ftp_key("First Mod")).exists())
+        self.assertEqual(len(mods.state()["installed"]), 1)
+
+    def test_ftp_paths_and_plugin_confirmation(self):
+        source = Path(mods.ftp_folder())
+        files = source / "Sample"
+        files.mkdir()
+        (files / "plugin.nro").write_bytes(sample_plugin())
+        ask = Mock(return_value=None)
+        with patch("mod_compat.plugin_build", return_value=True):
+            self.assertIsNone(mods.install({}, {}, ftp_name="Sample", confirm_plugins=ask))
+        ask.assert_called_once()
+        for name in ("../Sample", "/somewhere", ".", "a/b", "..\\x"):
+            with self.assertRaises(ValueError):
+                mods.install({}, {}, ftp_name=name)
+        if sys.platform.startswith("linux"):
+            (files / "source").symlink_to(self.root)
+            with self.assertRaisesRegex(ValueError, "links"):
+                mods.install({}, {}, ftp_name="Sample")
+        self.assertEqual(mods.state(), self.book)
+        self.native.download.assert_not_called()
+
+    def test_delete_gamebanana_card_cancel_and_confirm(self):
+        s = self.s
+        key = mods.install({"_idRow": 5, "_sName": "Skin"}, self.archive(["fighter/sample/a.nutexb"]))
+        card = s._local_card(key, mods.state())
+        path = self.root / "files" / key
+        with patch.object(s, "browser", side_effect=[(s.X, 1, ""), (s.X, 1, "")]) as view:
+            s.toggle(key, card)
+            self.assertEqual(view.call_args.kwargs["cursor"], 1)
+        self.assertTrue(path.exists())
+        self.assertIn(key, mods.state()["installed"])
+        with patch.object(s, "browser", side_effect=[(s.X, 1, ""), (s.X, 0, ""), None, None]):
+            s.toggle(key, card)
+        self.assertFalse(path.exists())
+        self.assertNotIn(key, mods.state()["installed"])
+
+    def test_delete_is_atomic_and_never_removes_running_files(self):
+        key = mods.install({"_idRow": 6, "_sName": "Skin"}, self.archive(["fighter/sample/a.nutexb"]))
+        path = self.root / "files" / key
+        book = dict(mods.state(), enabled=[key], folder_order=[key + "/000", "one/000"])
+        mods.save(book)
+        with patch.object(mods, "apply_enabled", side_effect=ValueError("overlay failed")):
+            with self.assertRaisesRegex(ValueError, "overlay failed"):
+                mods.delete_mod(key)
+        self.assertEqual(mods.state(), book)
+        with patch.object(mods, "_at_boot", (key,)):
+            self.assertFalse(mods.delete_mod(key))
+            self.assertTrue(path.exists())
+            self.assertEqual(mods.state()["enabled"], [])
+            self.assertEqual(mods.state()["folder_order"], ["one/000"])
+            self.assertEqual(mods.state()["pending_delete"], [key])
+        self.assertEqual(mods.collect_deletes(mods.state()), [])
+        self.assertFalse(path.exists())
+        self.assertEqual(mods.state()["installed"], self.book["installed"])
+        for key in ("one", "../files", "0-0-" + "a" * 32):
+            with self.assertRaises(ValueError):
+                mods.delete_mod(key)
+
+    def test_delete_retries_only_managed_copy_without_lstat(self):
+        key = mods.install({"_idRow": 7, "_sName": "Skin"}, self.archive(["fighter/sample/a.nutexb"]))
+        path = self.root / "files" / key
+        with patch.object(os, "unlink", side_effect=PermissionError("file in use")):
+            self.assertFalse(mods.delete_mod(key))
+        self.assertTrue(path.exists())
+        self.assertEqual(mods.state()["pending_delete"], [key])
+        with patch.object(os, "lstat", side_effect=PermissionError(errno.EPERM, "no lstat")):
+            self.assertEqual(mods.collect_deletes(mods.state()), [])
+        self.assertFalse(path.exists())
+        self.assertTrue((self.root / "library.json").is_file())
+
+    def test_ftp_import_publishes_nothing_if_library_cannot_be_saved(self):
+        folder = Path(mods.ftp_folder()) / "sample" / "fighter" / "test"
+        folder.mkdir(parents=True)
+        (folder / "a.nutexb").write_bytes(b"local")
+        with patch.object(mods, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                mods.install({"_sName": "sample"}, {"_sFile": "sample"}, ftp_name="sample")
+        self.assertFalse((self.root / "files" / mods.ftp_key("sample")).exists())
+        self.assertEqual(mods.state(), self.book)
+        self.assertTrue((folder / "a.nutexb").is_file())
+
     def test_browser_install_appears_once_in_settings_and_starts_disabled(self):
         post = {"_idRow": 2, "_sName": "Second costume"}
         file = self.archive(["pack/fighter/sample/model/body/c01/test.nutexb", "pack/ui/replace/test.bntx"])
@@ -916,6 +1203,282 @@ class PlayerServices(unittest.TestCase):
         self.assertEqual(len(mods.state()["installed"]), 2)
         path = self.root / "files" / key / "000/fighter/sample/model/body/c01/test.nutexb"
         self.assertEqual(path.read_bytes(), b"test resource")
+
+    def test_loader_release_links_are_included_not_downloaded(self):
+        import mod_requirements as req
+        post = {"_idRow":714100, "_sName":"Controls", "_aGame":{"_idRow":6498},
+                "_aRequirements":[["skyline","https://github.com/skyline-dev/skyline/releases/tag/beta"],
+                                  ["arcropolis","https://github.com/Raytwo/ARCropolis/releases/tag/v4.0.9"]]}
+        self.assertEqual([r[2] for r in req.requirements(post,714100)], ["runtime","resources"])
+        s = self.s
+        s.public_json = Mock(return_value=post)
+        choices = iter([(s.X, 1), (s.X, 2), (s.BACK, 2)])
+        self.native.mod_view.side_effect = lambda kind, *_: (*next(choices), "") if kind == s.FILES else (s.X,0,"")
+        s.mod_files(post, s._card(post))
+        screens = [c.args for c in self.native.mod_view.call_args_list if c.args[0] == s.FILES]
+        self.assertEqual([r[2] for r in screens[0][6][1:]], ["Built in","Built in"])
+        notices = [c.args for c in self.native.mod_view.call_args_list if c.args[0] == s.NOTICE]
+        self.assertEqual(len(notices), 2)
+        self.assertTrue(all("Already built in SSU" in str(args) for args in notices))
+        self.native.download.assert_not_called()
+        self.assertEqual(s.public_json.call_count, 1)
+
+    def test_loader_aliases_do_not_classify_external_plugins_as_loaders(self):
+        import mod_requirements as req
+        for name in ("Acropolis", "Latest ARCropolis", "ARCropolis 3.7.2 or later (due to patch3audio use)",
+                     "ARCropolis (v1.1.3 or higher)", "ARCropolis 3.0+", "1. ARCopolis"):
+            self.assertEqual(req._requirement([name,""])[2],"resources", name)
+        self.assertEqual(req._requirement(["Skyline & Acropolis",""])[2],"loaders")
+        for name in ("Ozone (NOT SKYLINE)", "Skyline Weather", "ARCropolis/Quasar", "My Skyline plugin"):
+            self.assertIsNone(req._requirement([name,""])[2],name)
+        self.assertIsNone(req._target("https://github.com.example.net/skyline-dev/skyline/releases/tag/beta"))
+        self.assertEqual(req.requirements({"_aRequirements": None},642813),[(2,"Ultimate CSS 91+ (no Squad Strike)",573626)])
+
+    def test_file_status_uses_selected_variant_and_digest(self):
+        key = "2-51-" + "e"*32
+        rec = dict(_idRow=51,_sMd5Checksum="e"*32)
+        book = {"installed":{key:{}}, "enabled":[]}
+        self.assertEqual(self.s._installed_file(2, rec, book),"Installed")
+        book["enabled"] = [key]
+        self.assertEqual(self.s._installed_file(2, rec, book),"Enabled")
+        self.assertEqual(self.s._installed_file(2, dict(rec,_idRow=53), book),"")
+        self.assertEqual(self.s._installed_file(2, dict(rec,_sMd5Checksum="d"*32), book),"")
+        book["pending_delete"] = [key]
+        self.assertEqual(self.s._installed_file(2, rec, book),"")
+
+    def test_requirements_are_explicit_ordered_and_safe(self):
+        import mod_requirements as req
+        rows = [["Extra", "https://gamebanana.com/mods/12", "On", "blue", "Recommended", "red"],
+                ["One", "/mods/11#files", 1, 2], ["Self", "/mods/1"], ["Duplicate", "/mods/11"],
+                ["Optional textures", "https://gamebanana.com/mods/15"],
+                ["Other", "https://gamebanana.com.evil.test/mods/16"],
+                ["Mirror", "https://gamebanana.com@evil.test/mods/18"], ["Malformed"], [], None,
+                ["Smashline", "https://github.com/HDR-Development/smashline/releases/"],
+                ["CSK", "https://gamebanana.com/mods/499008"],
+                ["One Slot", "https://gamebanana.com/mods/549058"],
+                ["NRO", "https://github.com/ultimate-research/nro-hook-plugin/releases"]]
+        found = req.requirements({"_aRequirements": rows, "_sText": "Inspired by /mods/9"}, 1)
+        self.assertEqual([r[2] for r in found], [11, None, None, None, "smashline", "the_csk_collection",
+                                                "one_slot_eff", "nro_hook", 12, 15])
+        self.assertEqual([r[0] for r in found[-2:]], [1, 2])
+        self.assertEqual(req.requirements({"_aRequirements": rows}, 1, found), found)
+        self.assertEqual(req.requirements({"_sText": "https://gamebanana.com/mods/20"}, 1), [])
+
+    def test_shadow_support_links_and_variant_requirements(self):
+        import mod_requirements as req
+        legacy = ["One Slot Effects", "https://gamebanana.com/mods/394173"]
+        rows = [legacy, ["One Slot Effects", "/mods/549058"], ["NRO Hook", ""],
+                ["Param Config", "https://github.com/CSharpM7/lib_paramconfig/releases/tag/4.3"],
+                ["ARCropolis", ""], ["CSK", "/mods/499008"],
+                ["Smashline 2", "https://github.com/HDR-Development/smashline/releases/latest"]]
+        found = req.requirements({"_aRequirements": rows}, 425829)
+        self.assertEqual([r[2] for r in found], ["one_slot_eff","nro_hook","parameters","resources",
+                                               "the_csk_collection","smashline"])
+        self.assertIn("13.0.5", found[0][1])
+        self.assertEqual(req.requirements({"_aRequirements": [legacy]}, 549058), [])
+        version = ["NRO Hook", "https://github.com/ultimate-research/nro-hook-plugin/releases/tag/v0.2.0"]
+        self.assertEqual(req.requirements({"_aRequirements": [version]}, 1), [(0, "NRO Hook", None)])
+        nested = req.requirements({"_aRequirements": [["Extra", "/mods/42"], legacy]}, 1, found, inherited=2)
+        self.assertEqual(nested, found + [(2,"Extra",42)])
+
+    def test_download_requirement_and_parent_without_leaving_details(self):
+        s = self.s
+        post = {"_idRow": 2, "_sName": "Original"}
+        file = self.archive(["pack/fighter/skin.bin"])
+        parent = {**post, "_aGame": {"_idRow": 6498}, "_aFiles": [file],
+                  "_aRequirements": [["Helper", "/mods/8"]]}
+        child = {**parent, "_idRow": 8, "_sName": "Helper", "_aFiles": [dict(file, _idRow=10), file],
+                 "_aRequirements": [["Loop", "/mods/2"], ["More", "/mods/9"]]}
+        s.public_json = Mock(side_effect=[parent, child])
+        choices = iter([(s.X, 1), (s.X, 1), (s.X, 0), (s.BACK, 0), (s.X, 0), (s.X, 0), (s.BACK, 0), (s.BACK, 0)])
+        def pick(kind, *_):
+            return (0, 0, "") if kind == s.WAIT else (*next(choices), "")
+        self.native.mod_view.side_effect = pick
+        s.mod_files(post, s._card(post))
+        views = [c.args for c in self.native.mod_view.call_args_list if c.args[1] == "requirements"]
+        self.assertEqual([v[4] for v in views], [0, 1, 0])
+        self.assertEqual(views[1][6][1:], [("Helper", "Required", "Installed"), ("More", "Required", "Download")])
+        self.assertEqual(views[2][6][0][2], "Installed")
+        self.assertEqual([v[5][0][0] for v in views], [2, 2, 2])
+        self.assertEqual(self.native.download.call_count, 2)
+        self.assertEqual(s.public_json.call_count, 2)
+        self.assertTrue(any(k.startswith("8-3-") for k in mods.state()["installed"]))
+        self.assertEqual(mods.state()["enabled"], [])
+
+    def test_dependency_errors_and_cancellation_keep_page(self):
+        s = self.s
+        file = self.archive(["pack/fighter/skin.bin"])
+        parent = {"_idRow": 1, "_sName": "Stage", "_aGame": {"_idRow": 6498}, "_aFiles": [file],
+                  "_aRequirements": [["Part %d" % i, "/mods/%d" % i] for i in range(2, 7)]}
+        child = {"_idRow": 6, "_sName": "Required", "_aFiles": [file], "_aGame": {"_idRow": 6498}}
+        s.public_json = Mock(side_effect=[parent, dict(child, _aGame={"_idRow": 7}), dict(child, _idRow=9),
+                                         OSError("unavailable"), child])
+        choices = iter([(s.NEXT, 0), (s.X, 1), (s.X, 1), (s.X, 1), (s.X, 1), (s.BACK, 1)])
+        def pick(kind, *_):
+            return (*next(choices), "") if kind == s.FILES else (s.BACK, 0, "")
+        self.native.mod_view.side_effect = pick
+        s.mod_files(parent, s._card(parent))
+        views = [c.args for c in self.native.mod_view.call_args_list if c.args[0] == s.FILES]
+        self.assertEqual([v[2] for v in views], [1, 2, 2, 2, 2, 2])
+        self.assertEqual(views[-1][4], 1)
+        self.assertEqual(views[-1][6][1][0], "Part 6")
+        self.native.download.assert_not_called()
+
+    def test_support_button_uses_one_pinned_module_only(self):
+        import skyline_deps
+        s = self.s
+        post = {"_idRow": 2, "_sName": "New Fighter", "_aGame": {"_idRow": 6498},
+                "_aRequirements": [["Smashline", "https://github.com/HDR-Development/smashline/releases"],
+                                    ["External", "https://example.org/fake.zip"]]}
+        s.public_json = Mock(return_value=post)
+        choices = iter([(s.X, 2), (s.X, 1), (s.BACK, 1)])
+        self.native.mod_view.side_effect = lambda kind, *_: (*next(choices), "") if kind == s.FILES else (s.X, 0, "")
+        with patch.object(skyline_deps, "ensure") as ensure, \
+                patch.object(skyline_deps, "available", side_effect=[set(), set(), {"smashline"}]):
+            s.mod_files(post, s._card(post))
+            ensure.assert_called_once_with(mods.ROOT, s._progress, only="smashline")
+        self.assertEqual(self.native.mod_view.call_args_list[-1].args[6][1][2], "Installed")
+        self.native.download.assert_not_called()
+        s.public_json.assert_called_once()
+
+    def test_direct_old_one_slot_page_uses_the_current_shared_file(self):
+        import skyline_deps
+        s = self.s
+        post = {"_idRow":394173, "_sName":"One Slot Effects (outdated)", "_aGame":{"_idRow":6498},
+                "_aFiles":[{"_sFile":"one_slot_13_0_2.rar"}]}
+        s.public_json = Mock(return_value=post)
+        choices = iter([(s.X,0),(s.BACK,0)])
+        self.native.mod_view.side_effect = lambda kind, *_: (*next(choices),"") if kind == s.FILES else (s.X,0,"")
+        with patch.object(skyline_deps,"ensure") as ensure, \
+                patch.object(skyline_deps,"available",side_effect=[set(), {"one_slot_eff"}]):
+            s.mod_files(post,s._card(post))
+            ensure.assert_called_once_with(mods.ROOT,s._progress,only="one_slot_eff")
+        screens = [c.args for c in self.native.mod_view.call_args_list if c.args[0] == s.FILES]
+        self.assertEqual(screens[0][2:4],(1,1))
+        self.assertIn("13.0.5",screens[0][6][0][0])
+        self.assertEqual(screens[1][6][0][2],"Installed")
+        self.native.download.assert_not_called()
+
+    def test_single_support_download_verifies_installed_file_and_reuses_it(self):
+        import skyline_deps
+        payload = b"fixture module"
+        manifest = {"smashline": ("shared.nro", hashlib.sha256(payload).hexdigest()),
+                    "nro_hook": ("other.nro", hashlib.sha256(b"other").hexdigest())}
+        with tempfile.TemporaryDirectory() as library, patch.dict(sys.modules, {
+                "skyline_build": SimpleNamespace(RELEASES=manifest),
+                "startup_build": SimpleNamespace(write_atomic=lambda path, data: Path(path).write_bytes(data))
+        }), patch.object(skyline_deps, "_fetch", return_value=payload) as fetch:
+            skyline_deps.ensure(library, only="smashline")
+            path = Path(library, "skyline/plugins/shared.nro")
+            self.assertFalse(path.with_name("other.nro").exists())
+            self.assertEqual(skyline_deps.available(library, manifest), {"smashline"})
+            skyline_deps.ensure(library, only="smashline")
+            self.assertEqual(fetch.call_count, 1)
+            path.write_bytes(b"damaged")
+            self.assertEqual(skyline_deps.available(library, manifest), set())
+            skyline_deps.ensure(library, only="smashline")
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(path.read_bytes(), payload)
+
+    def test_obsolete_page_explains_the_authors_notice_and_skips_automatic_download(self):
+        s = self.s
+        page = dict(_idRow=1, _sName="Old", _bIsObsolete=True, _sText="Original instructions",
+                    _sObsolescenceNotice="<b>Replaced</b> by a new pack",
+                    _aFiles=[dict(_idRow=2, _sFile="old.zip", _tsDateAdded=20, _sAvResult="clean")])
+        self.assertEqual(s._description(page), "The author marked this mod obsolete. Replaced by a new pack Original instructions")
+        with patch.object(s, "_gamebanana_page", return_value=page), patch.object(s, "_install_file") as install:
+            with self.assertRaises(ValueError):
+                s._fetch_list_item(1,0,"")
+            install.assert_not_called()
+            s._fetch_list_item(1,2,"")
+            install.assert_called_once()
+
+    def test_unpinned_list_uses_newest_but_exact_online_list_never_substitutes(self):
+        s = self.s
+        old = dict(_idRow=2, _sFile="old.rar", _tsDateAdded=20, _sMd5Checksum="e"*32)
+        fresh = dict(_idRow=3, _sFile="fresh.zip", _tsDateAdded=100, _sMd5Checksum="b"*32)
+        page = dict(_idRow=1,_sName="Test",_aFiles=[old, dict(old,_idRow=5,_tsDateAdded=200,_bIsArchived=True),fresh])
+        with patch.object(s, "_gamebanana_page", return_value=page), patch.object(s, "_install_file") as install:
+            s._fetch_list_item(1,0,"")
+            self.assertEqual(install.call_args.args[1]["_idRow"], 3)
+            s._fetch_list_item(1,2,"e"*32)
+            self.assertEqual(install.call_args.args[1]["_idRow"], 2)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                s._fetch_list_item(1,2,"f"*32)
+            self.assertEqual(install.call_count, 2)
+
+    def test_warnings_in_profiles_and_files(self):
+        import mod_warnings as mw
+        page = dict(_aContentRatings={"fl":"Flashing lights"}, _aWarnings=[{"_sText":"Specific notice"}],
+                    _sText="<script>Warning: secret</script><h3>Warning!</h3><p>Keep a spare slot.</p>"
+                           "<div class='alert'>Use version 2 &amp; above.</div><p>Fixed a crash in v1.</p>")
+        common = mw.profile(page)
+        self.assertIn("Flashing lights",common)
+        self.assertIn("Specific notice",common)
+        self.assertTrue(any("Keep a spare slot." in n for n in common))
+        self.assertTrue(any("Use version 2 & above." in n for n in common))
+        self.assertNotIn("secret",str(common))
+        self.assertNotIn("Fixed",str(common))
+        self.assertFalse(mw.profile(dict(_sText="Crash Bandicoot. Fixed a crash. No longer freezes.")))
+        self.assertEqual(mw.download({"_sDescription":"Not Compatible with Squad Strike"},common)[0],
+                         "Not Compatible with Squad Strike")
+        self.assertIn("Random", mw.preview(mw.profile({"_sText":"If you use random and get an unslotted character it will freeze."})))
+        self.assertTrue(mw.profile({"_sText":"NOT WIFI SAFE"}))
+        self.assertTrue(mw.profile({"_bIsObsolete":True,"_sObsolescenceNotice":"Pick another version."}))
+        self.assertLessEqual(len(mw.preview(("雪"*100,)).encode()),191)
+        self.assertFalse(mw.profile({"_aWarnings":[None, {}, ""]}))
+        self.assertEqual(mw.profile({"_sText":"<h3>Known issues</h3><ul><li>First</li><li>Second</li></ul>"
+                                              "<h3>Credits</h3><p>Other text</p>"}),
+                         ("Known issues — First","Second"))
+        self.assertEqual(mw.profile({"_sText":"Warning! Pick one. Leave the others off."}),
+                         ("Warning! Pick one. Leave the others off.",))
+
+    def test_warning_scope_and_navigation(self):
+        s = self.s
+        clean = dict(self.archive(["pack/fighter/test.nutexb"]),_idRow=5)
+        affected = dict(clean, _idRow=4, _sDescription="Not Compatible with Squad Strike")
+        post = {"_idRow": 2, "_sName": "Layout"}
+        s.public_json = Mock(return_value={**post, "_aGame":{"_idRow":6498}, "_aFiles":[affected, clean]})
+        sequence = iter([(s.SEARCH,1),(s.BACK,0),(s.X,1),(s.SEARCH,1),(s.BACK,0),(s.BACK,1),(s.BACK,1)])
+        self.native.mod_view.side_effect = lambda kind,*_: (0,0,"") if kind==s.WAIT else (*next(sequence),"")
+        s.mod_files(post,s._card(post))
+        views=[c.args for c in self.native.mod_view.call_args_list if c.args[0]!=s.WAIT]
+        self.assertEqual([v[0] for v in views],[s.FILES,s.ABOUT,s.FILES,s.CONFIRM,s.ABOUT,s.CONFIRM,s.FILES])
+        self.assertEqual(views[0][8],["",affected["_sDescription"]])
+        self.assertEqual(views[1][1],"warnings")
+        self.assertEqual(views[1][6],[affected["_sDescription"]])
+        self.assertEqual(views[2][4],1)
+        self.assertEqual(views[3][8],[affected["_sDescription"]]*2)
+        self.assertEqual(views[5][4],1)
+        self.native.download.assert_not_called()
+
+    def test_archive_notices_survive_install_and_older_selection(self):
+        s = self.s
+        f = dict(self.archive(["pack/fighter/sample/model/body/c01/test.nutexb"]), _sDescription="Warning: no online play")
+        post = {"_idRow":2, "_sName":"Skin", "_aGame":{"_idRow":6498}, "_aFiles":[f],
+                "_sText":"<b>Warning:</b> use the correct slot."}
+        chosen = s._archives(post)[0]
+        key = mods.install(post,chosen)
+        entry = mods.state()["installed"][key]
+        s.public_json = Mock(return_value=post)
+        self.assertEqual(tuple(s._installed_warnings(key,entry)),chosen["_ssuWarnings"])
+        s.public_json.assert_not_called()
+        self.assertEqual(s._installed_warnings(key,{}),chosen["_ssuWarnings"])
+        self.assertEqual(s._installed_warnings(key,{}),chosen["_ssuWarnings"])
+        self.assertEqual(s.public_json.call_count,1)
+        self.assertNotIn(f["_sDescription"],s._installed_warnings("2-3-"+"a"*32,{}))
+        self.assertFalse(s._installed_warnings("0-1-"+"a"*32,{}))
+        self.assertNotIn("Warning:",str(self.native.log.call_args_list))
+
+    def test_warning_pages_are_bounded_utf8_and_return_without_confirming(self):
+        s = self.s
+        self.native.mod_view.side_effect=[(s.NEXT,0,""),(s.BACK,0,"")]
+        s._about((1,"Test"), ["Warning " + "雪"*300, "Final notice"],warnings=True)
+        pages=[call.args for call in self.native.mod_view.call_args_list]
+        self.assertEqual([v[2] for v in pages],[1,2])
+        self.assertTrue(all(v[1]=="warnings" and len(v[6])<=4 for v in pages))
+        self.assertTrue(all(len(row.encode())<192 for v in pages for row in v[6]))
+        self.native.download.assert_not_called()
 
     def test_description_and_return_to_chosen_file(self):
         s = self.s
@@ -1019,6 +1582,45 @@ class PlayerServices(unittest.TestCase):
     def installed_names(self, key):
         base = self.root / "files" / key
         return sorted(p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file())
+
+    def test_upgrade_failure_leaves_old_pack_reusable_and_retry_succeeds(self):
+        import mod_compat
+        post = {"_idRow": 2, "_sName": "Two folders"}
+        file = self.archive(["a/fighter/one/model.bin", "b/fighter/two/model.bin"])
+        key = mods.install(post, file)
+        book = mods.state()
+        book["installed"][key]["costume_only"] = True
+        mods.save(book)
+        root = self.root / "files" / key
+        self.assertEqual(len(book["installed"][key]["folders"]), 2)
+        # A previous interrupted attempt can already occupy the first upgrade slot.
+        (root / "1000").mkdir()
+        (root / "1000/keep").write_bytes(b"keep")
+        before = self.installed_names(key)
+        def upgrade():
+            return mods.install(post, file, confirm_plugins=lambda *_: "full")
+        rename = os.rename
+        moves = []
+        def interrupted(src, dst):
+            if Path(dst).parent == root:
+                moves.append(dst)
+                if len(moves) == 2:
+                    raise OSError(errno.ENOSPC, "full")
+            rename(src, dst)
+        with patch.object(mod_compat, "plugin_build", return_value=True):
+            with patch.object(os, "rename", side_effect=interrupted), self.assertRaises(OSError):
+                upgrade()
+            self.assertEqual(len(moves), 2)
+            self.assertEqual(self.installed_names(key), before)
+            self.assertEqual(mods.state(), book)
+            with patch.object(mods, "save", side_effect=OSError(errno.ENOSPC, "full")), self.assertRaises(OSError):
+                upgrade()
+            self.assertEqual(self.installed_names(key), before)
+            self.assertEqual(mods.state(), book)
+            self.assertEqual(upgrade(), key)
+        self.assertEqual((root / "1000/keep").read_bytes(), b"keep")
+        self.assertEqual(len(mods.state()["installed"][key]["folders"]), 2)
+        self.assertFalse(list(self.root.glob(".install-*")))
 
     def test_costume_only_accepts_existing_slot_and_skips_plugin_code(self):
         post = {"_idRow": 2, "_sName": "Blue Metal Luigi"}

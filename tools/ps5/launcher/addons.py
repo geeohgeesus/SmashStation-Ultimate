@@ -7,7 +7,7 @@ from io import BytesIO
 from archive_program import package_tickets
 from game_card import secure_files
 from game_version import MAIN_BUILD_ID, UPDATE_TITLE_VERSION
-from launch_io import file_digest, native, reader, report
+from launch_io import dlc_label, file_digest, native, reader, report
 from nca import Nca, addon_line, addon_record, pfs0_entries
 from patch_metadata import TITLE, package_entries
 from startup_build import write_atomic
@@ -219,9 +219,21 @@ def _archive_entries(path):
         raise ValueError(f"Cannot read ZIP directory: {error}") from None
 
 
+class DlcReadError(ValueError):
+    def __init__(self, path, error):
+        super().__init__(f"{os.path.basename(path)}: {error}")
+        self.package = dlc_label(path)
+        self.member = error.package if isinstance(error, DlcReadError) else ""
+
+
 def _scan_source(path, keys):
     if not path.lower().endswith((".zip", ".7z")):
-        yield from package_addons(path, keys)
+        found = False
+        for record in package_addons(path, keys):
+            found = True
+            yield record
+        if found:
+            report(f"DLC package {dlc_label(path)}")
         return
     count = 0
     for name, size, read in _archive_entries(path):
@@ -235,8 +247,8 @@ def _scan_source(path, keys):
             del payload
             count += 1
         except (Exception, SystemExit) as error:
-            raise ValueError(f"{name}: {error}") from None
-    report(f"DLC archive {os.path.basename(path)}: {count} packages checked")
+            raise DlcReadError(name, error) from None
+    report(f"DLC archive {dlc_label(path)}: {count} packages checked")
 
 
 def refresh_addons(root, paths, keys, folder):
@@ -248,7 +260,7 @@ def refresh_addons(root, paths, keys, folder):
                 if index not in records or records[index][2] < version:
                     records[index] = record
         except _SCAN_ERRORS as error:
-            raise ValueError(f"DLC scan of {os.path.basename(path)}: {error}") from None
+            raise DlcReadError(path, error) from None
     output = os.path.join(folder, "aoc.cfg")
     prefix = b"# OpenSmash PS5 add-on content from the selected packages\n"
     data = prefix + "".join(addon_line(*records[i]) for i in sorted(records)).encode("ascii")

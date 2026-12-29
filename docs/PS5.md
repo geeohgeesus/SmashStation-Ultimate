@@ -47,13 +47,15 @@ From the same environment, run the test set below. The tests use synthetic fixtu
 
 ```sh
 export OPENSMASH_PS5_KIT="$KIT"
+export OPENSMASH_TEST_PS5_KIT="$KIT"
 export PYTHONPATH="$PWD/tests:$PYTHONPATH"
 python -m unittest \
   test_ps5_cache_compat test_ps5_link_window test_ps5_services test_ps5_mod_params \
   test_ps5_launcher test_ps5_fighter_outline test_ps5_game_card test_ps5_revisions \
   test_mod_switch.Headers test_ps5_full_program test_ps5_unit_queue \
   test_ps5_standalone test_gpu_hotpaths test_ps5_texture_samples \
-  test_ps5_skyline test_ps5_net_mods test_ps5_pacing test_ps5_stages test_ps5_library
+  test_ps5_skyline test_ps5_net_mods test_ps5_pacing test_ps5_stages test_ps5_library \
+  test_ps5_recovery test_ps5_build_output test_ps5_roster_layout test_ps5_stage_pack
 cc -std=c11 -Wall -Werror tests/test_stage_routes.c -o "$out/test_stage_routes"
 "$out/test_stage_routes"
 cc -std=c11 -Wall -Wextra -Werror tests/test_csk_roster.c -o "$out/test_csk_roster"
@@ -74,7 +76,7 @@ Overlapping roster entries now apply fields in registration order, including par
 
 ## Activating and extracting mods
 
-Open an installed mod under **Settings → Mods** or **Installed**. Toggle the packs you want and choose folders for packs with multiple variants. An asterisk marks each pending change. Left and Right switch pages. Choose **Apply changes** once to build the whole selection. Back offers the choice to apply, keep editing or discard. A failed build keeps the draft available for correction and the previous saved selection remains active. Reopen SSU for changes that require a restart.
+Use the switches in **Settings → Mods** to change several mods at once. Choose folders for packs with multiple variants. **Pending** marks unsaved changes. Switch a mod back to undo one edit or choose **Discard changes** to restore all saved switches. Choose **Apply changes** or leave the tab to save the selection together. A failed build keeps the edits available for correction and the previous selection active. The **Enable** and **Disable** buttons on an **Installed** card save that mod directly. Reopen SSU for changes that require a restart.
 
 The PS5 writes changed resources consecutively in the new overlay. References to unchanged game data use the existing layer map. This removes seeks across gaps between files while preserving the offsets that the game reads. A running match continues to use its mounted files.
 
@@ -85,6 +87,16 @@ RAR and ZIP packs with at least 8 MiB of selected contents use a writer thread w
 The unpacking bar shows decoded megabytes. The installer waits for the writer to close every file before registering the pack. `SSU Log/launch.log` reports manifest checks, user selection and extraction separately. The extraction rate uses uncompressed bytes. The logged write wait measures the time the decoder spent waiting on the output queue and final close.
 
 ## Mod downloads and match startup
+
+**Files & requirements** reads the requirements listed by the mod author. The original download stays visible while you page through required, recommended and optional items. A linked mod with multiple files opens a file chooser. SSU checks the submission and game IDs and applies the usual download checks and plugin prompts. Support files are checked against the versions bundled in the SSU release manifest. Some external tools and version-specific requirements need separate attention.
+
+The browser refreshes file details when a mod is opened. It excludes archived files, sorts current uploads by upload date and file ID, and puts files marked outdated by the author last. When the author marks a whole submission obsolete, SSU displays the author's notice and excludes it from update suggestions. Enable ordinary mods separately in **Installed**. The updater compares the installed file and variant before offering replacements. An unavailable download leaves the installed files intact.
+
+**Mod warnings** appear in red on the details page and before installation. Highlight a file and press **Triangle** to read its notices. **L1 / R1** change pages. **Back** returns to the same file. **Square** shows the full description. SSU reads GameBanana flags and looks for warning text in the listing and download notes. Check the original listing for instructions that appear only in images, links or comments.
+
+**Character select layouts** arrange slots for fighters installed separately. A preset can reserve empty slots for missing fighters. Check its notices before using Random. SSU sizes the grid from the active roster when no layout is selected. A separate layout takes priority.
+
+On the first offline launch with an older active stage or roster pack, SSU checks whether to rebuild the layout. A new stage texture without a suitable reference gets texture flags. The loader also corrects affected entries in older selections in memory, leaving the original mod files intact. The packer gives shared stage imports their own reserved records when possible and keeps extended folders contiguous. Before publishing the selection, SSU reads back direct stage replacements and additions. Regional overrides and merge patches have separate processing. A failed check leaves the previous selection in place.
 
 Hold **R1** and click the **touchpad**, then use **L1 / R1** to select **Game → FPS counter**. The counter shows successful Vulkan presentations over the last second. Taller bars show longer gaps. The game frame count in `player.log` can stay still while the mod browser is drawing.
 
@@ -153,7 +165,11 @@ When a plugin or stage build lacks a numbered unit or intermediate link file, SS
 
 When the game requests a stock module, the PS5 loader validates its build ID, layout and relocation records, then fills the player's final buffer directly. This avoids several temporary copies during startup. The launcher test compares the result with OpenSmash's Python builder on generated modules. The compiler, stock player, fighter and console build IDs match 1.0.4. SSU reuses a valid stock build. Plugin builds have a separate ID.
 
-For a crash immediately after compilation, copy the logs from `PPSA96505/SSU Log/` before relaunching. If the app folder is read-only, check `/data/SSU Log/`. In `launch.log`, look for `After build: title heap` and the last module that finished preparing. In `player.log`, check the last frame count and any error that follows. Include whether the failure happened on the first launch after compilation or while reusing the saved build.
+For a crash, check `PPSA96505/SSU Log/` or the fallback `/data/SSU Log/`. SSU 1.0.6 rotates the three session logs to `previous/` on launch. Match the run number to `faults.log` and the latest detailed report when available. If a signal occurred during shutdown, check `last-stopped.txt` for the original error. A hard stop can leave only the last completed milestone. In `launch.log`, compare module initialization, save recovery, DLC names and counts, heap use and periodic rendering statistics. Check `player.log` for frame timing and `player-stdout.log` for runtime events. Include whether the failure followed compilation or reused a saved build.
+
+If the player fails to start after the build has finished, include the **Player loader** lines in `launch.log`. Supported memory setup calls report the step and numeric result. A refusal leaves the saved build in place.
+
+Only the new sessions marked **Filtered diagnostics** use the restricted logger. Earlier logs remain unchanged. Check user-chosen DLC names for personal information before sharing any files.
 
 The launcher and player both scan optional DLC. Test loose packages, a deflated ZIP and a solid 7z, including subfolders and Unicode filenames. Check the package counts and final add-on count in `PPSA96505/SSU Log/launch.log`. A damaged archive should leave the last complete add-on list intact. Keep the base game and update extracted for direct reads.
 

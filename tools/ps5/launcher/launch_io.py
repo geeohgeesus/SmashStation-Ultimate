@@ -1,16 +1,107 @@
 """Seekable reader for the small, scattered metadata reads in large user backups."""
+import re
+
 try:
     import _opensmash_io as native
 except ImportError:
     native = None
 
 
+def dlc_label(path):
+    """Keep a DLC title and extension, never its directories or personal tags."""
+    leaf = str(path).replace("\\", "/").rsplit("/", 1)[-1]
+    # Common dump labels include long bracketed title IDs and versions.
+    leaf = re.sub(r"(?i)[\[(](?:[0-9a-f]{16}|v[0-9]+)[\])]", "", leaf)
+    leaf = re.sub(r"(?i)(?<![a-f0-9])01006a800016f[0-9a-f]{3}(?![a-f0-9])", "", leaf)
+    leaf = re.sub(r" +", " ", leaf).strip(" -_")
+    leaf = re.sub(r" +(?=\.[^.]+$)", "", leaf)
+    if (not leaf or len(leaf) > 192 or not leaf.isprintable()
+            or not re.search(r"\.(?:nsp|nsz|zip|7z)$", leaf, re.I)
+            or re.search(r"[@:=?%]|\d+\.\d+\.\d+\.\d+|\d{6}|[0-9a-f]{12,}|(?:[0-9a-f]{2}-){5}[0-9a-f]{2}|"
+                         r"\w{32,}|(?:\d[\s().+-]*){9}|(?:^|[\W_])(?:account|psn|onlineid|"
+                         r"user(?:name|id)?|addr(?:ess)?|phone|email|password|passwd|token|secret|"
+                         r"bearer|cookie|auth|license|api[-_ ]?key)(?:$|[\W_])", leaf, re.I)):
+        return "[private package]"
+    return leaf
+
+
+# Shared by both native.log and report. Only complete, known events pass.
+# In particular, output from plug-ins, compiler tools and remote services
+# cannot be made safe by removing a few known prefixes.
+# Literal words and field shapes are intentional. Never accept an arbitrary
+# suffix just because a line starts with a known status message.
+_EVENTS = re.compile("|".join((
+    r"Read \.(?:xci|nsp|nsz|xcz) metadata from a \d+-byte file",
+    r"Reading \.(?:xci|nsp|nsz|xcz) metadata failed",
+    r"(?:Backup path configuration|Main lookup|App folder enumeration|Base roster setup) failed",
+    r"DLC scan: \d+ Smash add-on contents from the selected backup and DLC folder",
+    r"Console build (?:verified|incomplete)",
+    r"SSU console build and local player images verified",
+    r"Reclaimed \d+ temporary (?:link|fighter) files, \d+ bytes",
+    r"Reused verified linked image, \d+ bytes",
+    r"Console linker received all three game modules and \d+ stock modules",
+    r"Console player linked and verified\. Roster count \d+\.",
+    r"Player opened the extracted XCI for direct reads",
+    r"Player opened data\.arc from the selected backup and update \(\d+ bytes\)",
+    r"Player can resolve \d+ native SDK exports by name",
+    r"Resource cache (?:could not open|read failed|write failed) \(error \d+\)",
+    r"Preparing up to \d+ independent fighter modules in parallel",
+    r"Fighter worker unavailable\. Continuing on the setup thread\.",
+    r"Wrote \d+ stock module objects and the table for the player link",
+    r"Verified local Skyline player and \d+ images",
+    r"Verified stage selection",
+    r"Original plugin selection verified, \d+ plugins",
+    r"Skyline startup failed\. Using the verified local game without mods",
+    r"Prepared \d+ registered plugin file requests",
+    r"Completed file callbacks for \d+ resources",
+    r"Mods: mode (?:regular|hdr|vanilla), \d+ installed, \d+ enabled, \d+ pending removal, plugin recovery (?:on|off)",
+    r"Enabled #\d+: (?:GameBanana(?: \d{1,9}-\d{1,9})?|FTP|HDR), \d+ folders, \d+ plugins",
+    r"Mod #\d+ skipped resources=\d+ audio=\d+",
+    r"Stage resources verified: [0-9]{1,7}",
+    r"Stage texture flags corrected: [0-9]{1,7}",
+    r"Additional visible roster entries: [0-9]{1,7}",
+    r"Mod apply OS error: [0-9]{1,6}",
+    r"Mod overlay (?:written|staged before failure): [0-9]{1,19} bytes",
+    r"Mod manifest (?:ZIP|RAR|7Z|7z|folder|Folder): \d+ files, \d+\.\d{2} s",
+    r"Mod selection: \d+\.\d{2} s\. Extracting \d+ files, \d+ bytes",
+    r"Mod extraction (?:ZIP|RAR|7Z|7z|folder|Folder): \d+ bytes, \d+\.\d{2} s, \d+\.\d{2} MB/s, (?:serial|pipelined), \d+\.\d{2} s waiting for writes",
+    r"Mod archive verified in \d+\.\d{2} s including redirects and transfer",
+    r"Mod removal: (?:complete|pending restart)",
+    r"Applied \d+ mod changes together in \d+\.\d{2} s",
+    r"FTP import installed|FTP import failed \([a-zA-Z]+Error\)",
+    r"(?:Checking|Cancelled|Timed out|Installed|Download failed for|Rejected) GameBanana submission \d{1,9}, file \d{1,9}(?: \([A-Za-z]+Error\)| as costume only)?",
+    r"GameBanana menu label prepared in \d+ languages",
+    r"Mod selection cancelled before extraction",
+    r"Shadow roster entry pending\. Reopen SSU before using this fighter\.",
+    r"Lobby check completed",
+    r"Service (?:mods|library|tools|browse|patch|toggle|apply_mods|discard_mods|online|account) failed \([A-Za-z]+Error\)",
+)), re.ASCII)
+
+
+def diagnostic(text):
+    if not isinstance(text, str) or not text or len(text) > 640:
+        return None
+    if _EVENTS.fullmatch(text):
+        return text
+    if text.startswith("DLC package "):
+        return "DLC package " + dlc_label(text[12:])
+    archive = re.fullmatch(r"DLC archive (.+): ([0-9]+) packages checked", text)
+    if archive:
+        return f"DLC archive {dlc_label(archive[1])}: {archive[2]} packages checked"
+    failed = "DLC scan interrupted. Keeping the previous list."
+    if text == failed:
+        return failed
+    if text.startswith(failed + " "):
+        labels = text[len(failed)+1:].split(": ", 1)
+        return failed + " " + ": ".join(map(dlc_label, labels))
+    return None
+
+
 def report(message):
     if native:
-        # Escape undecodable filename bytes only for display. A diagnostic
-        # must never hide the original file error or stop the next input.
-        text = message.encode("utf-8", "backslashreplace").decode("utf-8")
-        native.log(text.replace("\0", r"\x00"))
+        text = diagnostic(message)
+        if text:
+            native.log(text)
 
 
 class ConsoleReader:

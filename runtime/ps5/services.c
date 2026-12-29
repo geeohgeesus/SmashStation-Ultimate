@@ -71,6 +71,8 @@ static DWORD WINAPI service_thread(void *unused) {
         InterlockedExchange(&authenticated, 1);
     if (ok && !strcmp(page, "patch"))
         menu_toast("Saved. Close and reopen SmashStation Ultimate from PS5 Home to apply.");
+    if (ok && !strcmp(page, "apply_mods"))
+        menu_toast("Mod selection saved. Reopen SSU to load changes marked for next launch.");
     fprintf(stderr, "[ps5] service %s %s\n", page, ok ? "complete" : "cancelled or unavailable");
     AcquireSRWLockExclusive(&lock);
     dl_phase = DL_IDLE;
@@ -93,7 +95,8 @@ int ps5_service_open(const char *name, int index) {
     label(view.hint, sizeof view.hint, "Opening...");
     dl_phase = DL_IDLE;
     int modal = !strcmp(page, "mods") || !strcmp(page, "browse") ||
-                !strcmp(page, "library") || !strcmp(page, "toggle") || !strcmp(page, "tools");
+                !strcmp(page, "library") || !strcmp(page, "toggle") || !strcmp(page, "tools") ||
+                !strcmp(page, "apply_mods") || !strcmp(page, "discard_mods");
     InterlockedExchange(&active, !modal ? SERVICE_OTHER :
                         !strcmp(page, "mods") ? SERVICE_MOD_DIALOG : SERVICE_SETTINGS_MOD);
     ReleaseSRWLockExclusive(&lock);
@@ -188,9 +191,10 @@ int ps5_mod_retry_transfer(size_t done, size_t total) {
 int ps5_service_view(Ps5ServiceView *out) {
     if (!ps5_service_active()) return 0;
     AcquireSRWLockShared(&lock);
-    *out = view;
+    int visible = view.kind || view.count || (strcmp(page, "toggle") && strcmp(page, "discard_mods"));
+    if (visible) *out = view;
     ReleaseSRWLockShared(&lock);
-    return 1;
+    return visible;
 }
 
 /* Keep navigation local to the render loop, including repeat and text editing.
@@ -221,7 +225,10 @@ static void mod_input(int press) {
             answer = PS5_LIBRARY;
             return;
         }
-        if (grid && (press & PS5_SEARCH)) { answer = PS5_SEARCH; return; }
+        if ((press & PS5_SEARCH) && (grid || ps5_mod_warning(&view, i)[0])) {
+            answer = PS5_SEARCH;
+            return;
+        }
         if ((press & PS5_PREV) && view.page > 1) { answer = PS5_PREV; return; }
         if ((press & PS5_NEXT) && view.page < view.pages) { answer = PS5_NEXT; return; }
         if ((press & PS5_ACCEPT) && (n || (grid && view.hint[0]))) { answer = PS5_ACCEPT; return; }

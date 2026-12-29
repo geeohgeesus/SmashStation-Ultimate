@@ -5,8 +5,10 @@ import struct
 
 from arc_index import NRO_NAMES
 if __package__:
+    from .cache_compat import compatible
     from .launch_io import file_digest, reader
 else:
+    from cache_compat import compatible
     from launch_io import file_digest, reader
 
 
@@ -47,7 +49,7 @@ def link_inputs(folder, expected_abi=None, *, manifest=None):
     if manifest is None:
         manifest = read_manifest(folder)
     modules = manifest["modules"]
-    if (manifest["table"] != TABLE or (expected_abi is not None and manifest["abi"] != expected_abi)
+    if (manifest["table"] != TABLE or (expected_abi is not None and not compatible(manifest["abi"], expected_abi))
             or tuple(m["name"] for m in modules) != STOCK_MODULES):
         raise ValueError("The compiled stock roster is incomplete or from a different build")
     entries = [(TABLE, manifest["table_sha256"])]

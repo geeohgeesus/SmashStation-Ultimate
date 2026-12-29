@@ -129,10 +129,11 @@ def _common(archive, selected_paths, keys, native, cache, abi, stock):
 
 
 def _complete(player, identity, names):
+    from cache_compat import plugin_player_identity
     try:
         with reader(os.path.join(player, "plugins-build.json")) as f:
             record = json.loads(f.read(65536))
-        return (record["identity"] == identity and set(record["files"]) == set(names) and
+        return (plugin_player_identity(record["identity"], identity) and set(record["files"]) == set(names) and
                 all(file_digest(os.path.join(player, n)) == record["files"][n] for n in names))
     except (ValueError, TypeError, KeyError, OSError):
         return False
@@ -140,6 +141,7 @@ def _complete(player, identity, names):
 
 def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
     import recomp
+    from build_storage import clear_interrupted_outputs, reclaim_parts, save_image
     import skyline_seed_data as seed
     import skyline_build as sky
     from build_identity import CONSOLE_ABI, FIGHTER_ABI, SKYLINE_ABI
@@ -159,15 +161,19 @@ def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
     import service_mods
     import skyline_deps
     names = [*sky.RELEASES, *(n for n, _ in plugins)] if plugins else []
+    deps = skyline_deps.location(service_mods.ROOT, root) if plugins else None
+    legacy = bool(plugins) and sky.legacy_smashline(deps)
     outputs = ["game.so", *(name + ".reloc.bin" for name in (*MODULES, *names))]
+    clear_interrupted_outputs(player, (*outputs, "plugins-build.json"))
     identity = {"abi": SKYLINE_ABI, "stock": file_digest(os.path.join(stock, "ssu-build.json")),
                 "plugin_labels": owners,
                 "modules": names, "hooks": native.sha256(hooks).hex(),
                 "inputs": [guest_digest(n) for n, _ in plugins],
-                "dependencies": [d for _, d in sky.RELEASES.values()] if plugins else [],
+                "dependencies": list(sky.dependency_hashes(legacy).values()) if plugins else [],
                 "patches": native.sha256(patches).hex()}
     if _complete(player, identity, outputs):
-        report("Verified local Skyline player and images for " + ", ".join(names))
+        reclaim_parts(cache, CONSOLE_ABI)
+        report("Verified local Skyline player and %d images" % len(names))
         return player
     # Only the build-time seed may affect generated code. A plugin's runtime
     # log of hook requests is never treated as an input from another mod set.
@@ -182,11 +188,12 @@ def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
             raise ValueError("Missing OpenSmash plugin hook list")
         extra, images = [], {}
         if plugins:
-            deps = skyline_deps.location(service_mods.ROOT, root)
-            extra, images = sky.build_dependencies(deps, player, native, SKYLINE_ABI, plugins, owners=owners)
+            extra, images = sky.build_dependencies(deps, player, native, SKYLINE_ABI, plugins,
+                                                   owners=owners, legacy=legacy)
         if list(images) != names:
             raise ValueError("Wrong linked plugin order")
         program = build_full_program(archive, cache, native, CONSOLE_ABI, native.progress)
+        reclaim_parts(cache, CONSOLE_ABI)
         roster = link_inputs(folder, FIGHTER_ABI)[1:]
         if plugins:
             common = STOCK_MODULES.index("lua2cpp_common")
@@ -198,8 +205,8 @@ def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
         image = name + ".reloc.bin"
         with reader(os.path.join(stock, image)) as stream:
             raw = stream.read()
-        write_atomic(os.path.join(player, image), raw)
         hashes[image] = native.sha256(raw).hex()
+        save_image(os.path.join(player, image), raw, hashes[image])
         del raw
     native.progress("Linking the verified Skyline player")
     objects = []
@@ -214,7 +221,7 @@ def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
     if not linked_player(game) or not all((n + "\0").encode() in game for n in names):
         raise ValueError("Incomplete plugin player link")
     hashes["game.so"] = native.sha256(game).hex()
-    write_atomic(os.path.join(player, "game.so"), game)
+    save_image(os.path.join(player, "game.so"), game, hashes["game.so"], stock=folder)
     del game
     if any(file_digest(os.path.join(player, n)) != hashes[n] for n in outputs):
         raise ValueError("Incomplete plugin player files")
@@ -295,6 +302,6 @@ def prepare(archive, root, paths, keys, native, folder):
         os.environ["SSU_STAGE_GENERATION"] = book["generation"]
         if not plugins:
             os.environ["SSU_STAGE_ONLY"] = "1"
-        report("Verified stage selection for " + book["generation"])
+        report("Verified stage selection")
     if plugins:
-        report("Original plugin selection verified: " + ", ".join(names))
+        report("Original plugin selection verified, %d plugins" % len(names))

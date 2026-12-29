@@ -41,6 +41,10 @@ enum { R_OK = 0, R_TIMEOUT = 0xEA01, R_CANCELLED = 0xEC01, R_INVALID_HANDLE = 0x
        R_INVALID_CORE = 0xE201, R_INVALID_COMBINATION = 0xE801 };
 enum { GM_FREE = 0, GM_CODE = 3, GM_CODE_DATA = 4, GM_HEAP = 5, GM_STACK = 0xB, GM_TLS = 0xC, GM_INACCESSIBLE = 0x10 };
 enum { OBJ_FREE, OBJ_THREAD, OBJ_EVENT, OBJ_SESSION, OBJ_MEMORY };
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+#include "ps5/romfs.h"
+#include "ps5/worker_history.h"
+#endif
 
 #define WAITERS 0x40000000u          /* "has waiters" bit of a userspace mutex word */
 #define CUR_THREAD 0xFFFF8000u
@@ -83,6 +87,9 @@ typedef struct KThread {
     CONDITION_VARIABLE woken;   /* what this thread sleeps on (kwait): wakes go to the threads concerned */
     struct KThread *next_dead;   /* (recycling) the next thread waiting for its host thread to end */
     volatile int rb_state;   /* (rollback, SSBU_RB) 1 while asleep in kwait: kernel_rb_census */
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+    SsuWorkerHistory history;
+#endif
 } KThread;
 
 /* refs: handles open on it; waits: WaitSynchronization calls holding it; gen: how often its slot
@@ -1510,9 +1517,17 @@ static void system_call(Cpu *c, u32 n) {
         x[0] = R_OK;
         return;
     case 0x26:                                           /* Break(reason, address, size) */
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+        if (me) ssu_worker_report(&me->history, ps5_note);
+#endif
         if (x[2] == 4 && x[1])   /* the info is a failed result */
             rt_fatal("the guest aborted on result %#x (module %u, description %u)", ld32(x[1]), ld32(x[1]) & 0x1FF, (ld32(x[1]) >> 9) & 0x1FFF);
+#ifdef __PROSPERO__
+        rt_fatal("the guest called svcBreak (reason %#llx, size %#llx), guest thread %llu, priority %d, caller %#llx",
+                 x[0], x[2], me ? me->id : 0, me ? me->priority : 0, x[30]);
+#else
         rt_fatal("the guest called svcBreak (reason %#llx, info %#llx, size %#llx)", x[0], x[1], x[2]);
+#endif
 #ifdef __APPLE__   /* (not exit(): atexit handlers and C++ destructors under the threads still running - Metal's, AppKit's - can crash on the way out) */
     case 0x07: fprintf(stderr, "guest process exited\n"); perf_session_clean_exit(); rt_upnp_remove(); ExitProcess(0);
 #else
@@ -1736,6 +1751,10 @@ void rt_svc(Cpu *c, u32 n) {
     if (start_on < 0 && kernel_rb_io_enter) { const char *e = getenv("SSBU_RB_IO_START"); start_on = !(e && *e == '0'); }
     int io = (n == 0x08 || (n == 0x09 && start_on > 0)) && kernel_rb_io_enter ? kernel_rb_io_enter(c->thread, n == 0x08 ? "a guest thread made" : "a guest thread started") : 0;
     system_call(c, n);
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+    if (n != 0x1e && c->thread)
+        ssu_worker_record(&((KThread *)c->thread)->history, n, c->x[0]);
+#endif
     if (io && kernel_rb_io_leave) kernel_rb_io_leave(io);
     if (host_priorities) follow_priority(c->thread);   /* (a priority changed during the call, its own or by another thread) */
 }

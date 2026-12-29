@@ -20,11 +20,13 @@ typedef struct {
     char name[192], author[96], category[80];
 } Ps5ModCard;
 typedef struct {
-    int installed, enabled, running, patches;
-    struct { char title[144]; int enabled, running; } mods[PS5_MOD_PREVIEW];
+    int installed, enabled, running, patches, pending;
+    struct { char title[144]; int enabled, running, pending; } mods[PS5_MOD_PREVIEW];
 } Ps5ModList;
 typedef struct {
     char title[192], hint[320], rows[PS5_SERVICE_ROWS][192];
+    /* Visible file rows may have an independent label and action button. */
+    struct { char label[20], action[20]; } downloads[5];
     int count, index;
     int kind, page, pages, card_count;
     char query[46];
@@ -33,6 +35,14 @@ typedef struct {
     double download_mbps; /* decimal megabytes per second */
     unsigned long long download_sample_ms;
 } Ps5ServiceView;
+
+/* Mod views use at most eight visible choices. The last eight unused text
+ * slots carry the warning previews, preserving the existing player ABI. */
+#define PS5_WARNING_ROW(i) (PS5_SERVICE_ROWS - MOD_CARDS + (i))
+static inline const char *ps5_mod_warning(const Ps5ServiceView *v, int i) {
+    return (v->kind == MOD_FILES || v->kind == MOD_CONFIRM || v->kind == MOD_MANAGE) &&
+           v->count <= MOD_CARDS && i >= 0 && i < v->count ? v->rows[PS5_WARNING_ROW(i)] : "";
+}
 typedef int (*Ps5Service)(const char *page, int index);
 
 void ps5_services_bind(Ps5Service run, int authenticated);

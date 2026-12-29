@@ -14,5 +14,11 @@ void ps5_unmount_romfs(void);
 typedef int (*Ps5PrepareNro)(void *image, const char *name, const char *build_id,
                              uint64_t base, size_t image_size, const void *raw, size_t raw_size);
 extern Ps5PrepareNro ps5_prepare_nro;
+/* Persist infrequent startup milestones even before the first status flush. */
+extern void (*ps5_startup_note)(const char *message);
+int ps5_begin_reports(const char *folder, uint64_t run);
+static inline void ps5_note(const char *message) {
+    if (ps5_startup_note) ps5_startup_note(message);
+}
 /* Called synchronously while Skyline owns the registered file list. */
 extern int (*ps5_mod_files)(int finished);

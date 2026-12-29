@@ -26,6 +26,19 @@ from test_ps5_revisions import BUILD_TARGET, nso, package
 
 
 class LauncherTests(unittest.TestCase):
+    def test_host_commit_failure_discards_only_unpublished_output(self):
+        with tempfile.TemporaryDirectory() as root, patch("startup_build.native", None):
+            path = Path(root, "game.so")
+            path.write_bytes(b"committed")
+            for step in ("fsync", "replace"):
+                with self.subTest(step=step), patch.object(os, step, side_effect=OSError("full")), \
+                        self.assertRaisesRegex(OSError, "full"):
+                    write_atomic(str(path), b"new")
+                self.assertEqual(path.read_bytes(), b"committed")
+                self.assertFalse(Path(str(path) + ".partial").exists())
+            write_atomic(str(path), b"retry")
+            self.assertEqual(path.read_bytes(), b"retry")
+
     def test_release_layout_needs_no_path_override(self):
         """Use only the files shown in the PS5 install guide."""
         from addons import refresh_addons
@@ -179,6 +192,78 @@ class LauncherTests(unittest.TestCase):
             self.assertFalse((root / "a").exists())
             self.assertFalse((root / "outside.txt").exists())
             self.assertTrue((root / "player" / "aoc.cfg").is_file())
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "Linux C compiler required")
+    def test_large_dlc_scans_reach_player_without_truncation(self):
+        from addons import refresh_addons
+        from patch_metadata import TITLE
+        # Compile the real count/list entry points with a one-thread host and
+        # synthetic output buffer. Reopen in a fresh process for each scan.
+        source = (PS5.parents[1] / "runtime/hle_env.c").read_text()
+        code = source[source.index("enum { AOC_END"):source.index("HLE(_ZN2nn3pdm30Query")]
+        harness = r'''
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <stdint.h>
+            #include <assert.h>
+            typedef int32_t i32;
+            typedef uint32_t u32;
+            typedef int BOOL, INIT_ONCE;
+            typedef struct { uintptr_t x[3]; } Cpu;
+            #define INIT_ONCE_STATIC_INIT 0
+            #define InitOnceBeginInitialize(p,f,a,b) (*(a) = !*(p))
+            #define InitOnceComplete(p,f,a) (*(p) = 1)
+            #define HLE(name) static void name(Cpu *c)
+            static void st32(uintptr_t p, u32 v) { *(u32 *)p = v; }
+            static char *rt_data_dir;
+        ''' + code + r'''
+            int main(int argc, char **argv) {
+                assert(argc == 3);
+                rt_data_dir = argv[1];
+                unsigned total = atoi(argv[2]);
+                Cpu c = {0};
+                _ZN2nn3aoc17CountAddOnContentEv(&c);
+                assert(c.x[0] == total);
+                for (unsigned at = 0; at < total; at += 31) {
+                    u32 page[32] = {0};
+                    c = (Cpu){{(uintptr_t)page, at, 31}};
+                    _ZN2nn3aoc16ListAddOnContentEPiii(&c);
+                    assert(c.x[0] == (total - at < 31 ? total - at : 31));
+                    for (unsigned j = 0; j < c.x[0]; ++j)
+                        assert(page[j] == (at+j+1 == total ? 4095 : at+j+1));
+                    assert(!page[c.x[0]]);
+                }
+                c = (Cpu){{0,total,1}};
+                _ZN2nn3aoc16ListAddOnContentEPiii(&c);
+                assert(!c.x[0]);
+            }
+        '''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "count"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", exe],
+                           input=harness.encode(), check=True)
+            for count in (100, 200, 256, 513):
+                with self.subTest(count=count):
+                    app = root / str(count)
+                    dlc = app / "dlc" / "extra"
+                    dlc.mkdir(parents=True)
+                    player = app / "player"
+                    with zipfile.ZipFile(dlc / "Batch.zip", "w", zipfile.ZIP_DEFLATED) as z:
+                        for i in range(1, count):
+                            payload = self.addon_package(TITLE, i)
+                            if i % 2:
+                                (dlc / f"Item {i}.nsp").write_bytes(payload)
+                            else:
+                                z.writestr(f"sub/{i}.nsp", payload)
+                        z.writestr("latest.nsp", self.addon_package(TITLE, 1, 2 << 16))
+                        z.writestr("sparse.nsp", self.addon_package(TITLE, 4095))
+                    records = refresh_addons(str(app), [], {}, str(player))
+                    self.assertEqual(len(records), count)
+                    self.assertEqual(records[1][2], 2 << 16)
+                    with (player / "aoc.cfg").open("a") as f:
+                        f.write("1 duplicate\n-1\n4096\n2junk\n")
+                    subprocess.run([exe, player, str(count)], check=True)
 
     def test_failed_dlc_zip_keeps_prior_list_and_reports_member(self):
         from addons import refresh_addons
@@ -646,14 +731,39 @@ class LauncherTests(unittest.TestCase):
         with patch.object(launch_io, "native", backend), patch.object(launch_setup, "backup_paths", return_value=paths):
             self.assertEqual(launch_setup.inspect_inputs("/app0", False)[:2],
                              ("Game card image located", "Version 13.0.5 verified"))
-        self.assertIn(r"\udce2\udc80\udc93.nsp: unreadable input", lines[-2])
+        self.assertEqual(lines[-2], "Reading .nsp metadata failed")
         self.assertEqual(lines[-1], "Read .nsp metadata from a 4-byte file")
 
-    def test_console_report_preserves_unicode_and_escapes_embedded_nul(self):
+    def test_console_report_keeps_public_dlc_labels_but_no_directories_or_raw_text(self):
         messages = []
         with patch.object(launch_io, "native", SimpleNamespace(log=messages.append)):
-            launch_io.report("Café – 追加\0.nsp")
-        self.assertEqual(messages, [r"Café – 追加\x00.nsp"])
+            launch_io.report("DLC archive /private/owner/Café – 追加.zip: 7 packages checked")
+            launch_io.report(r"DLC package C:\Users\Owner\Fighter Pack 2.nsp")
+            launch_io.report("DLC scan interrupted. Keeping the previous list. Packs.zip: broken.nsp")
+            for item in ("pad for user 19876543", "user@invalid.test", "https://invalid.test/?token=abcd",
+                         "Lobby 192.0.2.4", "FTP import installed: token", "Guest data\nsecond line",
+                         "local-name\0.nsp", "Mod transfer: user name", "Enabled #1: FTP my-name, 1 folders, 0 plugins"):
+                launch_io.report(item)
+        self.assertEqual(messages, ["DLC archive Café – 追加.zip: 7 packages checked",
+                                    "DLC package Fighter Pack 2.nsp",
+                                    "DLC scan interrupted. Keeping the previous list. Packs.zip: broken.nsp"])
+        for line in messages:
+            self.assertEqual(launch_io.diagnostic(line), line)
+
+    def test_private_dlc_labels_are_withheld(self):
+        self.assertEqual(launch_io.dlc_label("Pack #3 & Stage (v123456) [01006A800016F123].7z"),
+                         "Pack #3 & Stage.7z")
+        for item in ("192.0.2.4.zip", "2001:db8::2.7z", "PSN-Jane.nsp", "Fighter_12345678.nsp",
+                     "token-Private.zip", "a@b.test.zip", "Fighter\0name.nsp", "bad\udce2.nsp", "AA-BB-CC-DD-EE-FF.nsp",
+                     "additional\naccount.nsp", "call (555) 000-0123.nsz", "0123456789abcdef.nsp"):
+            with self.subTest(item=repr(item)):
+                self.assertEqual(launch_io.diagnostic("DLC package " + item), "DLC package [private package]")
+        for line in ("Mods: mode regular, 6 installed, 2 enabled, 0 pending removal, plugin recovery off",
+                     "Enabled #2: GameBanana 12345-67890, 1 folders, 0 plugins",
+                     "Enabled #3: FTP, 2 folders, 0 plugins",
+                     "Mod #3 skipped resources=12 audio=4",
+                     "Applied 3 mod changes together in 0.03 s"):
+            self.assertEqual(launch_io.diagnostic(line), line)
 
     def test_missing_sdk_never_returns_a_successful_translation(self):
         with tempfile.TemporaryDirectory() as temp:

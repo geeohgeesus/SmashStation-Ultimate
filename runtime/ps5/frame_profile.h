@@ -82,4 +82,5 @@ void ps5_frame_profile_fighter_line(void);
 void ps5_frame_profile_sample(enum Ps5FrameThread role, uint64_t command_ns);
 void ps5_time_fight_work(enum Ps5FightWork work, struct Cpu *cpu, void (*run)(struct Cpu *));
 void ps5_frame_profile_report(uint64_t frames);
+void ps5_vk_diagnostics(char *out, unsigned capacity);
 void ps5_vk_profile_report(void);

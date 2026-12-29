@@ -56,7 +56,8 @@ def frozen_modules(work, sdk, source, console=False):
     modules["account_service_config.py"] = account
     for name in ("launch_io", "launch_setup", "archive_program", "console_aes", "startup_build", "startup_program",
                  "player_files", "game_card", "game_assets", "fighter_build", "stock_roster", "addons", "compact_calls",
-                 "fighter_outline","services","service_mods","mod_library","mod_compat","mod_params","unit_queue","cache_compat"):
+                 "fighter_outline","services","service_mods","mod_library","mod_compat","mod_params","unit_queue","cache_compat",
+                 "build_storage", "mod_requirements", "mod_warnings"):
         modules[name+".py"] = HERE/"launcher"/(name+".py")
     from recomp import hle_names, hook_list, runtime_wraps
     rules = work/"boot_rules.py"
@@ -153,7 +154,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     shutil.copyfile(ROOT/"dlc/SSU - DLC.txt", title/"dlc/SSU - DLC.txt")
     meta = json.loads((kit/"title/sce_sys/param.json").read_text())
     meta.update(titleId=TITLE_ID, conceptId=TITLE_ID[4:], contentId=f"UP9000-{TITLE_ID}_00-OPENSMASHPS50001",
-                contentVersion="01.000.005")
+                contentVersion="01.000.006")
     meta["localizedParameters"] = {"defaultLanguage":"en-US","en-US":{"titleName":TITLE_NAME}}
     (title/"sce_sys/param.json").write_text(json.dumps(meta,indent=2)+"\n")
     shutil.copyfile(kit/"title/sce_module/libc.prx", title/"sce_module/libc.prx")
@@ -271,7 +272,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     # game. The system C library's private heap is too small for real NSO segments.
     platform_flags = [f for f in config["link"]["flags"] if f.startswith(("--defsym=", "--wrap="))]
     if game_object or console_runtime:
-        platform_flags += ["--wrap=" + name for name in ("__stdoutp", "__stderrp", "printf", "puts", "putchar")]
+        platform_flags += ["--wrap=" + name for name in ("__stdoutp", "__stderrp", "printf", "fprintf", "puts", "putchar")]
     elf, image = work/"launcher.elf", work/"eboot.elf"
     link = [tools/"ld.lld","-pie","-e","_start","--eh-frame-hdr","-z","defs","-z","max-page-size=0x4000",
              "-mllvm","-emulated-tls","--gc-sections","--exclude-libs=ALL","--hash-style=gnu",

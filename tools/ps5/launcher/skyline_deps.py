@@ -8,7 +8,7 @@ DIR = "atmosphere/contents/01006A800016E000/romfs/skyline/plugins/"
 DOWNLOADS = {
     "nro_hook": ("https://github.com/ultimate-research/nro-hook-plugin/releases/download/v0.4.0/libnro_hook.nro",
                  53248, None, None),
-    "smashline": ("https://github.com/HDR-Development/smashline/releases/download/v2.0.0/libsmashline_plugin.nro",
+    "smashline": ("https://github.com/HDR-Development/smashline/releases/download/v2.0.1/libsmashline_plugin.nro",
                   364544, None, None),
     "one_slot_eff": ("https://gamebanana.com/dl/1806494", 139672,
                      "2116f2c20070ea2050bf220717526927ed82786fad801c66a790e4d65729f9be",
@@ -63,13 +63,30 @@ def _fetch(name, filename, digest, path, native):
     return data
 
 
-def ensure(library, progress=None):
+def available(library, names):
+    import _opensmash_io as native
+    from skyline_build import RELEASES
+    ready = set()
+    folder = location(library)
+    for name in names:
+        filename, digest = RELEASES[name]
+        path = os.path.join(folder, filename)
+        try:
+            if os.path.isfile(path) and native.file_sha256(path).hex() == digest:
+                ready.add(name)
+        except OSError:
+            pass
+    return ready
+
+
+def ensure(library, progress=None, *, only=None):
     import _opensmash_io as native
     from skyline_build import RELEASES
     from startup_build import write_atomic
     cache = os.path.join(library, "skyline", "plugins")
     os.makedirs(cache, exist_ok=True)
-    for name, (filename, digest) in RELEASES.items():
+    for name in (RELEASES if only is None else (only,)):
+        filename, digest = RELEASES[name]
         final = os.path.join(cache, filename)
         if os.path.isfile(final) and native.file_sha256(final).hex() == digest:
             continue

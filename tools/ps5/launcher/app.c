@@ -8,7 +8,9 @@
 #include <string.h>
 #include <ps5platform/heap.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+#include "../../../runtime/ps5/session_log.h"
 
 #ifndef SSU_PLAYER_DIR
 #define SSU_PLAYER_DIR "/data/opensmash/build/13.0.5/player"
@@ -53,6 +55,7 @@ const char *opensmash_check_startup(const char *path);
 #include "../../../runtime/ps5/roster.h"
 #include "../../../runtime/ps5/services.h"
 #include "../../../runtime/ps5/stock_image.h"
+#include "resource_trace.h"
 int opensmash_player_main(int argc, char **argv);
 uint64_t rt_now_ns(void);
 static int time_resource_reads;
@@ -61,6 +64,17 @@ static int online_play;
 /* Use the title's own FILE objects for the PC player's console output. The
  * launcher can start with no inherited host streams when opened from Home. */
 FILE *__wrap___stdoutp, *__wrap___stderrp;
+static FILE *player_metrics, *player_events;
+
+int __wrap_fprintf(FILE *stream, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    if (stream && stream == __wrap___stderrp && player_metrics && ssu_performance_format(format))
+        stream = player_metrics;
+    int count = vfprintf(stream, format, args);
+    va_end(args);
+    return count;
+}
 
 int __wrap_printf(const char *format, ...) {
     va_list args;
@@ -120,14 +134,22 @@ static int start_python(void) {
     if (!PyStatus_Exception(status)) status = PyWideStringList_Append(&cfg.argv, L"/app0/eboot.bin");
     if (!PyStatus_Exception(status)) status = Py_InitializeFromConfig(&cfg);
     int failed = PyStatus_Exception(status);
-    if (failed) opensmash_log("Interpreter: %s", status.err_msg ? status.err_msg : "initialization failed");
+    if (failed) opensmash_log("Interpreter initialization failed");
     PyConfig_Clear(&cfg);
     return failed ? -1 : 0;
 }
 
-static void log_python_error(void) {
+static int log_python_error(void) {
     PyObject *e = PyErr_GetRaisedException();
-    if (!e) return;
+    if (!e) return 0;
+    int os_error = 0;
+    if (PyErr_GivenExceptionMatches(e, PyExc_OSError)) {
+        PyObject *code = PyObject_GetAttrString(e, "errno");
+        long value = code && PyLong_Check(code) ? PyLong_AsLong(code) : 0;
+        if (value > 0 && value < 4096) os_error = (int)value;
+        Py_XDECREF(code);
+        PyErr_Clear();
+    }
     PyObject *trace = PyException_GetTraceback(e);
     while (trace && PyTraceBack_Check(trace)) {
         PyTracebackObject *tb = (PyTracebackObject *)trace;
@@ -140,14 +162,12 @@ static void log_python_error(void) {
         Py_DECREF(trace); trace = next;
     }
     Py_XDECREF(trace);
-    PyObject *s = PyObject_Str(e);
-    PyObject *encoded = s ? PyUnicode_AsEncodedString(s, "utf-8", "backslashreplace") : NULL;
-    const char *message = encoded ? PyBytes_AS_STRING(encoded) : NULL;
-    opensmash_log("%s: %s", Py_TYPE(e)->tp_name, message ? message : "unknown error");
-    Py_XDECREF(encoded);
-    Py_XDECREF(s);
+    /* Exceptions can contain entire local paths, URLs or server responses. */
+    opensmash_log("Exception type: %s", Py_TYPE(e)->tp_name);
+    if (os_error) opensmash_log("OS error number: %d", os_error);
     Py_DECREF(e);
     PyErr_Clear();
+    return os_error;
 }
 
 #if defined(OPENSMASH_GAME_PLAYER) || defined(OPENSMASH_PRIVATE_STARTUP_CHECK)
@@ -156,8 +176,8 @@ static void log_python_error(void) {
 /* GIL held. Make one consistent copy for the renderer, including the
  * generation actually mounted, independently of next launch's switches. */
 static int refresh_mod_list(void) {
-    PyObject *module = PyImport_ImportModule("service_mods");
-    PyObject *snapshot = module ? PyObject_CallMethod(module, "snapshot", NULL) : NULL;
+    PyObject *module = PyImport_ImportModule("services");
+    PyObject *snapshot = module ? PyObject_CallMethod(module, "settings_snapshot", NULL) : NULL;
     PyObject *entries;
     Ps5ModList list = {0};
     int ok = snapshot && PyArg_ParseTuple(snapshot, "iO!", &list.patches, &PyList_Type, &entries);
@@ -165,17 +185,19 @@ static int refresh_mod_list(void) {
         list.installed = (int)PyList_GET_SIZE(entries);
         for (int i = 0; i < list.installed; ++i) {
             const char *title;
-            int enabled, running;
-            if (!PyArg_ParseTuple(PyList_GET_ITEM(entries, i), "spp", &title, &enabled, &running)) {
+            int enabled, running, pending;
+            if (!PyArg_ParseTuple(PyList_GET_ITEM(entries, i), "sppp", &title, &enabled, &running, &pending)) {
                 ok = 0;
                 break;
             }
             list.enabled += enabled;
             list.running += running;
+            list.pending += pending;
             if (i >= PS5_MOD_PREVIEW) continue;
             snprintf(list.mods[i].title, sizeof list.mods[i].title, "%s", title);
             list.mods[i].enabled = enabled;
             list.mods[i].running = running;
+            list.mods[i].pending = pending;
         }
     }
     if (ok) ps5_publish_mods(&list);
@@ -186,6 +208,7 @@ static int refresh_mod_list(void) {
 }
 
 static int game_service(const char *page, int index) {
+    opensmash_log("Service opened: %s", page);
     PyGILState_STATE gil = PyGILState_Ensure();
     PyObject *module = PyImport_ImportModule("services");
     PyObject *result = module ? PyObject_CallMethod(module, "in_game", "si", page, index) : NULL;
@@ -199,6 +222,7 @@ static int game_service(const char *page, int index) {
     Py_XDECREF(module);
     refresh_mod_list();
     PyGILState_Release(gil);
+    opensmash_log("Service closed: %s, result %d", page, ok);
     return ok;
 }
 
@@ -230,16 +254,16 @@ static int prepare_mod_files(int finished) {
 
 static int prepare_game_nro(void *image, const char *name, const char *id, uint64_t base,
                             size_t image_size, const void *raw, size_t raw_size) {
-    opensmash_log("Preparing %s from the game archive (%zu bytes)", name, raw_size);
+    opensmash_log("Preparing game module (%zu bytes)", raw_size);
     const char *error = ssu_stock_image(image, image_size, raw, raw_size, id, base);
-    if (error) opensmash_log("Error preparing %s: %s", name, error);
-    else opensmash_log("Prepared %s on PS5 from the game archive", name);
+    opensmash_log(error ? "Game module preparation failed" : "Game module prepared");
     return !error;
 }
 #endif
 static int read_player_files(void *source, uint64_t offset, void *dst, size_t size) {
 #ifdef OPENSMASH_GAME_PLAYER
     const size_t total = size;
+    const uint64_t begin = offset;
     uint64_t start = time_resource_reads ? rt_now_ns() : 0;
 #endif
     PyGILState_STATE gil = PyGILState_Ensure();
@@ -263,10 +287,14 @@ static int read_player_files(void *source, uint64_t offset, void *dst, size_t si
         offset += take;
         size -= take;
     }
+#ifdef OPENSMASH_GAME_PLAYER
+    uint64_t completed = rt_now_ns();
+    ssu_record_read(completed, begin, total, ok);
+#endif
     PyGILState_Release(gil);
 #ifdef OPENSMASH_GAME_PLAYER
     if (time_resource_reads) {
-        uint64_t end = rt_now_ns();
+        uint64_t end = completed;
         if (end - start >= 100000000)
             opensmash_log("[ps5-perf] game-data read at %.3f s, %zu bytes in %.2f ms (%.2f ms waiting for Python)",
                           end / 1e9, total, (end - start) / 1e6, (acquired - start) / 1e6);
@@ -274,6 +302,77 @@ static int read_player_files(void *source, uint64_t offset, void *dst, size_t si
 #endif
     return ok;
 }
+
+#ifdef OPENSMASH_GAME_PLAYER
+static void load_stage_ranges(PyObject *fs, uint64_t bytes) {
+    ssu_range_count = 0;
+    PyObject *ranges = PyObject_GetAttrString(fs, "stage_ranges");
+    /* Wrappers can rebuild the tuple index as a list. Accept either form
+     * without materializing arbitrary iterables on the launch thread. */
+    if (ranges && (PyTuple_Check(ranges) || PyList_Check(ranges))
+        && PySequence_Fast_GET_SIZE(ranges) <= SSU_STAGE_RANGES) {
+        for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(ranges); ++i) {
+            PyObject *row = PySequence_Fast_GET_ITEM(ranges, i);
+            if ((!PyTuple_Check(row) && !PyList_Check(row)) || PySequence_Fast_GET_SIZE(row) != 3) {
+                ssu_range_count = 0;
+                break;
+            }
+            unsigned long long begin = PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(row, 0));
+            unsigned long long end = PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(row, 1));
+            unsigned long long kind = PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(row, 2));
+            if (PyErr_Occurred() || begin >= end || end > bytes || !kind || kind > SSU_STAGE_MIXED
+                || (i && begin < ssu_ranges[i-1].end)) {
+                ssu_range_count = 0;
+                break;
+            }
+            ssu_ranges[ssu_range_count++] = (struct ssu_stage_range){begin, end, (unsigned)kind};
+        }
+    }
+    Py_XDECREF(ranges);
+    PyErr_Clear(); /* Optional on stock images and pre-index selections. */
+}
+
+static void log_resource_read(const char *label, struct ssu_resource_read r, uint64_t now) {
+    if (!r.time) return;
+    static const char *const types[] = {"unclassified", "stage", "stage effect", "stage UI", "patched stage UI", "mixed stage"};
+    opensmash_log("Resource %s: %s, byte %llu, length %llu, %s, %llu ms ago",
+                  label, types[r.kind], (unsigned long long)r.offset, (unsigned long long)r.bytes,
+                  r.ok ? "ok" : "failed", (unsigned long long)(now > r.time ? (now - r.time) / 1000000 : 0));
+}
+
+static void log_recent_reads(void) {
+    struct ssu_history h;
+    int captured = ssu_read_snapshot(&h);
+    uint64_t now = rt_now_ns();
+    log_resource_read("on stopped worker", ssu_worker_last, now);
+    if (!captured) return;
+    opensmash_log("Resource history: %u reads, %u stage ranges indexed", h.count, ssu_range_count);
+    log_resource_read("last stage overlap", h.last_stage, now);
+    if (ssu_range_count) {
+        opensmash_log("Stage reads: files=%u effects=%u UI=%u patch-UI=%u mixed=%u",
+                      h.stage_reads[1], h.stage_reads[2], h.stage_reads[3], h.stage_reads[4], h.stage_reads[5]);
+        if (h.last_stage.kind != 1) log_resource_read("last stage file", h.last_stage_file, now);
+    }
+    for (unsigned i = 0; i < h.count; ++i)
+        log_resource_read("recent", h.reads[(h.next + SSU_READ_HISTORY - h.count + i) % SSU_READ_HISTORY], now);
+}
+
+static void startup_note(const char *message) {
+    struct ps5_heap_stats heap = {0};
+    ps5_heap_stats(&heap);
+    opensmash_log("Player +%.3f s, heap %zu MiB, peak %zu MiB, fallbacks %llu: %s", (double)rt_now_ns() / 1e9,
+                  heap.in_use_bytes >> 20, heap.peak_bytes >> 20, heap.libc_fallbacks, message);
+    if (!strncmp(message, "the guest called svcBreak", 25) || !strncmp(message, "the guest aborted", 17)
+        || !strcmp(message, "Resource open failed") || !strcmp(message, "Runtime stopped"))
+        log_recent_reads();
+    /* Only reviewed player milestones come here. Free-form guest output
+     * and the launcher's status display are deliberately separate. */
+    FILE *log = strstr(message, "frames presented") ? player_metrics : player_events;
+    fprintf(log, "[status] %s\n", message);
+    fflush(player_metrics);
+    fflush(player_events);
+}
+#endif
 
 static const char *run_mounted_player(PyObject *setup, const char **program) {
     const char *action = "Could not open game resources. See launch.log";
@@ -292,6 +391,7 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
             *program = "Version 13.0.5 identified";
             opensmash_log("Native player mounted %llu bytes from the player's backup and update", (unsigned long long)bytes);
 #ifdef OPENSMASH_GAME_PLAYER
+            load_stage_ranges(fs, bytes);
             refresh_mod_list();
 #endif
             Py_BEGIN_ALLOW_THREADS
@@ -300,6 +400,7 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
              * creates the game's swapchain on the same display. */
             close_screen();
             ps5_prepare_nro = prepare_game_nro;
+            ps5_startup_note = startup_note;
             ps5_mod_files = prepare_mod_files;
             ps5_unlock_roster = unlock_game_roster;
             char *player_dir = SSU_PLAYER_DIR;
@@ -310,9 +411,17 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
             char *args[] = {"OpenSmash", player_dir, "--status", "5",
                             online_play ? "--online" : NULL, NULL};
             int rc = opensmash_player_main(online_play ? 5 : 4, args);
+            ps5_startup_note = NULL;
             opensmash_log("OpenSmash player returned %d", rc);
             open_screen();
-            action = "Game stopped. See player.log";
+            action = rc == 4 ? "Player startup failed. See launch.log and player.log" : "Game stopped. See player.log";
+#ifdef SSU_CONSOLE_BUILD
+            extern int ssu_player_memory_denied(void);
+            if (rc == 4 && ssu_player_memory_denied()) {
+                *program = "Player memory permission denied";
+                action = "The build is intact. See the loader results in launch.log.";
+            }
+#endif
 #else
             action = opensmash_check_startup("/app0/startup-check.img");
 #endif
@@ -334,7 +443,14 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
 
 static const char *progress_base, *progress_update;
 void opensmash_build_progress(const char *message) {
-    opensmash_log("PS5 build: %s", message);
+    const char *step = !strncmp(message, "Opening ", 8) ? "Opening game files" :
+                       !strncmp(message, "Checking ", 9) ? "Checking inputs" :
+                       !strncmp(message, "Compiling ", 10) ? "Compiling modules" :
+                       !strncmp(message, "Linking ", 8) ? "Linking" :
+                       !strncmp(message, "Reading ", 8) ? "Reading resources" : "Preparing";
+    static const char *previous;
+    if (step != previous) opensmash_log("PS5 build: %s", step);
+    previous = step;
     if (!progress_base || !progress_update) return;
     if (!strncmp(message, "Opening the verified update", 27))
         show_boot(BOOT_UPDATE, "Checking the game update");
@@ -369,7 +485,7 @@ static void refresh(PyObject *setup, int pad) {
     PyObject *result = PyObject_CallMethod(setup, "inspect_inputs", "sO", "/app0", Py_False);
     const char *base, *update, *program;
     if (result && PyArg_ParseTuple(result, "sss", &base, &update, &program)) {
-        opensmash_log("Backup: %s | Update: %s | Main: %s", base, update, program);
+        opensmash_log("Finished checking game inputs");
         opensmash_log("Setup frame scanout: %d", show_boot(BOOT_UPDATE, "Checking the game update"));
         const char *action = pad >= 0 ? "Press X to rescan" : "Controller unavailable";
 #if defined(OPENSMASH_GAME_PLAYER) || defined(OPENSMASH_PRIVATE_STARTUP_CHECK)
@@ -382,8 +498,10 @@ static void refresh(PyObject *setup, int pad) {
         progress_base = progress_update = NULL;
         int ready = 0;
         if (!linked || !PyArg_ParseTuple(linked, "is", &ready, &action)) {
-            log_python_error();
-            action = "Local build interrupted. See launch.log";
+            int error = log_python_error();
+            action = error == ENOSPC || error == EDQUOT
+                ? "Storage full. Free space on the console and press X to resume."
+                : "Local build interrupted. See launch.log";
         }
         if (ready) {
         /* Release unreachable build objects before starting the renderer. */
@@ -444,25 +562,29 @@ static const char *open_log_folder(void) {
         "/app0/SSU Log", "/data/homebrew/PPSA96505/SSU Log", "/data/SSU Log"
     };
     for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); ++i) {
-        char path[128];
         const char *dir = folders[i];
         mkdir(dir, 0755);
-        snprintf(path, sizeof path, "%s/launch.log", dir);
-        FILE *launch = fopen(path, "w");
+        FILE *launch = ssu_session_log(dir, "launch.log");
         if (!launch) continue;
 #ifdef OPENSMASH_GAME_PLAYER
-        snprintf(path, sizeof path, "%s/player.log", dir);
-        FILE *err = fopen(path, "w");
-        snprintf(path, sizeof path, "%s/player-stdout.log", dir);
-        FILE *out = err ? fopen(path, "w") : NULL;
+        FILE *err = ssu_session_log(dir, "player.log");
+        FILE *out = err ? ssu_session_log(dir, "player-stdout.log") : NULL;
         if (!out) {
             fprintf(launch, "Could not open player logs (errno %d). Trying next folder.\n", errno);
             if (err) fclose(err);
             fclose(launch);
             continue;
         }
-        __wrap___stderrp = err;
-        __wrap___stdoutp = out;
+        FILE *sink = ssu_discard_stream(dir);
+        if (!sink) {
+            fclose(out);
+            fclose(err);
+            fclose(launch);
+            continue;
+        }
+        __wrap___stderrp = __wrap___stdoutp = sink;
+        player_metrics = err;
+        player_events = out;
 #endif
         logfile = launch;
         return dir;
@@ -481,15 +603,22 @@ int main(void) {
     mkdir("/data/opensmash", 0755);
     const char *log_dir = open_log_folder();
     if (!log_dir) return 1;
-    opensmash_log("SSU 1.0.5. Logs in %s", log_dir);
+    opensmash_log("SSU " SSU_RELEASE ". Filtered diagnostics");
     ensure_dlc_folder();
 #ifdef OPENSMASH_GAME_PLAYER
     /* Several game and renderer threads log through these streams. On PS5 an
      * unbuffered shader message can issue one disk write per character while
      * the renderer lock is held. The periodic status and fatal paths flush. */
     static char error_buffer[32768], output_buffer[8192];
-    setvbuf(__wrap___stderrp, error_buffer, _IOFBF, sizeof error_buffer);
-    setvbuf(__wrap___stdoutp, output_buffer, _IOLBF, sizeof output_buffer);
+    setvbuf(player_metrics, error_buffer, _IOFBF, sizeof error_buffer);
+    setvbuf(player_events, output_buffer, _IOLBF, sizeof output_buffer);
+    unsigned long long run = (unsigned long long)time(NULL);
+    int recording = ps5_begin_reports(log_dir, run);
+    opensmash_log("Run %llu, fault log %s", run, recording ? "ready" : "unavailable");
+    fprintf(player_metrics, "SSU " SSU_RELEASE " run=%llu filtered metrics\n", run);
+    fprintf(player_events, "SSU " SSU_RELEASE " run=%llu filtered events\n", run);
+    fflush(player_metrics);
+    fflush(player_events);
     opensmash_log("Player streams ready");
     const char *save_root = "/data/opensmash/build";
     time_resource_reads = access("/data/opensmash/performance.enabled", R_OK) == 0;
@@ -500,7 +629,7 @@ int main(void) {
             opensmash_log("Could not select the offline test matches (errno %d)", errno);
             return 1;
         }
-        opensmash_log("Offline roster test using %s and a separate save", test_matches);
+        opensmash_log("Offline roster test using a separate save");
     }
     /* SSU_PLAYER_DIR in Python changes to the linked module directory.
      * Keep the menu and the relay on the same settings across both players. */
@@ -509,7 +638,7 @@ int main(void) {
         return 1;
     }
     if (setenv("SSBU_DATA_ROOT", save_root, 1)) {
-        opensmash_log("Could not set the save root to %s (errno %d)", save_root, errno);
+        opensmash_log("Could not set save folder (errno %d)", errno);
         return 1;
     }
     if (access("/data/opensmash/roster-report.enabled", R_OK) == 0)
@@ -536,7 +665,7 @@ int main(void) {
     if (sceUserServiceGetInitialUser(&user) >= 0 && scePadInit() >= 0) pad = scePadOpen(user, 0, 0, NULL);
 #endif
     rc = opensmash_cpu_check();
-    opensmash_log("Native translated test failed cases (zero means pass): %d; pad handle: %d", rc, pad);
+    opensmash_log("Native translated test failed cases (zero means pass): %d, pad available: %d", rc, pad >= 0);
     PyObject *setup = NULL, *check = NULL;
     if (rc == 0 && start_python() == 0) {
         setup = PyImport_ImportModule("launch_setup");

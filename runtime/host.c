@@ -18,7 +18,12 @@
 #ifdef __PROSPERO__
 #include "ps5/romfs.h"
 #include "ps5/frame_profile.h"
+#include "ps5/session_log.h"
+static const char *ps5_log_dir;
+static SsuFaultLog ps5_fault_log = {.fd = -1};
+static uint64_t ps5_exiting_thread;
 Ps5PrepareNro ps5_prepare_nro;
+void (*ps5_startup_note)(const char *message);
 int (*ps5_mod_files)(int finished);
 #endif
 char rt_romfs_warning[320];   /* (hle_fs.c fills it: unconfirmed game data, for crash reports) */   /* (every platform) */
@@ -178,6 +183,12 @@ static void out_line(const char *text) { out("%s", text); }
 /* reports\<kind>_<date>_<time>.<ext>, in the current directory (the port root, where every
  * launcher starts the game) */
 void rt_report_path(char *path, size_t n, const char *kind, const char *ext) {
+#ifdef __PROSPERO__
+    if (ps5_log_dir) {
+        snprintf(path, n, "%s/last-%s.%s", ps5_log_dir, kind, ext);
+        return;
+    }
+#endif
     SYSTEMTIME st;
     GetLocalTime(&st);
     CreateDirectoryA("reports", NULL);
@@ -194,6 +205,12 @@ static void report_open(const char *kind, char *path, size_t n) {
     report_file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
 #else
     report_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#ifdef __PROSPERO__
+    out("SSU " SSU_RELEASE " run=%llu, launcher base=%#llx, last status=%llu s, frames=%llu\n",
+        (unsigned long long)ps5_fault_log.run, (unsigned long long)(uintptr_t)GetModuleHandleW(NULL),
+        (unsigned long long)__atomic_load_n(&ps5_fault_log.seconds, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&ps5_fault_log.frames, __ATOMIC_RELAXED));
+#endif
 #endif
 }
 
@@ -301,6 +318,25 @@ int rt_write_dump(const char *path, DWORD tid, EXCEPTION_POINTERS *e, DWORD wait
 #endif
 
 /* (from_pc: frames[0] is the faulting context's pc; every other frame is a return address) */
+/* Imported module names and native symbols may be supplied by a third
+ * party. Keep the offset, with only stock names or numbered modules. */
+static const char *report_location(u64 guest, char *name, size_t size) {
+#ifdef __PROSPERO__
+    for (u32 i = 0; i < module_count; ++i) {
+        const RtModule *m = modules[i];
+        if (guest - m->base >= m->image_size) continue;
+        if (!strcmp(m->name, "main") || !strcmp(m->name, "sdk") || !strcmp(m->name, "subsdk0"))
+            snprintf(name, size, "%s+%#llx", m->name, guest - m->base);
+        else snprintf(name, size, "module %u+%#llx", i, guest - m->base);
+        return name;
+    }
+    snprintf(name, size, "%#llx", guest);
+    return name;
+#else
+    return rt_describe(guest, name, size);
+#endif
+}
+
 static void print_frames(void **frames, int n, int from_pc) {
     char name[96];
     out("guest backtrace (innermost first):\n");
@@ -312,7 +348,7 @@ static void print_frames(void **frames, int n, int from_pc) {
             if (rt_trace || getenv("SSBU_HOST_FRAMES")) out("  [host +%#llx]\n", (u64)frames[i] - image);
             continue;
         }
-        out("  %s\n", rt_describe(guest, name, sizeof name));
+        out("  %s\n", report_location(guest, name, sizeof name));
         shown++;
     }
 }
@@ -1416,12 +1452,16 @@ int rt_ww_fault(void *address);        /* (linux/win32.c; macos/memory.c) a writ
 void rt_thread_signal_stack(void);
 
 static void host_frame(const char *indent, void *pc) {   /* "[module +offset]" */
+#ifdef __PROSPERO__
+    out("%s[%#llx]\n", indent, (u64)pc);
+#else
     Dl_info di;
     if (dladdr(pc, &di) && di.dli_fname) {
         const char *base = strrchr(di.dli_fname, '/');
         out("%s[%s +%#llx]%s%s\n", indent, base ? base + 1 : di.dli_fname, (u64)pc - (u64)di.dli_fbase,
             di.dli_sname ? " " : "", di.dli_sname ? di.dli_sname : "");
     } else out("%s[%#llx]\n", indent, (u64)pc);
+#endif
 }
 
 #ifdef __APPLE__
@@ -1511,6 +1551,33 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
  * allocates. */
 #ifdef __PROSPERO__
 #include "ps5/guest_buffer.inc"
+
+/* Before the player is initialized, only a raw record is safe. The regular
+ * player handler takes over when its write tracking and unwinder are ready. */
+static void ps5_launch_fault(int sig, siginfo_t *si, void *context) {
+    ucontext_t *uc = context;
+    ssu_record_fault(&ps5_fault_log, sig, si->si_code, 0, uc->uc_mcontext.mc_rip,
+                     (sig == SIGBUS || sig == SIGSEGV) ? (uintptr_t)si->si_addr : 0);
+    _exit(5);
+}
+
+int ps5_begin_reports(const char *folder, uint64_t run) {
+    ps5_log_dir = folder;
+    ps5_fault_log.run = run;
+    ps5_fault_log.fd = ssu_fault_open(folder);
+    if (ps5_fault_log.fd < 0) return 0;
+    int signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGSYS, SIGABRT };
+    struct sigaction sa = {0};
+    sa.sa_sigaction = ps5_launch_fault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    for (size_t i = 0; i < sizeof signals / sizeof *signals; ++i) {
+        struct sigaction old;
+        if (!sigaction(signals[i], NULL, &old) && old.sa_handler == SIG_DFL)
+            sigaction(signals[i], &sa, NULL);
+    }
+    return 1;
+}
 #endif
 static void on_fault(int sig, siginfo_t *si, void *ucv) {
     ucontext_t *uc = ucv;
@@ -1542,9 +1609,17 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
 #endif
     if (reporter == me) _exit(6);   /* (a fault while reporting one) */
     if (!__atomic_compare_exchange_n(&reporter, &none, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) for (;;) pause();   /* (one report at a time) */
+#ifdef __PROSPERO__
+    ssu_record_fault(&ps5_fault_log, sig, si->si_code, me, pc,
+                     (sig == SIGBUS || sig == SIGSEGV) ? addr : 0);
+#endif
     char name[96], report[MAX_PATH];
     fflush(stdout);
     report_open("crash", report, sizeof report);
+#ifdef __PROSPERO__
+    if (sig == SIGSYS && me && (uint64_t)me == __atomic_load_n(&ps5_exiting_thread, __ATOMIC_ACQUIRE))
+        out("Secondary signal during shutdown. See last-stopped.txt for the initial error.\n");
+#endif
     /* a fault right at the stack pointer: the thread's stack ran out (this runs on its signal stack;
      * on macOS a stack's guard page faults as a protection fault, SIGBUS) */
 #ifdef __APPLE__
@@ -1561,7 +1636,8 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     for (int i = 0; i < n; i++) if ((u64)frames[i] == pc) { from = i; from_pc = 1; break; }   /* (the faulting frame onwards) */
 #endif
     out("\n*** host exception (signal %d: %s%s) during %s", sig, sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error" :
-        sig == SIGILL ? "illegal instruction" : sig == SIGFPE ? "arithmetic" : sig == SIGTRAP ? "trap" : sig == SIGABRT ? "abort" : "?",
+        sig == SIGILL ? "illegal instruction" : sig == SIGFPE ? "arithmetic" : sig == SIGTRAP ? "trap" : sig == SIGABRT ? "abort" :
+        sig == SIGSYS ? "system call error" : "?",
         overflow ? ", stack overflow" : "", phase);
 #ifdef __APPLE__
     if (sig == SIGSEGV || sig == SIGBUS) {
@@ -1569,17 +1645,22 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
         else out(": %s host address %#llx (outside the guest's)", writing ? "writing" : "reading", addr);
     }
 #else
-    if (sig == SIGSEGV || sig == SIGBUS) out(": %s address %s", writing ? "writing" : "reading", rt_describe(addr, name, sizeof name));
+    if (sig == SIGSEGV || sig == SIGBUS) out(": %s address %s", writing ? "writing" : "reading", report_location(addr, name, sizeof name));
 #endif
 #ifdef __APPLE__   /* (a guest's null pointer is the guest space's base here) */
     u64 low = addr - RT_MEMBASE < ASPACE_BASE + ASPACE_SIZE ? H2G(addr) : addr;
 #else
     u64 low = addr;
 #endif
+#ifdef __PROSPERO__
+    out("\nhost pc %#llx (thread %d)\n", pc, (int)me);
+    if (rt_romfs_warning[0]) out("Game resource warning\n");
+#else
     crash_blame(frames + from, n - from, from_pc, (sig == SIGSEGV || sig == SIGBUS) && !writing && low < 0x1000);
     out("\n");
     if (rt_romfs_warning[0]) out("%s\n", rt_romfs_warning);   /* (hle_fs.c: wrong game data can be the cause) */
     out("host pc %#llx (thread %d %s):\n", pc, (int)me, rt_thread_description(me));
+#endif
     host_frame("  ", (void *)pc);
 #ifdef __PROSPERO__
     /* A call to a null function has no instruction to unwind. The x86 call
@@ -1590,13 +1671,15 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
         if (rt_checked_guest_buffer(&caller, (void *)sp, sizeof caller, 0, &read_fault) == 1 && caller) {
             u64 guest = guest_of_frame(caller, 0);
             out("  null call return address %#llx (player base %#llx)", caller, (u64)GetModuleHandleW(NULL));
-            if (guest) out(", %s", rt_describe(guest, name, sizeof name));
+            if (guest) out(", %s", report_location(guest, name, sizeof name));
             out("\n");
         }
     }
 #endif
     for (int i = from + 1; i < n && i < from + 24; i++) host_frame("  host frame ", frames[i]);
+#ifndef __PROSPERO__
     gfx_report_compiles(out_line);   /* (a fault in the shader compiler names the program) */
+#endif
     print_frames(frames + from, n - from, from_pc);
     report_close(report);
     fflush(stderr);
@@ -1613,6 +1696,10 @@ static void install_signals(void) {
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
+#ifdef __PROSPERO__
+    if (sigaction(SIGSYS, &sa, NULL)) ps5_note("SIGSYS reporting unavailable");
+    if (sigaction(SIGABRT, &sa, NULL)) ps5_note("SIGABRT reporting unavailable");
+#endif
 #ifdef __APPLE__   /* (arm64's traps - brk: __builtin_trap, the C++ library's checks - and abort: Metal's validation, a C++ terminate) */
     sigaction(SIGTRAP, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
@@ -1640,12 +1727,34 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+#ifdef __PROSPERO__
+    /* Free-form stop text may contain paths, network or plugin data. Keep
+     * structured numeric guest results, and group the other failure sites. */
+    if (strncmp(fmt, "the guest called svcBreak (reason ", 34) &&
+        strncmp(fmt, "the guest aborted on result ", 28)) {
+        const char *category = !strncmp(fmt, "indirect call", 13) ? "Invalid function entry" :
+                               !strncmp(fmt, "guest trap", 10) ? "Guest trap" :
+                               !strncmp(fmt, "cannot open", 11) ? "Resource open failed" :
+                               !strncmp(fmt, "cannot map", 10) ? "Module mapping failed" :
+                               !strncmp(fmt, "call to", 7) ? "Unresolved function" : "Runtime stopped";
+        snprintf(text, sizeof text, "%s", category);
+    }
+    ps5_note(text);
+#endif
     report_open("stopped", report, sizeof report);
     out("\n*** stopped during %s: %s\n", phase, text);
+#ifdef __PROSPERO__
+    out("Runtime thread %d\n", (int)GetCurrentThreadId());
+    if (rt_romfs_warning[0]) out("Game resource warning\n");
+#else
     if (rt_romfs_warning[0]) out("%s\n", rt_romfs_warning);
+#endif
     rt_backtrace();
     report_close(report);
     fflush(stderr);
+#ifdef __PROSPERO__
+    __atomic_store_n(&ps5_exiting_thread, (uint64_t)GetCurrentThreadId(), __ATOMIC_RELEASE);
+#endif
     ExitProcess(3);
 }
 
@@ -1813,7 +1922,16 @@ const char *rt_symbol_at(u64 addr, const char *prefix) {   /* (every export look
 /* Functions the loader wraps so that progress through start-up is visible. */
 static u64 real_startup, real_main;
 static void wrap_startup(Cpu *c) { phase = "nninitStartup"; printf("[boot] nninitStartup\n"); fflush(stdout); rt_call(c, real_startup); phase = "start-up after nninitStartup"; }
-static void wrap_main(Cpu *c) { phase = "nnMain"; printf("[boot] nnMain entered\n"); fflush(stdout); rt_call(c, real_main); printf("[boot] nnMain returned\n"); }
+static void wrap_main(Cpu *c) {
+    phase = "nnMain";
+    printf("[boot] nnMain entered\n");
+    fflush(stdout);
+#ifdef __PROSPERO__
+    ps5_note("Game main entered");
+#endif
+    rt_call(c, real_main);
+    printf("[boot] nnMain returned\n");
+}
 
 static u64 resolve(const char *name, int weak) {
     struct Sym *s = sym_slot(name);
@@ -2148,6 +2266,15 @@ static u64 load_nro(Cpu *c, const char *id, const char *name, u64 guest_image) {
     u32 relocs = bind_module(m);
     module_count++;
     ReleaseSRWLockExclusive(&lock);
+#ifdef __PROSPERO__
+    if (!strcmp(mod->name, "lua2cpp_item")) ps5_note("Item module linked, starting initialization");
+    else {
+        char event[128];
+        snprintf(event, sizeof event, "Module %u linked, %u functions, %u exports, %u relocations",
+                 m, mod->func_count, mod->export_count, relocs);
+        ps5_note(event);
+    }
+#endif
     printf("[ro] loaded %s at %#llx: %u functions, %u exports, %u symbol relocations\n",
            mod->name, mod->base, mod->func_count, mod->export_count, relocs);
     fflush(stdout);
@@ -2161,6 +2288,14 @@ static u64 load_nro(Cpu *c, const char *id, const char *name, u64 guest_image) {
     skyline_module_loaded(mod->name, mod->base);
     native_mods_module_loaded();   /* (hle_native_mods.c: hooks by name waiting for this module) */
     fighter_src_module_loaded(mod->name, mod->base);   /* (hle_fighter_src.c: its fighter library's C++ scripts) */
+#ifdef __PROSPERO__
+    if (!strcmp(mod->name, "lua2cpp_item")) ps5_note("Item module initialized");
+    else {
+        char event[64];
+        snprintf(event, sizeof event, "Module %u initialized", m);
+        ps5_note(event);
+    }
+#endif
     return mod->base;
 }
 
@@ -2374,10 +2509,20 @@ static void print_status(void) {
 #ifdef __PROSPERO__
     /* Walking the guest stacks holds the scheduler lock. A periodic report
      * must let the game keep feeding the movie decoder and reading the pad. */
-    fprintf(stderr, "\n[status] %.0f s into %s, GPU submissions %llu, command lists %llu, frames presented %llu\n",
-            (double)rt_now_ns() / 1e9, (const char *)phase, (unsigned long long)gpu_stat_batches,
-            (unsigned long long)gpu_stat_lists, (unsigned long long)present_frames());
-    ps5_frame_profile_report(present_frames());
+    uint64_t frames = present_frames(), now = rt_now_ns();
+    __atomic_store_n(&ps5_fault_log.seconds, now / 1000000000, __ATOMIC_RELAXED);
+    __atomic_store_n(&ps5_fault_log.frames, frames, __ATOMIC_RELAXED);
+    char status[256];
+    snprintf(status, sizeof status, "%.0f s into %s, GPU submissions %llu, command lists %llu, frames presented %llu",
+             (double)now / 1e9, (const char *)phase, (unsigned long long)gpu_stat_batches,
+             (unsigned long long)gpu_stat_lists, (unsigned long long)frames);
+    fprintf(stderr, "\n[status] %s\n", status);
+    ps5_frame_profile_report(frames);
+    extern int game_fight_on(void);
+    char sample[512], gpu[216];
+    ps5_vk_diagnostics(gpu, sizeof gpu);
+    snprintf(sample, sizeof sample, "%s, fight=%d, %s", status, game_fight_on(), gpu);
+    ps5_note(sample);
 #else
     fprintf(stderr, "\n[status] %.0f s into %s; GPU: %llu submissions, %llu command lists, %llu draws, %llu clears, %llu compute launches (%llu run, %llu GPU-resident buffers made, %llu given up); %llu frames presented\n",
             (double)rt_now_ns() / 1e9, phase, gpu_stat_batches, gpu_stat_lists, gpu_stat_draws, gfx_stat_clears, gpu_stat_dispatches,
@@ -2696,6 +2841,7 @@ int main(int argc, char **argv) {
     }
 #elif defined(__PROSPERO__)
     fprintf(stderr, "[boot] OpenSmash PS5 player\n");
+    ps5_note("Starting player");
 #else
     {   /* which build this is, for reports (and the time zone read now, not first in a crash report) */
         char exe[4096];
@@ -2714,10 +2860,20 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef SSBU_GAME_DLL
-    if (!game_open(0)) return 4;
+    if (!game_open(0)) {
+#ifdef __PROSPERO__
+        ps5_note("Player module failed to open. See the startup result above and player.log");
+#endif
+        return 4;
+    }
 #endif
     rt_build_commit_boot();   /* (the commit this build is, and the sources': SSBU_BUILD_COMMIT_CHECK) */
-    if (!game_version_ok()) return 4;
+    if (!game_version_ok()) {
+#ifdef __PROSPERO__
+        ps5_note("Player module version check failed");
+#endif
+        return 4;
+    }
     for (int i = options; i < argc; i++) {
         if (!strcmp(argv[i], "--trace")) rt_trace = 1;
         if (!strcmp(argv[i], "--status") && i + 1 < argc) status_every = atoi(argv[++i]);
@@ -2732,6 +2888,9 @@ int main(int argc, char **argv) {
     dump_helper_start();
 #else
     install_signals();
+#ifdef __PROSPERO__
+    ps5_note("Player initialized, starting game");
+#endif
 #ifndef __PROSPERO__
     setvbuf(stdout, NULL, _IOLBF, 0);
 #endif
@@ -2787,9 +2946,18 @@ int main(int argc, char **argv) {
         }
 #elif defined(__PROSPERO__)
     DWORD wait;
+    uint64_t next_report = rt_now_ns() + (uint64_t)status_every * 1000000000;
     do {
-        wait = WaitForSingleObject(t, status_every > 0 ? (DWORD)status_every * 1000 : INFINITE);
-        if (wait == WAIT_TIMEOUT) print_status();
+        wait = WaitForSingleObject(t, status_every > 0 ? 1000 : INFINITE);
+        if (wait == WAIT_TIMEOUT) {
+            /* Drain early failures on the waiting thread. No I/O in the frame loop. */
+            fflush(stderr);
+            fflush(stdout);
+            if (rt_now_ns() >= next_report) {
+                print_status();
+                next_report = rt_now_ns() + (uint64_t)status_every * 1000000000;
+            }
+        }
     } while (wait == WAIT_TIMEOUT);
     CloseHandle(t);
     if (wait != WAIT_OBJECT_0) { fprintf(stderr, "[boot] Waiting for the game thread failed\n"); return 1; }

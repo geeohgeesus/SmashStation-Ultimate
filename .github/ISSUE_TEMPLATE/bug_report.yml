@@ -6,12 +6,12 @@ body:
     attributes:
       value: |
         **This issue will be public.** Never attach game files, DLC, keys, saves, account files, a complete app folder or a memory dump.
-        If you still have the error on screen, copy the relevant log **before opening SSU again**. The next launch replaces it.
+        Save the relevant logs as soon as possible. SSU 1.0.6 keeps one previous run. On older releases, copy the logs before reopening SSU.
   - type: input
     id: version
     attributes:
       label: SSU release
-      placeholder: "1.0.5"
+      placeholder: "1.0.6"
     validations:
       required: true
   - type: input
@@ -58,6 +58,8 @@ body:
       label: Relevant log lines (optional)
       description: |
         Open /data/homebrew/PPSA96505/SSU Log/ and check launch.log for setup or builds. For gameplay, check player.log and player-stdout.log.
+        If the screen says “Player memory permission denied”, include the Player loader lines and result codes from launch.log.
+        In 1.0.6, check previous/ if SSU was reopened once. For crashes, include the matching run from faults.log and last-crash.txt or last-stopped.txt if present.
         If the app folder is read-only, check /data/SSU Log/. Version 1.0.4 and earlier used /data/opensmash/.
-        Paste only the lines around the error. Remove usernames, emails, network addresses, personal paths, session details and keys.
+        Paste only the lines around the error. Check DLC filenames and remove personal details, usernames, network addresses, session details and keys.
       render: text

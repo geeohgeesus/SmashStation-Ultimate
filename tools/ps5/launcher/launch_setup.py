@@ -32,12 +32,12 @@ def backup_paths(root):
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as error:
-        report("Backup path configuration: " + str(error))
+        report("Backup path configuration failed")
     try:
         selected = list(selected) + [os.path.join(root, name) for name in sorted(os.listdir(root))
                                      if name.lower().endswith((".7z", ".xci", ".nsp", ".nsz", ".zip"))]
     except OSError as error:
-        report("App folder enumeration: " + str(error))
+        report("App folder enumeration failed")
     return dict.fromkeys(selected)
 
 
@@ -48,7 +48,7 @@ def program_status(root):
                 header = main.read(0x100)
                 size = main.seek(0, 2)
         except OSError as error:
-            report("Main lookup: " + str(error))
+            report("Main lookup failed")
             continue
         if (len(header) != 0x100 or header[:4] != b"NSO0"
                 or header[0x40:0x60] != bytes.fromhex(MAIN_BUILD_ID).ljust(32, b"\0")
@@ -87,7 +87,7 @@ def inspect_inputs(root="/app0", check_prepared=True):
                         update = "An older update was found"
                 report(f"Read {ext} metadata from a {size}-byte file")
         except (OSError, ValueError, struct.error, ET.ParseError) as error:
-            report(f"Reading {ext} from {path}: {error}")
+            report(f"Reading {ext} metadata failed")
             if ext == ".xci" and base.startswith("Add"):
                 base = "Could not read game backup"
             if ext in (".nsp", ".nsz") and update.startswith("Add"):
@@ -112,11 +112,14 @@ def selected_update(selected):
 
 
 def _scan_optional_dlc(root, paths, keys, folder):
-    from addons import refresh_addons
+    from addons import DlcReadError, refresh_addons
     try:
         refresh_addons(root, paths, keys, folder)
+    except DlcReadError as error:
+        member = ": " + error.member if error.member else ""
+        report("DLC scan interrupted. Keeping the previous list. " + error.package + member)
     except (ValueError, OSError) as error:
-        report(f"DLC scan interrupted. Keeping the previous list. {error}")
+        report("DLC scan interrupted. Keeping the previous list.")
 
 
 @contextmanager
@@ -144,7 +147,7 @@ def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
             try:
                 apply_base_roster(os.environ.get("SSBU_DATA_ROOT", "/data/opensmash/build"), archive)
             except (ValueError, OSError, ImportError) as error:
-                report(f"Base roster setup: {error}")
+                report("Base roster setup failed")
         if compile_entry:
             translate_sdk(archive.read_module("sdk"), "sdk")
         base, _ = card_filesystem(card, keys)
@@ -195,6 +198,8 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
             if standalone.build(archive, root, selected, keys, native, folder):
                 import skyline_player
                 try:
+                    import service_mods
+                    service_mods.refresh_stage_layout(native)
                     skyline_player.prepare(archive, root, selected, keys, native, folder)
                 except (Exception, SystemExit) as error:
                     if os.environ.get("OPENSMASH_SESSION_MODE") != "local":
@@ -202,7 +207,7 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
                     os.environ.pop("SSU_SKYLINE_GENERATION", None)
                     os.environ["SSU_PLAYER_DIR"] = os.path.join(folder, "player")
                     os.environ["SSU_PLUGIN_RECOVERY"] = "1"
-                    report("Skyline startup failed. Using the verified local game without mods: %s" % error)
+                    report("Skyline startup failed. Using the verified local game without mods")
                     native.progress("Plugin build failed. Opening without mods. See launch.log")
                 return "Console build verified", "Ready to play"
             raise ValueError("The full player was not linked")
@@ -223,14 +228,23 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
 
 def console_player(base, update):
     import standalone
+    from build_storage import clear_interrupted_outputs
     # Only prepare online services after the linked player and mod set agree.
     os.environ["OPENSMASH_SESSION_MODE"] = "local"
     os.environ.pop("SSU_PLUGIN_RECOVERY", None)
     os.environ.pop("SSU_SKYLINE_GENERATION", None)
     os.environ["SSU_PLAYER_DIR"] = os.path.join(standalone.ROOT, "player")
     os.makedirs(os.environ["SSU_PLAYER_DIR"], exist_ok=True)
+    # A previous interrupted final save can otherwise block the tiny DLC
+    # index written before standalone.build gets a chance to run.
+    player = os.environ["SSU_PLAYER_DIR"]
+    clear_interrupted_outputs(player, (*standalone.OUTPUTS, "ssu-build.json"))
+    if not any(os.path.islink(p) for p in (player, os.path.join(player, "skyline"),
+                                           os.path.join(player, "skyline", "dump"))):
+        clear_interrupted_outputs(os.path.join(player, "skyline", "dump", "modules"),
+                                  (*standalone.OUTPUTS, "plugins-build.json"))
     result, action = build_from_backup(base, update, folder=standalone.ROOT, full=True)
-    report(result + " / " + action)
+    report("Console build verified" if result == "Console build verified" else "Console build incomplete")
     return result == "Console build verified", action
 
 

@@ -265,6 +265,7 @@ enum {
     /* (after the ranges above) */
     R_ASSIGN, R_ASSIGN_BACK, R_ASSIGN_WAIT, R_REMAP_RESET, R_STICKS_RESET, R_RUMBLE_RESET, R_CTRLS, R_CTRLS_BACK,
     R_UNLOCK_BASE, R_PS5_BROWSE, R_PS5_LIBRARY, R_PS5_ACCOUNT, R_PS5_MOD_TOOLS,
+    R_PS5_MOD_APPLY, R_PS5_MOD_DISCARD,
     R_ROOM_FIRST = 600    /* + the room's place on the page of rooms shown (ROOM_PAGE at most); the plain ids before R_REMAP_FIRST (100) stay under it */
 };
 _Static_assert(R_MOTION < R_REMAP_FIRST, "the plain row ids must stay under R_REMAP_FIRST");
@@ -747,8 +748,15 @@ static void mods_rows(int fresh)
     (void)fresh;
     Ps5ModList list;
     ps5_read_mods(&list);
-    Row *r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods", "Online players need matching mods. Check Lobby > Rooms for differences.");
-    snprintf(r->value, sizeof r->value, "%d installed, %d on, %d running now", list.installed, list.enabled, list.running);
+    Row *r;
+    if (list.pending) {
+        r = add(R_PS5_MOD_APPLY, K_ACTION, W_NOW, "Apply changes",
+                "Save all switches together. Leaving Mods also saves them. Switch a mod back to undo an edit.");
+        snprintf(r->value, sizeof r->value, "%d pending", list.pending);
+    } else {
+        r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods", "Online players need matching mods. Check Lobby > Rooms for differences.");
+        snprintf(r->value, sizeof r->value, "%d installed, %d on, %d running now", list.installed, list.enabled, list.running);
+    }
     r = add(R_PS5_BROWSE, K_ACTION, W_NOW, "Browse GameBanana",
             "Find mods, stages and plugins. New downloads start switched off.");
     add(R_PS5_MOD_TOOLS, K_ACTION, W_NOW, "Manage mod library",
@@ -759,10 +767,14 @@ static void mods_rows(int fresh)
         r = add(R_MOD_FIRST + i, K_CHOICE, list.mods[i].enabled == list.mods[i].running ? W_NOW : W_RESTART, "", NULL);
         snprintf(r->label, sizeof r->label, "%.44s", list.mods[i].title);
         snprintf(r->value, sizeof r->value, "%s", list.mods[i].enabled ? "On" : "Off");
-        if (list.mods[i].enabled != list.mods[i].running)
+        if (list.mods[i].pending)
+            snprintf(r->note, sizeof r->note, "Pending");
+        else if (list.mods[i].enabled != list.mods[i].running)
             snprintf(r->note, sizeof r->note, "%s", list.mods[i].running ? "Running" : "Next launch");
-        help_set(r, "%s\nSwitch several mods, then select Apply changes once. Reopen SSU to change online mods.", list.mods[i].title);
+        help_set(r, "Switch on or off here. Changes save together when you leave Mods. Reopen SSU to load the new selection.");
     }
+    if (list.pending)
+        add(R_PS5_MOD_DISCARD, K_ACTION, W_NOW, "Discard changes", "Restore the switches to their last saved values.");
     r = add(R_MOD_CODE, K_CHOICE, W_RESTART, MOD_SWITCH_CODE_TITLE,
             "Auto enables extra costume slots while mods run. Other players must match the active patch state. Reopen SSU to apply.");
     snprintf(r->value, sizeof r->value, "%s", list.patches < 0 ? "Auto" : list.patches ? "On" : "Off");
@@ -2466,6 +2478,12 @@ static void action(const Row *row)
     case R_PS5_BROWSE:
         ps5_service_open("browse", 0);
         break;
+    case R_PS5_MOD_APPLY:
+        ps5_service_open("apply_mods", 0);
+        break;
+    case R_PS5_MOD_DISCARD:
+        ps5_service_open("discard_mods", 0);
+        break;
     case R_PS5_LIBRARY:
         ps5_service_open("library", 0);
         break;
@@ -3470,6 +3488,7 @@ int menu_frame(int *overlay, int f3)
     int focused = gfx_window_focused();
     int toggle = (guide & 1) && !(guide_held & 1) && (focused || open_);
 #ifdef __PROSPERO__
+    int was_mod_tab = open_ && page == P_MODS;
     if (ps5_service_active()) {
         int buttons = ((nb & NB_UP) ? PS5_UP : 0) | ((nb & NB_DOWN) ? PS5_DOWN : 0)
                     | ((nb & NB_LEFT) ? PS5_LEFT : 0) | ((nb & NB_RIGHT) ? PS5_RIGHT : 0)
@@ -3728,6 +3747,13 @@ int menu_frame(int *overlay, int f3)
         osk_scripted = 0;
         InterlockedExchange(&osk_state, 0);
     }
+#ifdef __PROSPERO__
+    if (was_mod_tab && (!open_ || page != P_MODS) && !ps5_service_active()) {
+        Ps5ModList edits;
+        ps5_read_mods(&edits);
+        if (edits.pending) ps5_service_open("apply_mods", 0);
+    }
+#endif
     match_follow();
     if (open_)
     {
@@ -4522,37 +4548,6 @@ static void news_tab_draw(float w, float h, float s, float yoff)
 }
 
 #ifdef __PROSPERO__
-static void service_draw(const Ps5ServiceView *v, float w, float h, float s)
-{
-    float width = w * 0.84f, x = (w - width) / 2, y = h * 0.105f;
-    const unsigned white = OVL_RGBA(245, 246, 252, 255), muted = OVL_RGBA(185, 197, 219, 255);
-    ovl_rect(0, 0, w, h, OVL_RGBA(0, 0, 0, 155));
-    box(x, y, width, h - 2*y, s);
-    char text[512];
-    snprintf(text, sizeof text, "%.64s", v->title);
-    ovl_text(x + 44*s, y + 38*s, 40*s, white, text);
-    if (v->count > 1) {
-        snprintf(text, sizeof text, "%d / %d", v->index+1, v->count);
-        ovl_text(x + width - 175*s, y + 46*s, 28*s, muted, text);
-    }
-    int start = v->index / 8 * 8;
-    for (int i = start; i < v->count && i < start+8; ++i) {
-        float ry = y + (130 + 70*(i-start))*s;
-        if (i == v->index) {
-            ovl_rect(x + 30*s, ry, width - 60*s, 62*s, OVL_RGBA(141, 40, 46, 255));
-            ovl_rect(x + 30*s, ry, 6*s, 62*s, OVL_RGBA(244, 68, 75, 255));
-        }
-        snprintf(text, sizeof text, "%.88s%s", v->rows[i], strlen(v->rows[i]) > 88 ? "..." : "");
-        ovl_text(x + 52*s, ry + 14*s, 31*s, i == v->index ? white : muted, text);
-    }
-    float footer = v->count ? h - y - 120*s : y + 140*s;
-    ovl_rect(x + 40*s, footer, width - 80*s, 2*s, OVL_RGBA(75, 82, 106, 255));
-    ui_wrap(v->hint, 100, text, sizeof text);
-    ovl_text(x + 44*s, footer + 25*s, 27*s, muted, text);
-}
-#endif
-
-#ifdef __PROSPERO__
 static void settings_hit(int kind, int index, float x, float y, float w, float h, float mid)
 {
     static const int kinds[] = {HIT_PAGE, HIT_PREV, HIT_NEXT, HIT_ROW, HIT_RESTART, HIT_QUIT, HIT_YES, HIT_NO};
@@ -4620,7 +4615,7 @@ void menu_draw(float w, float h)
             ps5_mod_draw(&service, w, h);
             return;
         }
-        service_draw(&service, w, h, s);
+        ps5_settings_service(&service, w, h);
         return;
     }
 #endif

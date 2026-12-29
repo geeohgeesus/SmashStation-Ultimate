@@ -26,16 +26,36 @@ from stock_roster import STOCK_MODULES
 RELEASES = {
     "nro_hook": ("libnro_hook.nro", "ca7aec03aee49fea539dcb92569fea5bc5389f77377ba2a30e4d0b7ebd0255e6"),
     "one_slot_eff": ("libone_slot_eff.nro", "ee27ab9735b06b372ae4e6f8cd208bceb42ee488b02bdf3ff1b62b72fa9a0327"),
-    "smashline": ("libsmashline_plugin.nro", "d57a437000d13a85192b79941880b4e3b671d0e4a0291951d426f0f6773e6b92"),
+    "smashline": ("libsmashline_plugin.nro", "2ebbdba8eb7e10167a49e89c4a5a3b9a238a0b2db04c466e0e56927aca4c9068"),
     "the_csk_collection": ("libthe_csk_collection.nro", "7971c22ace50944e995f03487811005499d5f14ea69a170fcdf0dea6f78c4ec1"),
 }
 
 
-def _verified_modules(folder, native, plugins=()):
+SMASHLINE_200 = "d57a437000d13a85192b79941880b4e3b671d0e4a0291951d426f0f6773e6b92"
+
+
+def legacy_smashline(folder):
+    # A pre-update library must remain playable offline. A new download always
+    # uses RELEASES. Never silently treat an unknown file as the older build.
+    if "smashline" not in RELEASES:
+        return False
+    try:
+        return file_digest(os.path.join(folder, RELEASES["smashline"][0])) == SMASHLINE_200
+    except FileNotFoundError:
+        return False
+
+
+def dependency_hashes(legacy=False):
+    return {name: SMASHLINE_200 if legacy and name == "smashline" else digest
+            for name, (_, digest) in RELEASES.items()}
+
+
+def _verified_modules(folder, native, plugins=(), *, legacy=False):
     from mod_compat import check_guest, guest_digest, MAX_GUEST_MODS
     if len(plugins) > MAX_GUEST_MODS:
         raise ValueError("Too many guest plugins for one player")
-    for name, (filename, digest) in RELEASES.items():
+    for name, digest in dependency_hashes(legacy).items():
+        filename = RELEASES[name][0]
         with reader(os.path.join(folder, filename)) as stream:
             raw = stream.read(NRO_SLOT + 1)
         if len(raw) > NRO_SLOT or raw[16:20] != b"NRO0" or native.sha256(raw).hex() != digest:
@@ -59,7 +79,7 @@ def _verified_modules(folder, native, plugins=()):
 
 
 def verified_sources(folder, native, plugins=()):
-    return dict(_verified_modules(folder, native, plugins))
+    return dict(_verified_modules(folder, native, plugins, legacy=legacy_smashline(folder)))
 
 
 def _next_base(base, size):
@@ -160,13 +180,13 @@ def _moveset_copy(name, raw, label, taken):
     return raw[:start] + struct.pack("<I", len(data)) + data.ljust(size, b"\0") + raw[start+4+size:]
 
 
-def build_dependencies(folder, output, native, abi, plugins=(), *, owners=None):
+def build_dependencies(folder, output, native, abi, plugins=(), *, owners=None, legacy=False):
     sources = []
     objects, images = [], {}
     taken = set(STOCK_MODULES) | set(RELEASES)
     os.makedirs(output, exist_ok=True)
     base = NRO_BASE + len(STOCK_MODULES) * NRO_SLOT
-    for name, raw in _verified_modules(folder, native, plugins):
+    for name, raw in _verified_modules(folder, native, plugins, legacy=legacy):
         sources.append(name)
         if name not in RELEASES and owners:
             raw = _moveset_copy(name, raw, owners[name], taken)

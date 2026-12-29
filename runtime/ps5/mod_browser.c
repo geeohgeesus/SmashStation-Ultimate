@@ -9,6 +9,8 @@
 
 #include "overlay_style.h"
 
+#define WARNING_TEXT RGB(255,113,110)
+
 static void background(const Ps5ServiceView *v) {
     ovl_rect(0,0,left*2+1920*scale,1080*scale,OVL_RGBA(3,9,21,196));
     box(0,0,1920,1080,OVL_RGBA(12,22,46,222));
@@ -24,13 +26,14 @@ static void background(const Ps5ServiceView *v) {
     for(int j=0;j<6;++j) slash(315+j*23,0,13,136,76,OVL_RGBA(255,166,88,45));
     text(83,44,56,390,INK,1,"MOD BROWSER");
     text(79,39,56,390,WHITE,1,"MOD BROWSER");
-    const char *tab=v->kind==MOD_KEYBOARD ? "SEARCH" :
+    const char *tab=v->kind==MOD_WAIT && !strcmp(v->query,"selection") ? "APPLY MODS" :
+                    v->kind==MOD_KEYBOARD ? "SEARCH" :
                     v->kind==MOD_LIBRARY ? "INSTALLED" :
                     v->kind==MOD_FILES ? "MOD DETAILS" :
-                    v->kind==MOD_ABOUT ? "DESCRIPTION" :
+                    v->kind==MOD_ABOUT ? (!strcmp(v->query,"warnings")?"WARNINGS":"DESCRIPTION") :
                     v->kind==MOD_MANAGE ? "MANAGE MOD" :
-                    v->kind==MOD_CONFIRM ? "INSTALL MOD" : "GAMEBANANA";
-    text(596,57,39,314,YELLOW,1,tab);
+                    v->kind==MOD_CONFIRM ? (!strcmp(v->query,"delete") ? "MANAGE MOD" : "INSTALL MOD") : "GAMEBANANA";
+    text(596,57,39,314,v->kind==MOD_ABOUT && !strcmp(v->query,"warnings")?WARNING_TEXT:YELLOW,1,tab);
     if (v->query[0] && (v->kind==MOD_CATALOG || v->kind==MOD_LIBRARY)) {
         char result[96];
         snprintf(result,sizeof result," /  %s",v->query);
@@ -78,7 +81,15 @@ static void card(const Ps5ModCard *c, int i, int focus) {
 
 static void grid(const Ps5ServiceView *v) {
     int local=v->kind==MOD_LIBRARY;
-    for (int i=0;i<v->card_count;i++) card(&v->cards[i],i,i==v->index);
+    for (int i=0;i<v->card_count;i++) {
+        card(&v->cards[i],i,i==v->index);
+        if (v->rows[PS5_WARNING_ROW(i)][0]) {
+            float x=105+(i%4)*440, y=201+(i/4)*352;
+            box(x,y,142,39,INK);
+            box(x,y,6,39,RED);
+            text(x+15,y+6,23,121,WARNING_TEXT,1,"WARNING");
+        }
+    }
     if (v->card_count) {
         const Ps5ModCard *sel=&v->cards[v->index];
         char by[340];
@@ -124,7 +135,9 @@ static void keyboard(const Ps5ServiceView *v) {
 
 static void files(const Ps5ServiceView *v) {
     const Ps5ModCard *c=v->cards;
+    const char *warning=ps5_mod_warning(v,v->index);
     int pick=v->kind==MOD_FILES;
+    int requirements=pick && !strcmp(v->query,"requirements");
     int preview=pick && v->hint[0];
     if (preview) {
         box(100,180,778,442,INK);
@@ -142,22 +155,52 @@ static void files(const Ps5ServiceView *v) {
         snprintf(by,sizeof by,"by %s",c->author);
         text(100,preview?729:841,28,867,BLUE,0,by);
     }
-    text(1044,205,40,775,YELLOW,1,pick?"SELECT A FILE":v->kind==MOD_MANAGE?"INSTALLED FILE":
+    text(1044,205,40,775,YELLOW,1,requirements?"FILES & REQUIREMENTS":pick?"SELECT A FILE":v->kind==MOD_MANAGE?"INSTALLED FILE":
+        !strcmp(v->query,"delete")?"DELETE MOD?":
         !strcmp(v->query,"resume")?"DOWNLOAD PAUSED":
+        !strcmp(v->query,"support")?"SHARED SUPPORT FILE":
+        !strcmp(v->query,"update")?"REVIEW UPDATE":
         !strcmp(v->query,"costume")?"COSTUME ONLY":!strcmp(v->query,"compatible")?"GAMEPLAY MOD":"CONFIRM DOWNLOAD");
     if (!pick) wrap(1045,304,29,765,WHITE,3,v->hint);
     for (int j=0; j<v->count; j++) {
         float y=(pick?298:467)+j*98;
         if (v->index==j) slash(1022,y-5,795,92,16,RED);
         slash(1027,y,785,82,16,v->index==j?YELLOW:PAPER);
-        wrap(1060,y+(measure(v->rows[j],26,0)>721?8:24),26,721,INK,2,v->rows[j]);
+        if (requirements && j<5) {
+            const char *action=v->downloads[j].action;
+            int built_in=!strcmp(action,"Built in");
+            int ready=!strcmp(action,"Installed") || !strcmp(action,"Enabled") || built_in;
+            float width=built_in?306:183;
+            text(1060,y+7,20,693-width,RGB(49,66,94),1,v->downloads[j].label);
+            text(1060,y+34,28,693-width,INK,0,v->rows[j]);
+            slash(1778-width,y+12,width,58,12,ready?RGB(9,98,82):INK);
+            centered(1778-width*.5f,y+25,23,width-19,WHITE,1,built_in?"Already built in SSU":action);
+        } else {
+            wrap(1060,y+(measure(v->rows[j],26,0)>721?8:24),26,721,INK,2,v->rows[j]);
+        }
+        if (pick && ps5_mod_warning(v,j)[0]) {
+            box(1036,y+13,16,56,RGB(165,17,24));
+            centered(1044,y+22,29,15,WHITE,1,"!");
+        }
     }
-    if (pick && v->count) wrap(1042,815,25,773,WHITE,3,v->rows[v->index]);
-    if (!pick) wrap(1042,755,28,758,WHITE,3,v->kind==MOD_MANAGE ?
+    const char *action = requirements && v->index >= 0 && v->index < v->count && v->index < 5 ? v->downloads[v->index].action : "";
+    int included = !strcmp(action, "Built in"), external = !strcmp(action, "External");
+    if (*warning) {
+        box(1028,792,796,146,INK);
+        box(1028,792,9,146,RED);
+        text(1054,800,26,730,WARNING_TEXT,1,"WARNING");
+        wrap(1054,837,25,754,WARNING_TEXT,3,warning);
+        hint(895,'T',"Warnings");
+    } else if (pick && v->count) wrap(1042,815,25,773,WHITE,3,
+        included ? "Already built in SSU. No separate download needed." :
+        external ? "See the author's instructions for this requirement." : v->rows[v->index]);
+    if (!pick && !*warning) wrap(1042,755,28,758,WHITE,3,v->kind==MOD_MANAGE ?
         "Changes apply after you close and reopen the game." :
+        !strcmp(v->query,"delete") ? "Saved games and original FTP files are kept." :
         !strcmp(v->query,"resume") ? "Leaving this download discards the partial file." :
+        !strcmp(v->query,"support") ? "SSU loads verified support files with compatible plugins." :
         "Enable mods in Installed. Online players need matching mods.");
-    hint(114,'O',"Select");
+    hint(114,'O',included || external ? "Details" : "Select");
     hint(1472,'X',"Back");
 }
 
@@ -213,15 +256,17 @@ void ps5_mod_draw(const Ps5ServiceView *v, float w, float h) {
     case MOD_LIBRARY: case MOD_CATALOG: grid(v); break;
     case MOD_KEYBOARD: keyboard(v); break;
     case MOD_FILES: case MOD_MANAGE: case MOD_CONFIRM: files(v); break;
-    case MOD_ABOUT:
+    case MOD_ABOUT: {
+        int warnings=!strcmp(v->query,"warnings");
         box(91,190,1738,708,INK);
-        box(91,190,10,708,YELLOW);
+        box(91,190,10,708,warnings?RED:YELLOW);
         text(149,232,42,1614,YELLOW,1,v->cards[0].name);
         text(149,292,27,1614,BLUE,0,v->cards[0].author);
         for (int i=0;i<v->count && i<4;++i)
-            wrap(149,356+i*131,29,1614,PAPER,3,v->rows[i]);
-        hint(114,'X',"Back to files");
+            wrap(149,356+i*131,29,1614,warnings?WARNING_TEXT:PAPER,3,v->rows[i]);
+        hint(114,'X',warnings?"Back":"Back to files");
         break;
+    }
     case MOD_WAIT: {
         waiting(v,(unsigned)(GetTickCount64()%1200));
         int state=ps5_mod_download_cancel_state();

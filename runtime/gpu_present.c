@@ -13,6 +13,7 @@
 #ifdef __PROSPERO__
 #include <windows.h>
 #include "ps5/services.h"
+#include "ps5/romfs.h"
 void watchdog_pause(int);
 int gfx_present_again(void);
 int net_room_members(u32 *, int);
@@ -41,6 +42,7 @@ void present_frame(const u8 *graphic_buffer, u32 size) {
     if (first_mapped) {
         first_mapped = 0;
         fprintf(stderr, "[present] sending first mapped game buffer (%ux%u) to the renderer\n", w[26], w[27]);
+        ps5_note("First game display buffer submitted to renderer");
     }
 #endif
     gfx_present(gpu_maps[handle].addr + offset, w[26], w[27]);

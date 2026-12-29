@@ -4,6 +4,7 @@ import os
 import struct
 
 from launch_io import file_digest, reader, report
+from build_storage import clear_interrupted_outputs, reclaim_parts, save_image
 from startup_build import write_atomic
 from stock_roster import STOCK_MODULES, link_inputs
 
@@ -56,12 +57,14 @@ def build(archive, root, selected, keys, native, folder=ROOT):
 
     player = os.path.join(folder, "player")
     os.makedirs(player, exist_ok=True)
+    clear_interrupted_outputs(player, (*OUTPUTS, "ssu-build.json"))
     bridge = os.path.join(root, "ssu-interface.o")
     native.progress("Checking your local game build")
     hashes = {name: native.sha256(archive.read_module(name)).hex() for name in MODULES}
     identity = {"compiler": COMPILER_ABI, "fighter": FIGHTER_ABI, "console": CONSOLE_ABI,
                 "program": hashes, "interface": file_digest(bridge)}
     if cached_player(player, identity):
+        reclaim_parts(folder, CONSOLE_ABI)
         report("SSU console build and local player images verified")
         return True
     # Keep an interrupted compile resumable. The receipt is the final commit.
@@ -75,12 +78,13 @@ def build(archive, root, selected, keys, native, folder=ROOT):
         image, _ = recomp.relocated_image(module, BASES[name])
         output = name + ".reloc.bin"
         images[output] = native.sha256(image).hex()
-        write_atomic(os.path.join(player, output), image)
+        save_image(os.path.join(player, output), image, images[output])
         del image, module, raw
     native.progress("Compiling the full game and SDK")
     program = build_full_program(archive, folder, native, CONSOLE_ABI, native.progress)
     if set(program) != set(MODULES):
         raise ValueError("Incomplete full-game module set")
+    reclaim_parts(folder, CONSOLE_ABI)
     native.progress("Compiling all fighter modules")
     count = build_stock(selected_modules(root), selected, keys, archive, folder, native, FIGHTER_ABI)
     if count != len(STOCK_MODULES):
@@ -102,7 +106,7 @@ def build(archive, root, selected, keys, native, folder=ROOT):
         raise ValueError("Player link failed its game interface check")
     native.progress("Saving the local game build")
     images["game.so"] = native.sha256(linked).hex()
-    write_atomic(os.path.join(player, "game.so"), linked)
+    save_image(os.path.join(player, "game.so"), linked, images["game.so"], stock=folder)
     del linked
     for name in OUTPUTS:
         if file_digest(os.path.join(player, name)) != images[name]:

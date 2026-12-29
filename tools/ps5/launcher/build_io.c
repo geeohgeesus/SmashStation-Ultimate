@@ -83,7 +83,7 @@ static PyObject *link_objects(PyObject *objects, int fighter_library) {
     lld_mem_output(output);
     char *messages = NULL;
     int rc = lld_link(args, argc, &messages);
-    if (messages && *messages) opensmash_log("LLD: %.1200s", messages);
+    if (messages && *messages) opensmash_log("Linker emitted a diagnostic");
     free(messages);
     size_t size = 0;
     void *obj = rc == 0 ? lld_take_output(output, &size) : NULL;

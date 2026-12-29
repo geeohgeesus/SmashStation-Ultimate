@@ -61,7 +61,8 @@ class NativeCardSeeks(unittest.TestCase):
             dlc = root / "dlc"
             dlc.mkdir()
             output = root / "player"
-            for index in (1, 2):
+            indices = range(1, 221)
+            for index in indices:
                 entry = source / ("Pack " + str(index)) / "追加 – sample.NSP"
                 entry.parent.mkdir(parents=True)
                 entry.write_bytes(fixtures.LauncherTests.addon_package(TITLE, index))
@@ -72,7 +73,7 @@ class NativeCardSeeks(unittest.TestCase):
             archive = archive.rename(dlc / os.fsdecode(b"pack-\xff.7Z"))
             with patch.object(addons, "native", backend):
                 records = addons.refresh_addons(folder, [], {}, str(output))
-            self.assertEqual(sorted(records), [1, 2])
+            self.assertEqual(sorted(records), list(indices))
             self.assertEqual(list(dlc.iterdir()), [archive])
             self.assertTrue((output / "aoc.cfg").is_file())
             # The mod installer still uses the original three-argument API.

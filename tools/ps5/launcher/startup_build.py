@@ -81,10 +81,25 @@ def write_atomic(path, data):
         native.write_atomic(path, data)
         return
     part = path + ".partial"
-    with open(part, "wb") as stream:
-        if stream.write(data) != len(data):
-            raise OSError("Incomplete build output")
-    os.replace(part, path)
+    stream = open(part, "wb")
+    try:
+        with stream:
+            if stream.write(data) != len(data):
+                raise OSError("Incomplete build output")
+            # Match the console writer. Only sync completed outputs and
+            # receipts, not every reusable compiler unit.
+            name = os.path.basename(path)
+            if (name.startswith(("main.", "subsdk0.", "sdk."))
+                    or name in ("game.so", "ssu-build.json", "plugins-build.json")):
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.replace(part, path)
+    except BaseException:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        raise
 
 
 def cached_unit(folder, name, raw_hash, compiler, abi):

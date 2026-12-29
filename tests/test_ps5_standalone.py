@@ -1,4 +1,5 @@
 """The standalone cache must be reproducible without a previous player or game files."""
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -43,7 +44,7 @@ class TestStandalone(unittest.TestCase):
             link_player=lambda objects: self.links.append(len(objects)) or synthetic(True))
         self.archive = SimpleNamespace(read_module=lambda n: n.encode())
 
-    def run_build(self, missing=None):
+    def run_build(self, missing=None, family=("c", "f", "s")):
         def full(archive, folder, compiler, abi, progress):
             result = {}
             for n in target.MODULES:
@@ -71,7 +72,7 @@ class TestStandalone(unittest.TestCase):
         def module(name, **kwargs):
             return SimpleNamespace(verified=True, build_id=BUILD_IDS[name])
 
-        ids = SimpleNamespace(COMPILER_ABI="c", FIGHTER_ABI="f", CONSOLE_ABI="s")
+        ids = SimpleNamespace(COMPILER_ABI=family[0], FIGHTER_ABI=family[1], CONSOLE_ABI=family[2])
         with patch.dict(sys.modules, {"build_identity": ids}), patch("nso.Module", module), \
                 patch("recomp.relocated_image", return_value=(b"image", 0)), \
                 patch("full_program.build_full_program", full), patch("fighter_build.build_stock", roster):
@@ -88,11 +89,138 @@ class TestStandalone(unittest.TestCase):
         self.assertEqual(self.links, [103, 103])
         self.assertEqual((self.work/"player/sdk.reloc.bin").read_bytes(), b"image")
 
+    def test_logging_update_reuses_whole_player_and_stock_roster(self):
+        from cache_compat import PUBLIC_105, FILTERED_TEST, STORAGE_TEST, OVERLAY_TEST, CACHE_106
+        for family in (PUBLIC_105, FILTERED_TEST, STORAGE_TEST, OVERLAY_TEST):
+            self.work = self.app / family[2]
+            self.links.clear()
+            with self.subTest(compiler=family[0]):
+                self.assertTrue(self.run_build(family=family))
+                self.assertTrue(self.run_build(family=CACHE_106))
+                self.assertEqual(self.links, [103])
+                files = stock.link_inputs(str(self.work), CACHE_106[1])
+                self.assertEqual(len(files), 99)
+                Path(files[-1]).write_bytes(b"broken")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    stock.link_inputs(str(self.work), CACHE_106[1])
+                (self.work/"player/sdk.reloc.bin").write_bytes(b"broken")
+                self.assertTrue(self.run_build(family=CACHE_106))
+                self.assertEqual(self.links, [103, 103])
+
+    def test_log_only_upgrade_rechecks_the_plugin_configuration_and_files(self):
+        from cache_compat import PUBLIC_105, FILTERED_TEST, STORAGE_TEST, OVERLAY_TEST, CACHE_106
+        from skyline_player import _complete
+        path = self.app / "game.so"
+        for family in (PUBLIC_105, FILTERED_TEST, STORAGE_TEST, OVERLAY_TEST):
+            path.write_bytes(synthetic(True))
+            prior = dict(abi=family[3], stock="stock", modules=["example"], inputs=["mod"], hooks="hooks")
+            rec = dict(identity=prior, files={path.name: target.file_digest(str(path))})
+            (self.app/"plugins-build.json").write_text(json.dumps(rec))
+            current = dict(prior, abi=CACHE_106[3])
+            self.assertTrue(_complete(str(self.app), current, [path.name]))
+            for field, value in (("stock", "bad"), ("modules", []), ("inputs", ["other"]), ("hooks", "different"),
+                                 ("abi", CACHE_106[2])):
+                self.assertFalse(_complete(str(self.app), dict(current, **{field: value}), [path.name]))
+            path.write_bytes(b"changed")
+            self.assertFalse(_complete(str(self.app), current, [path.name]))
+
     def test_no_link_or_receipt_for_missing_fighter(self):
         with self.assertRaisesRegex(ValueError, "Incomplete roster"):
             self.run_build(stock.STOCK_MODULES[4])
         self.assertEqual([], self.links)
         self.assertFalse((self.work/"player/ssu-build.json").exists())
+
+    def test_full_disk_remnant_reuses_all_images_and_only_replaces_changes(self):
+        import build_storage
+        from cache_compat import PUBLIC_105, CACHE_106
+        self.run_build(family=PUBLIC_105)
+        player = self.work / "player"
+        (player/"game.so.partial").write_bytes(b"abandoned")
+        (player/"other.partial").write_bytes(b"untouched")
+        with patch.object(build_storage, "write_atomic", wraps=build_storage.write_atomic) as writes:
+            self.assertTrue(self.run_build(family=CACHE_106))
+            self.assertFalse((player/"game.so.partial").exists())
+            self.assertEqual((player/"other.partial").read_bytes(), b"untouched")
+            writes.assert_not_called()
+            self.assertEqual(self.links, [103])
+            (player/"main.reloc.bin").write_bytes(b"imagd")
+            self.assertTrue(self.run_build(family=CACHE_106))
+            self.assertEqual([Path(c.args[0]).name for c in writes.call_args_list], ["main.reloc.bin"])
+            self.assertEqual((player/"main.reloc.bin").read_bytes(), b"image")
+
+    def test_prune_only_verified_intermediates_and_keep_variant_units(self):
+        from build_storage import reclaim_parts
+        root = self.work / "full" / "main"
+        root.mkdir(parents=True)
+        for name in ("part-0000.o", "part-0001.o", "part-0000.json", "part-0001.json",
+                     "main.o", "unit-0000.o", "unit-0000.json", "table.o", "part-9202.o"):
+            (root/name).write_bytes(b"test")
+        record = dict(abi="test", module="main", format=1, link_inputs=3, object="incorrect")
+        (root/"main.json").write_text(json.dumps(record))
+        reclaim_parts(str(self.work), "test")
+        self.assertTrue((root/"part-0000.o").exists())
+        record["object"] = target.file_digest(str(root/"main.o"))
+        (root/"main.json").write_text(json.dumps(record))
+        reclaim_parts(str(self.work), "different")
+        self.assertTrue((root/"part-0000.o").exists())
+        (root/"part-0000.o").unlink()  # previous interrupted cleanup
+        reclaim_parts(str(self.work), "test")
+        reclaim_parts(str(self.work), "test")
+        self.assertEqual({p.name for p in root.iterdir()},
+                         {"main.o", "main.json", "unit-0000.o", "unit-0000.json", "table.o", "part-9202.o"})
+
+    def test_never_retry_forever_or_overwrite_receipt_when_disk_full(self):
+        import build_storage
+        self.assertTrue(self.run_build())
+        player = self.work/"player"
+        old = {p.name:p.read_bytes() for p in player.iterdir()}
+        new = synthetic(True) + b"changed"
+        self.native.link_player = lambda _: new
+        for code, freed, expected in ((errno.ENOSPC, 0, 1), (errno.ENOSPC, 1024, 2), (errno.EIO, 1024, 1)):
+            with patch.object(build_storage, "write_atomic", side_effect=OSError(code, "simulated")) as write, \
+                    patch.object(build_storage, "reclaim_fighter_units", return_value=freed) as cleanup:
+                with self.assertRaises(OSError) as err:
+                    self.run_build(family=("changed", "f", "s"))
+                self.assertEqual(err.exception.errno, code)
+                self.assertEqual(write.call_count, expected)
+                self.assertEqual(cleanup.call_count, int(code == errno.ENOSPC))
+                self.assertEqual({p.name:p.read_bytes() for p in player.iterdir()}, old)
+
+    def test_disk_retry_checks_entire_roster_and_retains_all_assembled_objects(self):
+        from build_storage import reclaim_fighter_units, save_image
+        import build_storage
+        self.run_build()
+        root = self.work/"fighters"/stock.STOCK_MODULES[0]
+        obj = root / (stock.STOCK_MODULES[0] + ".o")
+        rec = obj.with_suffix(".json")
+        rec.write_text(json.dumps(dict(abi="f", object=target.file_digest(str(obj)), factory_offsets={},
+                                       entry_offsets_sha256="test")))
+        scratch = root/"unit-0001.o"
+        scratch.write_bytes(b"transient")
+        (root/"notes.o").write_bytes(b"keep")
+        last = self.work/stock.object_name(stock.STOCK_MODULES[-1])
+        native_write = build_storage.write_atomic
+        calls = []
+        def once(path, data):
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError(errno.ENOSPC, "simulated")
+            native_write(path, data)
+        with patch.dict(sys.modules, {"build_identity":SimpleNamespace(FIGHTER_ABI="f")}):
+            last.write_bytes(b"corrupt")
+            self.assertFalse(reclaim_fighter_units(str(self.work)))
+            self.assertTrue(scratch.exists())
+            last.write_bytes(synthetic())
+            game = str(self.work/"player/game.so")
+            data = synthetic(True)[:-1] + b"!"
+            with patch.object(build_storage, "write_atomic", side_effect=once):
+                save_image(game, data, hashlib.sha256(data).hexdigest(), stock=str(self.work))
+            self.assertEqual(calls, [game, game])
+            self.assertEqual(Path(game).read_bytes(), data)
+            self.assertFalse(scratch.exists())
+            self.assertEqual(len(stock.link_inputs(str(self.work), "f")), 99)
+            self.assertTrue(rec.exists())
+            self.assertTrue((root/"notes.o").exists())
 
     def test_corrupt_or_incomplete_link_never_published(self):
         for data in (synthetic(), synthetic(True)[:-12], synthetic(True)[:185], b""):
