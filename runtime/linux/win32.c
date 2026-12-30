@@ -877,9 +877,36 @@ LPVOID ConvertThreadToFiberEx(LPVOID param, DWORD flags) {
 }
 LPVOID ConvertThreadToFiber(LPVOID param) { return ConvertThreadToFiberEx(param, 0); }
 
+#ifdef __PROSPERO__
+/* Freed fiber stacks kept for the next fiber of the same size. hle_fiber.c gives each fresh guest fiber a new host
+ * fiber (2 MiB of stack) and deletes the one it replaces, many times a frame in a fight; reserving, committing and
+ * releasing each time cost the game thread ~5-8% of its time (the platform's release scans its whole table of units:
+ * ROLLBACK-PLAN.md, profiles 1 and 2). A reused stack keeps its guard below it; nothing reads a fresh fiber's stack
+ * before writing it. At most FIBER_POOL stacks wait (2 MiB each). */
+enum { FIBER_POOL = 8 };
+static pthread_mutex_t fiber_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *stack; size_t bytes; } fiber_pool[FIBER_POOL];
+static int fiber_pooled;
+static void *pooled_fiber_stack(size_t bytes) {
+    void *p = NULL;
+    pthread_mutex_lock(&fiber_pool_lock);
+    for (int i = 0; i < fiber_pooled; i++)
+        if (fiber_pool[i].bytes == bytes) { p = fiber_pool[i].stack; fiber_pool[i] = fiber_pool[--fiber_pooled]; break; }
+    pthread_mutex_unlock(&fiber_pool_lock);
+    return p;
+}
+#endif
+
 static void free_fiber_stack(void *stack, size_t bytes) {
 #ifdef __PROSPERO__
-    ps5_vrange_release(stack, bytes);
+    pthread_mutex_lock(&fiber_pool_lock);
+    if (fiber_pooled < FIBER_POOL) {
+        fiber_pool[fiber_pooled].stack = stack;
+        fiber_pool[fiber_pooled++].bytes = bytes;
+        stack = NULL;
+    }
+    pthread_mutex_unlock(&fiber_pool_lock);
+    if (stack) ps5_vrange_release(stack, bytes);
 #else
     munmap(stack, bytes);
 #endif
@@ -892,7 +919,8 @@ LPVOID CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_R
     if (size > SIZE_MAX - 0x1ffff) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     size = (size + 0xFFFF) & ~(size_t)0xFFFF;
 #ifdef __PROSPERO__
-    u8 *stack = ps5_stack_range(size);
+    u8 *stack = pooled_fiber_stack(size + 0x10000);
+    if (!stack) stack = ps5_stack_range(size);
     if (!stack) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
 #else
     u8 *stack = mmap(NULL, size + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
