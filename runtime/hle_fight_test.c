@@ -28,6 +28,13 @@
 #ifdef __PROSPERO__
 #include "ps5/frame_profile.h"
 #include "ps5/roster.h"
+#include "ps5/prompt_controls.h"
+static int ps5_fighter_scene;
+int ps5_gameplay_input(void) {
+    return __atomic_load_n(&ps5_fighter_scene, __ATOMIC_ACQUIRE);
+}
+void ps5_account_refresh(const u64 args[8], int active);
+static int ps5_display_clock;
 #endif
 
 #define FD(s) "_ZN3app8lua_bind" s "EPNS_26BattleObjectModuleAccessorE"
@@ -101,15 +108,19 @@ static void fight_flag_hook(Cpu *c, const u64 args[8], void *unused) {
     ps5_frame_profile_sample(PS5_GAME_THREAD, 0);
 #endif
     LONG on = ready_go(), was = InterlockedExchange(&fight_flag, on);
+#ifdef __PROSPERO__
+    ps5_account_refresh(args, ps5_display_clock && on && was && !rb_ra_predicting());
+#endif
     /* (only a ready-go that stays cleared ends the fight: one cleared on a predicted frame, or by a "GAME!" a rollback
      * undoes, is set again at the next frame end and takes the end back) */
     if (rb_ra_predicting()) return;
 #ifdef __PROSPERO__
     ps5_update_roster();
-    if (on && ps5_frame_profile_enabled()) {
-        u64 missed = 0;
-        if (!args[2] || kernel_read64(args[2], &missed)) ps5_frame_profile_refresh(missed);
-    }
+    if (on != was) ps5_match_change(on != 0);
+    u64 missed = 0;
+    if (on && ps5_frame_profile_enabled() && (!args[2] || kernel_read64(args[2], &missed)))
+        ps5_frame_profile_refresh(missed);
+    ps5_match_sample(on != 0, missed);
 #endif
     if (was && !on) InterlockedExchange(&fight_ended, 1);
     else if (!was && on) InterlockedExchange(&fight_ended, 0);
@@ -118,7 +129,14 @@ static int ready_go(void) {
     static u64 inst;
     u64 mgr, impl, word;
     if (!inst) inst = rt_symbol(FIGHTER_MANAGER);
-    return inst && kernel_read64(inst, &mgr) && mgr && kernel_read64(mgr, &impl) && impl &&
+    int known = inst && kernel_read64(inst, &mgr);
+#ifdef __PROSPERO__
+    /* The manager exists before GO, through pauses and after GAME. Never infer
+     * "menu" from a missing frame or a failed read. Ignore speculative frames. */
+    if (known && !rb_ra_predicting())
+        __atomic_store_n(&ps5_fighter_scene, mgr != 0, __ATOMIC_RELEASE);
+#endif
+    return known && mgr && kernel_read64(mgr, &impl) && impl &&
            kernel_read64(impl + 0xd0, &word) && (word >> 16 & 0xff);
 }
 
@@ -558,6 +576,10 @@ void test_fight_start(void) {
         frame_hook_add(FRAME_HOOK_LINE, FRAME_ORDER_FIGHT_TEST, frame_line_hook, NULL, NULL);
     }
     if (det) frame_hook_add(FRAME_HOOK_END, FRAME_ORDER_FIGHT_TEST, NULL, frame_end_hook, NULL);
+#ifdef __PROSPERO__
+    const char *ahead = getenv("SSBU_RUNAHEAD");
+    ps5_display_clock = !det && !hash_on && (!ahead || atoi(ahead) <= 0);
+#endif
     frame_hook_add(FRAME_HOOK_END, FRAME_ORDER_FIGHT_TEST, NULL, fight_flag_hook, NULL);   /* (game_fight_on, always) */
     frame_hook_add(FRAME_HOOK_RECORD, FRAME_ORDER_FIGHT_TEST + 50, NULL, shaders_record, NULL);   /* (the match's pipelines, always) */
     frame_hook_add(FRAME_HOOK_END, FRAME_ORDER_FIGHT_TEST + 50, NULL, shaders_end, NULL);

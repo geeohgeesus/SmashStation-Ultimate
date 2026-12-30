@@ -23,6 +23,7 @@ from startup_build import cached_unit, object_symbols, write_atomic
 from game_version import UPDATE_TITLE_VERSION
 from patch_metadata import patch_versions
 from test_ps5_revisions import BUILD_TARGET, nso, package
+from test_ps5_update_detection import xml_update
 
 
 class LauncherTests(unittest.TestCase):
@@ -49,7 +50,7 @@ class LauncherTests(unittest.TestCase):
             app.mkdir()
             (app / "eboot.bin").touch()
             (app / "Game backup.xci").write_bytes(bytes(256) + b"HEAD")
-            (app / "Update 13.0.5.nsp").write_bytes(package(UPDATE_TITLE_VERSION))
+            (app / "Update 13.0.5.nsp").write_bytes(xml_update())
             (app / "DLC 01.nsp").write_bytes(package(0, kind="AddOnContent"))
             (app / "DLC 02.NSP").write_bytes(package(0, kind="AddOnContent"))
             root = str(app)
@@ -706,7 +707,7 @@ class LauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "a.nsp").write_bytes(b"PFS0")
-            (root / "b.nsp").write_bytes(package(UPDATE_TITLE_VERSION))
+            (root / "b.nsp").write_bytes(xml_update())
             (root / "c.nsp").write_bytes(b"PFS0")
             self.assertEqual(launch_setup.inspect_inputs(temp)[1], "Version 13.0.5 verified")
 
@@ -714,7 +715,7 @@ class LauncherTests(unittest.TestCase):
         # Strict UTF-8 logging used to fail at offsets 41-43 on this input.
         bad = "/app0/" + "D" * 17 + "\udce2\udc80\udc93.nsp"
         files = {"/app0/base.xci": bytes(256) + b"HEAD",
-                 "/app0/update.nsp": package(UPDATE_TITLE_VERSION),
+                 "/app0/update.nsp": xml_update(),
                  "/app0/remaining.nsp": b"last"}
         lines = []
 
@@ -731,8 +732,9 @@ class LauncherTests(unittest.TestCase):
         with patch.object(launch_io, "native", backend), patch.object(launch_setup, "backup_paths", return_value=paths):
             self.assertEqual(launch_setup.inspect_inputs("/app0", False)[:2],
                              ("Game card image located", "Version 13.0.5 verified"))
-        self.assertEqual(lines[-2], "Reading .nsp metadata failed")
-        self.assertEqual(lines[-1], "Read .nsp metadata from a 4-byte file")
+        self.assertIn("Reading .nsp metadata failed", lines)
+        self.assertIn("Update check: verified xml", lines)
+        self.assertNotIn("Read .nsp metadata from a 4-byte file", lines)
 
     def test_console_report_keeps_public_dlc_labels_but_no_directories_or_raw_text(self):
         messages = []
@@ -762,8 +764,14 @@ class LauncherTests(unittest.TestCase):
                      "Enabled #2: GameBanana 12345-67890, 1 folders, 0 plugins",
                      "Enabled #3: FTP, 2 folders, 0 plugins",
                      "Mod #3 skipped resources=12 audio=4",
+                     "Mod apply phase folders: 583202 ms",
+                     "Mod buffered writes: 1204813824 bytes in 7252 ms",
+                     "Mod audio streams added: 10",
                      "Applied 3 mod changes together in 0.03 s"):
             self.assertEqual(launch_io.diagnostic(line), line)
+        for line in ("Mod apply phase local-name: 123 ms", "Mod audio streams added: Test file",
+                     "Mod buffered writes: 123 bytes in 1 ms file.zip"):
+            self.assertIsNone(launch_io.diagnostic(line))
 
     def test_missing_sdk_never_returns_a_successful_translation(self):
         with tempfile.TemporaryDirectory() as temp:

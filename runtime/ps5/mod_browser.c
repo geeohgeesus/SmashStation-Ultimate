@@ -11,6 +11,10 @@
 
 #define WARNING_TEXT RGB(255,113,110)
 
+static int plugin_page(const Ps5ServiceView *v) {
+    return v->kind==MOD_CATALOG && !strcmp(v->rows[2],"plugin_installers");
+}
+
 static void background(const Ps5ServiceView *v) {
     ovl_rect(0,0,left*2+1920*scale,1080*scale,OVL_RGBA(3,9,21,196));
     box(0,0,1920,1080,OVL_RGBA(12,22,46,222));
@@ -28,18 +32,32 @@ static void background(const Ps5ServiceView *v) {
     text(79,39,56,390,WHITE,1,"MOD BROWSER");
     const char *tab=v->kind==MOD_WAIT && !strcmp(v->query,"selection") ? "APPLY MODS" :
                     v->kind==MOD_KEYBOARD ? "SEARCH" :
+                    v->kind==MOD_TYPES ? "CATEGORIES" :
+                    v->kind==MOD_TOOLS ? "MOD TOOLS" :
                     v->kind==MOD_LIBRARY ? "INSTALLED" :
                     v->kind==MOD_FILES ? "MOD DETAILS" :
+                    v->kind==MOD_ABOUT && !strcmp(v->query,"conflict") ? "CONFLICT CHECK" :
+                    v->kind==MOD_ABOUT && (!strcmp(v->query,"issues") || !strcmp(v->query,"report")) ? "CHECK RESULTS" :
+                    v->kind==MOD_ABOUT && !strcmp(v->query,"sort") ? "AUTO-SORT" :
+                    v->kind==MOD_ABOUT && !strcmp(v->query,"guide") ? "SETUP GUIDE" :
                     v->kind==MOD_ABOUT ? (!strcmp(v->query,"warnings")?"WARNINGS":"DESCRIPTION") :
                     v->kind==MOD_MANAGE ? "MANAGE MOD" :
                     v->kind==MOD_CONFIRM ? (!strcmp(v->query,"delete") ? "MANAGE MOD" : "INSTALL MOD") : "GAMEBANANA";
-    text(596,57,39,314,v->kind==MOD_ABOUT && !strcmp(v->query,"warnings")?WARNING_TEXT:YELLOW,1,tab);
-    if (v->query[0] && (v->kind==MOD_CATALOG || v->kind==MOD_LIBRARY)) {
-        char result[96];
-        snprintf(result,sizeof result," /  %s",v->query);
-        text(610+measure(tab,39,1),63,29,554,WHITE,0,result);
-    }
-    if (v->pages>1 && v->kind!=MOD_WAIT) {
+    int alert=v->kind==MOD_ABOUT && (!strcmp(v->query,"warnings") || !strcmp(v->query,"conflict") || !strcmp(v->query,"issues"));
+    if (v->kind==MOD_CATALOG || v->kind==MOD_LIBRARY) {
+        text(596,25,39,290,YELLOW,1,tab);
+        text(918,31,27,137,BLUE,1,"CATEGORY");
+        text(1068,29,29,390,WHITE,0,v->rows[0][0]?v->rows[0]:"All");
+        if (!v->hint[0]) text(596,80,27,210,PAPER,0,v->rows[1]);
+        if (v->query[0]) {
+            text(821,80,27,104,BLUE,1,"SEARCH");
+            text(938,80,27,518,WHITE,0,v->query);
+        }
+    } else text(596,57,39,570,alert?WARNING_TEXT:YELLOW,1,tab);
+    if (plugin_page(v) && v->pages==2) {
+        badge(1490,59,66,"R1");
+        text(1575,61,28,275,WHITE,0,"Skyline mods");
+    } else if (v->pages>1 && v->kind!=MOD_WAIT) {
         char pages[48];
         snprintf(pages,sizeof pages,"%d  /  %d",v->page,v->pages);
         badge(1490,59,66,"L1");
@@ -60,7 +78,45 @@ static void picture(int id, float x, float y, float w, float h, int fit) {
     }
 }
 
-static void card(const Ps5ModCard *c, int i, int focus) {
+static unsigned state_color(int state) {
+    if (state==SSU_MOD_LOADED) return RGB(47,220,157);
+    if (state==SSU_MOD_FAILED || state==SSU_MOD_SKIPPED) return WARNING_TEXT;
+    return state==SSU_MOD_OFF ? RGB(100,183,255) : YELLOW;
+}
+
+static const char *state_text(int state) {
+    switch (state) {
+    case SSU_MOD_LOADED: return "LOADED";
+    case SSU_MOD_START: return "NEXT LAUNCH";
+    case SSU_MOD_STOP: return "OFF NEXT LAUNCH";
+    case SSU_MOD_PARTIAL: return "PARTLY LOADED";
+    case SSU_MOD_FAILED: return "FAILED";
+    case SSU_MOD_SKIPPED: return "SKIPPED";
+    case SSU_MOD_CHANGED: return "RESTART TO APPLY";
+    default: return "OFF";
+    }
+}
+
+static void plugin_tile(const Ps5ModCard *c,float x,float y,int focus,
+                        const char *status,const char *purpose) {
+    int shared=!c->author[0];
+    unsigned accent=shared?BLUE:YELLOW;
+    int ready=!strcmp(status,"Enabled") || (shared && !strcmp(status,"Installed"));
+    unsigned dot=!strcmp(status,"Download")?SUB:ready?RGB(0,128,88):RGB(31,94,190);
+    box(x,y,408,234,RGB(19,35,63));
+    slash(x+96,y,170,234,134,OVL_RGBA(57,92,155,60));
+    for (int k=0;k<4;k++) slash(x+280+k*21,y,9,90,51,OVL_RGBA(99,147,217,50));
+    box(x,y,408,6,accent);
+    text(x+22,y+23,23,365,accent,0,c->category);
+    text(x+21,y+69,42,366,WHITE,1,c->name);
+    wrap(x+22,y+141,26,360,PAPER,2,purpose);
+    box(x,y+234,408,76,focus?YELLOW:PAPER);
+    slash(x+22,y+259,11,26,12,dot);
+    text(x+61,y+255,28,333,INK,0,status);
+}
+
+static void card(const Ps5ServiceView *v, int i, int focus, int local) {
+    const Ps5ModCard *c=&v->cards[i];
     float x=96+(i%4)*440, y=192+(i/4)*352;
     if (focus) {
         box(x-13,y-13,434,336,RED);
@@ -70,19 +126,31 @@ static void card(const Ps5ModCard *c, int i, int focus) {
         box(x+6,y+8,408,310,OVL_RGBA(0,0,0,144));
         box(x-3,y-3,414,316,INK);
     }
+    if (plugin_page(v)) {
+        plugin_tile(c,x,y,focus,v->rows[3+i],v->rows[3+v->card_count+i]);
+        return;
+    }
     box(x,y,408,310,focus ? YELLOW : PAPER);
     picture(c->id,x,y,408,225,0);
     float width=measure(c->name,27,0);
     wrap(x+15,y+(width<=378?250:234),27,378,INK,2,c->name);
     if (c->installed) {
-        box(x+391,y+225,17,85,c->installed==2?RGB(16,182,116):RGB(31,128,201));
+        unsigned color=state_color(c->installed);
+        box(x+391,y+225,17,85,color);
+        if (local) {
+            const char *label=state_text(c->installed);
+            float w=measure(label,21,1)+34;
+            box(x+408-w,y+186,w,39,INK);
+            box(x+408-w,y+186,5,39,color);
+            text(x+426-w,y+193,21,w-22,color,1,label);
+        }
     }
 }
 
 static void grid(const Ps5ServiceView *v) {
     int local=v->kind==MOD_LIBRARY;
     for (int i=0;i<v->card_count;i++) {
-        card(&v->cards[i],i,i==v->index);
+        card(v,i,i==v->index,local);
         if (v->rows[PS5_WARNING_ROW(i)][0]) {
             float x=105+(i%4)*440, y=201+(i/4)*352;
             box(x,y,142,39,INK);
@@ -93,21 +161,73 @@ static void grid(const Ps5ServiceView *v) {
     if (v->card_count) {
         const Ps5ModCard *sel=&v->cards[v->index];
         char by[340];
-        snprintf(by,sizeof by,"%s%s%s%s%s",sel->category[0]?sel->category:local?"Installed mods":"GameBanana",
-                 sel->author[0]?"    /    by ":"",sel->author,sel->installed?"    /    ":"",
-                 sel->installed==2?"On next launch":sel->installed?(local?"Off":"Installed"):"");
+        if (plugin_page(v) && sel->author[0])
+            snprintf(by,sizeof by,"By %s    /    Enable with your mod and restart SSU",sel->author);
+        else if (plugin_page(v))
+            snprintf(by,sizeof by,"Shared support file    /    SSU loads it when needed");
+        else snprintf(by,sizeof by,"%s%s%s%s%s",sel->category[0]?sel->category:local?"Installed mods":"GameBanana",
+                 sel->author[0]?"    /    by ":"",sel->author,sel->installed && !local?"    /    ":"",
+                 sel->installed && !local?"Installed":"");
         slash(96,887,10,37,18,YELLOW);
-        text(135,887,28,980,WHITE,0,by);
-        if (local) text(1294,887,27,531,WHITE,0,"Green = On next launch     Blue = Off");
+        text(135,887,28,plugin_page(v)?1270:980,WHITE,0,by);
+        if (plugin_page(v) && v->pages==2) text(1440,887,27,394,WHITE,0,"R1   Browse GameBanana");
+        else if (local) text(1170,887,27,650,WHITE,0,"Select a mod for status and setup");
         else if (v->pages>1) text(1505,887,27,336,WHITE,0,"L1 / R1   Change page");
     } else {
-        centered(960,439,60,1580,WHITE,1,v->hint[0]?"CONNECTION LOST":v->query[0]?"NO MATCHES":"NO INSTALLED MODS");
-        centered(960,538,33,1600,PAPER,0,v->hint[0]?v->hint:v->query[0]?"Try a different search or press X to clear it.":"Press Square to browse GameBanana.");
+        int filtered=v->rows[0][0] && strcmp(v->rows[0],"All");
+        centered(960,439,60,1580,WHITE,1,v->hint[0]?"CONNECTION LOST":
+                 v->query[0] || filtered || !local?"NO MATCHES":"NO INSTALLED MODS");
+        centered(960,538,33,1600,PAPER,0,v->hint[0]?v->hint:
+                 v->query[0]?"Go back to clear the search or press R3 to change categories.":
+                 filtered?"Press R3 and choose All to see every category.":
+                 local?"Press Square to browse GameBanana.":"Try again later.");
     }
-    if (v->card_count || v->hint[0]) hint(114,'O',v->hint[0]?"Retry":local?"Manage":"Preview");
-    hint(483,'T',"Search");
-    hint(860,'S',local?"Browse":"Installed");
-    hint(1472,'X',v->query[0]?"Clear search":"Back");
+    if (v->card_count || v->hint[0]) hint(114,'O',v->hint[0]?"Retry":local?"Manage":plugin_page(v)?"Select":"Preview");
+    hint(local?364:435,'T',"Search");
+    hint(local?610:755,'S',local?"Browse":"Installed");
+    float category_x=local?838:1092;
+    badge(category_x,987,67,"R3");
+    text(category_x+84,990,28,210,WHITE,0,"Categories");
+    if (local) {
+        badge(1160,987,137,"OPTIONS");
+        text(1314,990,27,174,WHITE,0,"Mod tools");
+    }
+    hint(1548,'X',v->query[0]?"Clear search":"Back");
+}
+
+static void type_picker(const Ps5ServiceView *v) {
+    text(96,183,35,950,YELLOW,1,v->hint);
+    text(96,227,27,1700,PAPER,0,"Choose a category to filter the list and search results.");
+    for (int i=0;i<v->count && i<15;++i) {
+        float x=96+(i%MOD_TYPE_COLS)*584, y=306+(i/MOD_TYPE_COLS)*124;
+        int focus=i==v->index, active=!strcmp(v->rows[i],v->query);
+        if (focus) box(x-9,y-9,578,112,RED);
+        box(x-3,y-3,566,100,INK);
+        box(x,y,560,94,focus?YELLOW:NIGHT);
+        box(x,y,8,94,focus?RED:active?BLUE:SUB);
+        text(x+30,y+26,32,active?390:510,focus?INK:WHITE,0,v->rows[i]);
+        if (active) {
+            slash(x+433,y+25,111,44,12,INK);
+            centered(x+493,y+33,22,96,BLUE,1,"ACTIVE");
+        }
+    }
+    hint(114,'O',"Select");
+    hint(1472,'X',"Cancel");
+}
+
+static void mod_tools(const Ps5ServiceView *v) {
+    text(99,182,43,1690,YELLOW,1,v->query);
+    text(101,240,28,1700,PAPER,0,v->hint);
+    for(int i=0;i<v->count && i<6;i++) {
+        float y=303+i*101;
+        int focus=i==v->index;
+        if(focus) box(92,y-6,1732,96,RED);
+        box(98,y,1720,84,focus?YELLOW:NIGHT);
+        box(98,y,10,84,focus?RED:BLUE);
+        text(143,y+22,32,1626,focus?INK:WHITE,0,v->rows[i]);
+    }
+    hint(114,'O',"Select");
+    hint(1472,'X',"Back");
 }
 
 static void keyboard(const Ps5ServiceView *v) {
@@ -133,59 +253,97 @@ static void keyboard(const Ps5ServiceView *v) {
     hint(1472,'X',"Cancel");
 }
 
+static void download_info(const Ps5ServiceView *v) {
+    int row = PS5_DETAIL_ROW(v->count,v->index);
+    float y = 247 + 68*v->count;
+    box(1026,y,798,938-y,INK);
+    box(1026,y,798,3,YELLOW);
+    text(1048,y+9,26,498,YELLOW,1,"SETUP & COMPATIBILITY");
+    centered(1718,y+10,24,170,PAPER,0,v->rows[row]);
+    for (int j=0; j<PS5_DETAIL_LINES(v->count); ++j) {
+        const char *s = v->rows[row+1+j];
+        if (!*s) break;
+        unsigned color = *s=='!' ? WARNING_TEXT : *s=='+' ? BLUE : WHITE;
+        text(1048,y+49+33*j,25,752,color,0,s+1);
+    }
+    badge(440,996,162,"LEFT / RIGHT");
+    text(625,997,28,309,WHITE,0,"Scroll details");
+    if (ps5_mod_warning(v,v->index)[0]) hint(1034,'T',"Show warning");
+}
+
 static void files(const Ps5ServiceView *v) {
     const Ps5ModCard *c=v->cards;
     const char *warning=ps5_mod_warning(v,v->index);
     int pick=v->kind==MOD_FILES;
+    int details=ps5_mod_details(v);
     int requirements=pick && !strcmp(v->query,"requirements");
+    int manage=v->kind==MOD_MANAGE;
     int preview=pick && v->hint[0];
     if (preview) {
         box(100,180,778,442,INK);
         picture(c->id,105,185,768,432,1);
         wrap(100,642,34,872,WHITE,2,c->name);
         wrap(100,774,27,870,PAPER,5,v->hint);
-        hint(510,'S',"Description");
+    } else if (v->kind==MOD_CONFIRM && !c->id &&
+               (!strcmp(v->query,"plugin") || !strcmp(v->query,"support"))) {
+        box(94,206,886,502,INK);
+        box(99,211,876,492,RGB(19,35,63));
+        slash(309,211,345,492,282,OVL_RGBA(57,92,155,60));
+        for (int k=0;k<4;k++) slash(721+k*43,211,19,180,100,OVL_RGBA(99,147,217,50));
+        text(148,369,32,770,BLUE,0,c->category);
+        text(145,433,72,770,WHITE,1,c->name);
     } else {
         box(94,206,886,502,INK);
         picture(c->id,99,211,876,492,1);
         wrap(96,738,36,879,WHITE,2,c->name);
+    }
+    if (manage) hint(443,'S',"Setup guide");
+    if (manage && c->id && !v->query[0]) {
+        badge(737,879,129,"OPTIONS");
+        text(887,882,25,125,WHITE,0,"Files");
     }
     if (c->author[0]) {
         char by[156];
         snprintf(by,sizeof by,"by %s",c->author);
         text(100,preview?729:841,28,867,BLUE,0,by);
     }
-    text(1044,205,40,775,YELLOW,1,requirements?"FILES & REQUIREMENTS":pick?"SELECT A FILE":v->kind==MOD_MANAGE?"INSTALLED FILE":
+    text(1044,details?171:205,40,775,YELLOW,1,requirements?"FILES & REQUIREMENTS":pick?"DOWNLOADS":manage?"MOD STATUS":
         !strcmp(v->query,"delete")?"DELETE MOD?":
         !strcmp(v->query,"resume")?"DOWNLOAD PAUSED":
         !strcmp(v->query,"support")?"SHARED SUPPORT FILE":
+        !strcmp(v->query,"plugin")?"OPTIONAL PLUGIN":
         !strcmp(v->query,"update")?"REVIEW UPDATE":
         !strcmp(v->query,"costume")?"COSTUME ONLY":!strcmp(v->query,"compatible")?"GAMEPLAY MOD":"CONFIRM DOWNLOAD");
-    if (!pick) wrap(1045,304,29,765,WHITE,3,v->hint);
+    if (!pick) wrap(1045,296,29,765,manage?state_color(c->installed):WHITE,4,v->hint);
     for (int j=0; j<v->count; j++) {
-        float y=(pick?298:467)+j*98;
-        if (v->index==j) slash(1022,y-5,795,92,16,RED);
-        slash(1027,y,785,82,16,v->index==j?YELLOW:PAPER);
+        float y=details ? 234+j*68 : (pick?298:467)+j*98;
+        float h=details ? 58 : 82;
+        if (v->index==j) slash(1022,y-5,795,h+10,16,RED);
+        slash(1027,y,785,h,16,v->index==j?YELLOW:PAPER);
         if (requirements && j<5) {
             const char *action=v->downloads[j].action;
             int built_in=!strcmp(action,"Built in");
             int ready=!strcmp(action,"Installed") || !strcmp(action,"Enabled") || built_in;
             float width=built_in?306:183;
-            text(1060,y+7,20,693-width,RGB(49,66,94),1,v->downloads[j].label);
-            text(1060,y+34,28,693-width,INK,0,v->rows[j]);
-            slash(1778-width,y+12,width,58,12,ready?RGB(9,98,82):INK);
-            centered(1778-width*.5f,y+25,23,width-19,WHITE,1,built_in?"Already built in SSU":action);
+            text(1060,y+(details?1:7),20,693-width,RGB(49,66,94),1,v->downloads[j].label);
+            text(1060,y+(details?23:34),details?25:28,693-width,INK,0,v->rows[j]);
+            slash(1778-width,y+7,width,h-14,12,ready?RGB(9,98,82):INK);
+            centered(1778-width*.5f,y+h*.5f-15,23,width-19,WHITE,1,built_in?"Already built in SSU":action);
+        } else if (details) {
+            wrap(1060,y+(measure(v->rows[j],23,0)>721?0:14),23,721,INK,2,v->rows[j]);
         } else {
             wrap(1060,y+(measure(v->rows[j],26,0)>721?8:24),26,721,INK,2,v->rows[j]);
         }
         if (pick && ps5_mod_warning(v,j)[0]) {
-            box(1036,y+13,16,56,RGB(165,17,24));
-            centered(1044,y+22,29,15,WHITE,1,"!");
+            box(1036,y+7,16,h-14,RGB(165,17,24));
+            centered(1044,y+h*.5f-18,29,15,WHITE,1,"!");
         }
     }
     const char *action = requirements && v->index >= 0 && v->index < v->count && v->index < 5 ? v->downloads[v->index].action : "";
     int included = !strcmp(action, "Built in"), external = !strcmp(action, "External");
-    if (*warning) {
+    if (details) {
+        download_info(v);
+    } else if (*warning) {
         box(1028,792,796,146,INK);
         box(1028,792,9,146,RED);
         text(1054,800,26,730,WARNING_TEXT,1,"WARNING");
@@ -195,7 +353,7 @@ static void files(const Ps5ServiceView *v) {
         included ? "Already built in SSU. No separate download needed." :
         external ? "See the author's instructions for this requirement." : v->rows[v->index]);
     if (!pick && !*warning) wrap(1042,755,28,758,WHITE,3,v->kind==MOD_MANAGE ?
-        "Changes apply after you close and reopen the game." :
+        "Press Square for load results, requirements and setup." :
         !strcmp(v->query,"delete") ? "Saved games and original FTP files are kept." :
         !strcmp(v->query,"resume") ? "Leaving this download discards the partial file." :
         !strcmp(v->query,"support") ? "SSU loads verified support files with compatible plugins." :
@@ -254,17 +412,23 @@ void ps5_mod_draw(const Ps5ServiceView *v, float w, float h) {
     background(v);
     switch (v->kind) {
     case MOD_LIBRARY: case MOD_CATALOG: grid(v); break;
+    case MOD_TYPES: type_picker(v); break;
+    case MOD_TOOLS: mod_tools(v); break;
     case MOD_KEYBOARD: keyboard(v); break;
     case MOD_FILES: case MOD_MANAGE: case MOD_CONFIRM: files(v); break;
     case MOD_ABOUT: {
-        int warnings=!strcmp(v->query,"warnings");
+        int warnings=!strcmp(v->query,"warnings") || !strcmp(v->query,"issues");
+        int conflict=!strcmp(v->query,"conflict");
         box(91,190,1738,708,INK);
-        box(91,190,10,708,warnings?RED:YELLOW);
+        box(91,190,10,708,warnings || conflict?RED:YELLOW);
         text(149,232,42,1614,YELLOW,1,v->cards[0].name);
-        text(149,292,27,1614,BLUE,0,v->cards[0].author);
+        text(149,292,27,1614,conflict?WARNING_TEXT:BLUE,0,v->hint[0]?v->hint:v->cards[0].author);
         for (int i=0;i<v->count && i<4;++i)
-            wrap(149,356+i*131,29,1614,warnings?WARNING_TEXT:PAPER,3,v->rows[i]);
-        hint(114,'X',warnings?"Back":"Back to files");
+            wrap(149,356+i*131,29,1614,warnings || conflict?WARNING_TEXT:PAPER,3,v->rows[i]);
+        if (conflict || !strcmp(v->query,"sort")) {
+            hint(114,'O',v->page<v->pages?"Next page":conflict?"Enable anyway":"Save order");
+            hint(1472,'X',"Cancel");
+        } else hint(114,'X',"Back");
         break;
     }
     case MOD_WAIT: {

@@ -275,7 +275,13 @@ static void npad_state(u64 out, u32 id, u32 style) {
             if (id == NPAD_NO1) buttons = bench_buttons(&lx, &ly);
         } else if (seq_player(ph)) { if (ph == NPAD_NO1) seq_player_poll(&buttons, &lx, &ly); else seq2_player_poll(&buttons, &lx, &ly); }
         else if (pad_get(ph, &p) && (pad_background() || gfx_window_focused())) {
+#ifdef __PROSPERO__
+            /* Only live local input, upstream of rb_pad. Replay, scripted and
+             * remote samples continue to use the original game layout. */
+            buttons = p.game_buttons;
+#else
             buttons = p.buttons;
+#endif
             lx = p.lx; ly = p.ly; rx = p.rx; ry = p.ry;
             lt = p.lt; rt = p.rt;
         }
@@ -508,7 +514,11 @@ static void npad_peek(u64 out, u32 id, u32 style, u32 size) {
         PadState p;
         u32 ph = rb_slot_phys(id);
         if (!seq_player(ph) && !(bench_on() && !bench_pads()) && pad_get(ph, &p) && (pad_background() || gfx_window_focused())) {
+#ifdef __PROSPERO__
+            buttons = p.game_buttons;
+#else
             buttons = p.buttons;
+#endif
             lx = p.lx; ly = p.ly; rx = p.rx; ry = p.ry;
             lt = p.lt; rt = p.rt;
         }

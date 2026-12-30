@@ -22,7 +22,7 @@ from fighter_build import source_groups
 from launch_io import file_digest
 from startup_build import cached_unit, compile_cached, object_symbols, write_atomic
 from startup_program import GameModule
-from unit_queue import UnitQueue
+from unit_queue import GIANT_SOURCE, UnitQueue
 
 NAMES = ("main", "subsdk0", "sdk")
 LINK_LIMIT = 512      # build_io.c link_objects accepts 1 to 512 inputs per link
@@ -31,6 +31,27 @@ PART_WINDOW = 4       # LINK_BATCH groups compiled ahead of their part links (hi
 HELD_PARTS = 256 << 20  # bytes of compiled unit objects held before a drain and the part links
 UNIT_BUDGET = 25000   # guest instructions per compilation unit, as for the stock fighters
 FORMAT = 1            # receipt layout of the full program objects
+
+
+# 13.0.5 function starts in the battle object, fighter and position update
+# paths. Use guest offsets so that moving a unit boundary can't move the
+# optimization to unrelated code. Heavy animation kernels also qualify by
+# their emitted vector operations, independently of the selected fighters.
+BATTLE_ROOTS = frozenset((0x3A7F70, 0x3AC660, 0x3AD190, 0x3AD880, 0x614630, 0x616580,
+                          0x62CB80, 0x62D800, 0x646FE0, 0x660640, 0x6D9CD0, 0x6E1E20, 0x1341280))
+BATTLE_PREFIX = "#define SSU_BATTLE_MATH 1\n"
+
+
+def battle_unit(name, group, source):
+    # Keep exceptional-sized units on the existing, lower-memory pipeline.
+    # The prefix travels with the source through every queue path and changes
+    # its digest *before* looking up cached objects (including serial builds).
+    if name != "main" or len(source) > GIANT_SOURCE or group[0][1] > UNIT_BUDGET * 4:
+        return source
+    if (any(start in BATTLE_ROOTS for start, _ in group)
+            or source.count("rt_tbl(c,") >= 64 or source.count("rt_nan_any32(") >= 384):
+        return BATTLE_PREFIX + source
+    return source
 
 
 def link_limited(objects, compiler, limit=LINK_LIMIT):
@@ -78,6 +99,8 @@ def plugin_state(name):
 def module_identity(name, fingerprints, state, compiler):
     record = {"format": FORMAT, "module": name, "base": BASES[name], "modules": fingerprints, "plugins": state,
               "unit_budget": UNIT_BUDGET, "link_batch": LINK_BATCH}
+    if name == "main":
+        record["battle_math"] = BATTLE_PREFIX
     return compiler.sha256(json.dumps(record, sort_keys=True).encode()).hex()
 
 
@@ -103,7 +126,7 @@ def link_part(out, index, objects, compiler, abi):
     return obj
 
 
-def build_module(mod, out, identity, fingerprint, state, compiler, abi, progress):
+def build_module(mod, out, identity, fingerprint, state, compiler, abi, progress, *, reuse_from=None):
     os.makedirs(out, exist_ok=True)
     name, base, lifter = mod.name, mod.base, mod.lifter
     ranges = sorted(mod.sizes.items())
@@ -114,6 +137,8 @@ def build_module(mod, out, identity, fingerprint, state, compiler, abi, progress
     lifter.inline = inline
     groups = list(source_groups(ranges, budget=UNIT_BUDGET))
     groups_held, held, parts, calls, untranslated, done = [], 0, [], set(), 0, 0
+
+    reused = 0
 
     def compiled(batch, slot, obj, external, bad, count):
         nonlocal untranslated, done, held
@@ -153,14 +178,28 @@ def build_module(mod, out, identity, fingerprint, state, compiler, abi, progress
             elif not groups_held:
                 groups_held.append([])
             source, cpp, external, bad = unit_text(lifter, group)
+            source = battle_unit(name, group, source)
             # Native jobs can finish out of order. Reserve the original link
             # position before add(), which can return a cache hit immediately.
             batch = groups_held[-1]
             slot = len(batch)
             batch.append(None)
-            queue.add(f"unit-{i:04d}", source, cpp,
-                      lambda obj, batch=batch, slot=slot, external=external, bad=bad, count=len(group):
-                      compiled(batch, slot, obj, external, bad, count), compact=True)
+            key = f"unit-{i:04d}"
+            # Both paths generate compact units with the same compiler.
+            # Only borrow an object when this exact post-hook source,
+            # compatible ABI and the on-disk object digest all agree.
+            shared = None
+            if reuse_from is not None:
+                digest = compiler.sha256(source.encode()).hex()
+                shared = cached_unit(reuse_from, key, digest, compiler, abi)
+            if shared:
+                compiled(batch, slot, shared[0], external, bad, len(group))
+                reused += 1
+                del shared
+            else:
+                queue.add(key, source, cpp,
+                          lambda obj, batch=batch, slot=slot, external=external, bad=bad, count=len(group):
+                          compiled(batch, slot, obj, external, bad, count), compact=True)
             del source
             # Memory limit reached inside a group: drain, then link the earlier
             # finished groups in order, never the one still being filled.
@@ -172,6 +211,8 @@ def build_module(mod, out, identity, fingerprint, state, compiler, abi, progress
         if groups_held or held:
             raise RuntimeError("Incomplete object group after draining the compiler")
     del groups_held, batch
+    if reused:
+        progress(f"Reused {reused} verified {name} units from the base game")
     missing = sorted(calls.difference(mod.sizes))
     table, import_count, relocations = recomp.module_table(mod.module, name, base, ranges, missing, hooks)
     parts.append(compile_cached(out, "table", table, False, compiler, abi))
@@ -204,7 +245,7 @@ def build_module(mod, out, identity, fingerprint, state, compiler, abi, progress
     return path
 
 
-def build_full_program(archive, folder, compiler, abi, progress):
+def build_full_program(archive, folder, compiler, abi, progress, *, reuse_from=None):
     """Compile main, subsdk0 and sdk completely. Returns {name: verified relocatable .o path}."""
     root = os.path.join(folder, "full")
     raw, fingerprints = {}, {}
@@ -236,8 +277,10 @@ def build_full_program(archive, folder, compiler, abi, progress):
             mod.prepare(imports)
         for mod in modules:
             if mod.name not in outputs:
+                shared = os.path.join(reuse_from, "full", mod.name) if reuse_from is not None else None
                 outputs[mod.name] = build_module(mod, os.path.join(root, mod.name), identities[mod.name],
-                                                 fingerprints[mod.name], states[mod.name], compiler, abi, progress)
+                                                 fingerprints[mod.name], states[mod.name], compiler, abi, progress,
+                                                 reuse_from=shared)
             mod.lifter = None
     except SystemExit as exc:
         raise ValueError(str(exc)) from None

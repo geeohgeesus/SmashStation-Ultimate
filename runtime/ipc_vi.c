@@ -1000,17 +1000,32 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
         for (int i = 0; i < SLOTS; i++)
             if (queue.slots[i].has_buffer && queue.slots[i].state == FREE) { freemask |= 1ull << i; if (slot < 0) slot = i; }
         slot = vi_turn_pick(freemask, slot);   /* (in turn: see vi_last_dq) */
-        /* (round 4, SSBU_VI_DEQUEUE_WAIT_MS=<ms>, off unless set: with no free buffer the answer was "would block" at
+        /* (round 4, SSBU_VI_DEQUEUE_WAIT_MS=<ms>: with no free buffer the answer was "would block" at
          * once, and the buffer event stays signalled, so the game's main thread asked again some 3200 times a frame -
          * 8-9 ms of every frame at full speed on one core, measured by the rollback bench. With a wait, the call sleeps
          * here until a buffer comes free, at most that long, and only then says "would block": the same buffer at the
          * same moment, the core left to the workers and the GPU's threads meanwhile.) */
         static int wait_ms = -1;
-        if (wait_ms < 0) { const char *e = getenv("SSBU_VI_DEQUEUE_WAIT_MS"); wait_ms = e && atoi(e) > 0 ? atoi(e) : 0; if (wait_ms > 20) wait_ms = 20; }
-        if (slot < 0 && wait_ms > 0) {
+        if (wait_ms < 0) {
+            const char *e = getenv("SSBU_VI_DEQUEUE_WAIT_MS");
+#ifdef __PROSPERO__
+            /* A signalled buffer event can spin the guest until the previous
+             * picture is released. Sleep on the actual release, rechecking
+             * at least every 2 ms even if no producer can make progress. */
+            wait_ms = e ? atoi(e) : 2;
+#else
+            wait_ms = e ? atoi(e) : 0;
+#endif
+            if (wait_ms < 0) wait_ms = 0;
+            if (wait_ms > 20) wait_ms = 20;
+        }
+        if (slot < 0 && wait_ms > 0 && rb_fast <= 0) {
             extern void (*kernel_pace_hook)(int phase);
             if (kernel_pace_hook) kernel_pace_hook(2);   /* (the bench: the wait for the display begins here) */
+            queue_holder = 0;
             SleepConditionVariableSRW(&queue.freed, &queue.lock, (DWORD)wait_ms, 0);
+            queue_held_since = GetTickCount64();
+            queue_holder = GetCurrentThreadId();
             freemask = 0; slot = -1;
             for (int i = 0; i < SLOTS; i++)
                 if (queue.slots[i].has_buffer && queue.slots[i].state == FREE) { freemask |= 1ull << i; if (slot < 0) slot = i; }

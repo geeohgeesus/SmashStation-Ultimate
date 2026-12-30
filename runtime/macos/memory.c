@@ -144,11 +144,21 @@ static WatchArea areas[AREAS];
 static int nareas;
 /* The lock over the areas' bits and protection, a spin lock: the fault handler takes it, which
  * may interrupt anything (no mutex, no allocation). Nothing holding it writes watched memory. */
+#ifdef __PROSPERO__
+#include "../ps5/watch_bitmap.h"
+#ifdef SSU_TEST_FIGHT_PROFILE
+/* Lock-free counters only. The fault path cannot allocate or enter TLS. */
+extern uint64_t ps5_watch_faults, ps5_watch_contended;
+#endif
+#endif
 static volatile int ww_busy;
 
 static void ww_lock(void) {
     for (unsigned spins = 0; __atomic_exchange_n(&ww_busy, 1, __ATOMIC_ACQUIRE); spins++) {
 #ifdef __PROSPERO__
+#ifdef SSU_TEST_FIGHT_PROFILE
+        if (!spins) __atomic_fetch_add(&ps5_watch_contended, 1, __ATOMIC_RELAXED);
+#endif
         if (spins < 64) __asm__ __volatile__("pause");
 #else
         if (spins < 64) __asm__ __volatile__("isb");
@@ -186,7 +196,14 @@ static int ww_open(WatchArea *w, u64 h) {
 /* Read-only again: the host pages [h0, h1) that are open and hold committed memory. (ww_busy held) */
 static void ww_arm(WatchArea *w, u64 h0, u64 h1) {
     for (u64 h = h0; h < h1;) {
+#ifdef __PROSPERO__
+        if (!bit(w->open, h)) {
+            h = ps5_next_page(w->open, h + 1, h1);
+            if (h == h1) break;
+        }
+#else
         if (!bit(w->open, h)) { h++; continue; }
+#endif
         u64 e = h;
         while (e < h1 && bit(w->open, e)) clear_bit(w->open, e++);
         mprotect((void *)(uintptr_t)(w->base + h * HPAGE), (e - h) * HPAGE, PROT_READ);
@@ -203,6 +220,9 @@ int rt_ww_fault(void *address) {
     WatchArea *w = area_of(a, a + 1);
     if (!w) return 0;
     int handled = 0, saved = errno;   /* (the interrupted code's) */
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    __atomic_fetch_add(&ps5_watch_faults, 1, __ATOMIC_RELAXED);
+#endif
     ww_lock();
     if (w->size && a - w->base < w->size) {
         u64 h = (a - w->base) / HPAGE;
@@ -273,8 +293,15 @@ UINT GetWriteWatch(DWORD flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG
     ww_lock();
     if (flags & WRITE_WATCH_FLAG_RESET) ww_arm(w, (lo - w->base) / HPAGE, (round_up(hi, HPAGE) - w->base) / HPAGE);
     for (u64 i = (lo - w->base) / GPAGE, end = (hi - w->base) / GPAGE; i < end && n < cap; i++) {
+#ifdef __PROSPERO__
+        if (!bit(w->dirty, i)) {
+            i = ps5_next_page(w->dirty, i + 1, end);
+            if (i == end) break;
+        }
+#else
         if (!(w->dirty[i >> 3] >> (i & 7))) { i |= 7; continue; }   /* (a byte at a time where nothing is) */
         if (!bit(w->dirty, i)) continue;
+#endif
         addresses[n++] = (void *)(uintptr_t)(w->base + i * GPAGE);
         if (flags & WRITE_WATCH_FLAG_RESET) clear_bit(w->dirty, i);
     }

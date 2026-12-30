@@ -57,7 +57,7 @@ def frozen_modules(work, sdk, source, console=False):
     for name in ("launch_io", "launch_setup", "archive_program", "console_aes", "startup_build", "startup_program",
                  "player_files", "game_card", "game_assets", "fighter_build", "stock_roster", "addons", "compact_calls",
                  "fighter_outline","services","service_mods","mod_library","mod_compat","mod_params","unit_queue","cache_compat",
-                 "build_storage", "mod_requirements", "mod_warnings"):
+                 "build_storage", "mod_requirements", "mod_warnings", "mod_feedback", "mod_packs", "announcer_check"):
         modules[name+".py"] = HERE/"launcher"/(name+".py")
     from recomp import hle_names, hook_list, runtime_wraps
     rules = work/"boot_rules.py"
@@ -113,7 +113,15 @@ def frozen_modules(work, sdk, source, console=False):
             plugin_id = fighter_id.copy()
             for name in ("skyline_player", "skyline_build", "plugin_eh", "mod_compat"):
                 plugin_id.update(modules[name+".py"].read_bytes())
+            if "skyline_seed_data.py" in modules:
+                plugin_id.update(modules["skyline_seed_data.py"].read_bytes())
             out.write(f"SKYLINE_ABI = '{plugin_id.hexdigest()}'\n")
+            if os.environ.get("SSU_TEST_BATTLE_JOBS") == "1":
+                if os.environ.get("SSU_TEST_FIGHT_PROFILE") != "1":
+                    raise ValueError("Battle job timings require the private fight profiler")
+                probe = HERE / "launcher/battle_profile.py"
+                modules[probe.name] = probe
+                out.write(f"BATTLE_PROFILE = '{hashlib.sha256(probe.read_bytes()).hexdigest()}'\n")
     # Frozen modules also bootstrap the interpreter before any filesystem codec exists.
     blob, table = bytearray(), []
     for filename, path in sorted(modules.items()):
@@ -154,7 +162,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     shutil.copyfile(ROOT/"dlc/SSU - DLC.txt", title/"dlc/SSU - DLC.txt")
     meta = json.loads((kit/"title/sce_sys/param.json").read_text())
     meta.update(titleId=TITLE_ID, conceptId=TITLE_ID[4:], contentId=f"UP9000-{TITLE_ID}_00-OPENSMASHPS50001",
-                contentVersion="01.000.006")
+                contentVersion="01.000.007")
     meta["localizedParameters"] = {"defaultLanguage":"en-US","en-US":{"titleName":TITLE_NAME}}
     (title/"sce_sys/param.json").write_text(json.dumps(meta,indent=2)+"\n")
     shutil.copyfile(kit/"title/sce_module/libc.prx", title/"sce_module/libc.prx")
@@ -226,7 +234,13 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
         for name, emit, obj in [("ssu-interface", tables_text, title/"ssu-interface.o"),
                                 ("ssu-functions", funcs_text, work/"ssu-functions.o")]:
             src = work / (name + ".c")
-            src.write_text(emit(RUNTIME), encoding="utf-8")
+            options = {}
+            if os.environ.get("SSU_TEST_BATTLE_JOBS") == "1":
+                options["extra"] = (("ssu_job_call", "void ssu_job_call(Cpu *c, u64 target, unsigned site, GuestFn *run)",
+                                     "c, target, site, run"),)
+                if emit is tables_text:
+                    options["delegates"] = {0x7103725030: "ssu_profile_tree"}
+            src.write_text(emit(RUNTIME, **options), encoding="utf-8")
             checked([*cc, "-fdeclspec", "-I", RUNTIME/"linux/include", "-I", RUNTIME/"macos/include",
                      "-c", src, "-o", obj])
         # Use only the same standalone game library support as BRPS64.

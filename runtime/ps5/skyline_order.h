@@ -1,6 +1,17 @@
 #pragma once
 #include "mod_rules.h"
 
+/* An offline comparison build can omit a single exact guest module.
+ * Do not edit the library, change plugin priority, or alter matched games. */
+static inline int ssu_local_comparison(const char *name) {
+#ifdef SSU_TEST_LOCAL_PLUGIN
+    return ssu_local_set() && !strcmp(name, SSU_TEST_LOCAL_PLUGIN);
+#else
+    (void)name;
+    return 0;
+#endif
+}
+
 /* Use the verified, linked table in memory. Never reopen a mod-supplied
  * plugins.txt or load a path from it. Online mounts must match the JOIN list. */
 static inline int ssu_skyline_active(void) {
@@ -38,7 +49,11 @@ static inline int ssu_skyline_order(const char **list, const char *(*linked)(uns
         for (int j = 0; j < n; ++j) if (!strcmp(name, list[j])) return 0;
         list[n++] = name;
     }
-    if (n <= 4) return 0;
+    /* Slot effects can use the four standard modules without a moveset. */
+    const char *effects = getenv("SSU_EFFECTS_GENERATION");
+    if (effects) {
+        if (n != 4 || strcmp(effects, ssu_gameplay_set())) return 0;
+    } else if (n <= 4) return 0;
     /* OpenSmash HDR_PLUGINS. ARCropolis is native, the stage modules
      * belong to the verified HDR pack. Keep the link layout unchanged. */
     const char *hdr = getenv("SSU_HDR_MODE");

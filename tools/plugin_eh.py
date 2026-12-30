@@ -16,6 +16,9 @@ SP, FP, LR = 31, 29, 30
 
 
 def uleb(v):
+    # Python sign-extends negative values forever when shifting right.
+    if v < 0:
+        raise ValueError("Unsigned LEB128 cannot encode a negative value")
     out = bytearray()
     while True:
         b = v & 0x7F
@@ -99,7 +102,9 @@ def describe(mod, start, size, depth=0):
             break
         if w & 0x7C000000 == 0x14000000 or w & 0xFFFFFC1F in (0xD65F0000, 0xD61F0000, 0xD63F0000):
             break                                            # b, ret, br, blr
-    if fp_at is not None:
+    # An outlined helper can set x29 to a slot in its caller's frame.
+    # If it's above the entry SP, keep the CFA based on this helper's SP.
+    if fp_at is not None and fp_at <= 0:
         return end - start, FP, -fp_at, saved
     return end - start, SP, -sp, saved
 

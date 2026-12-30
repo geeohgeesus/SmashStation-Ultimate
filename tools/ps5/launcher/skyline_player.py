@@ -139,7 +139,26 @@ def _complete(player, identity, names):
         return False
 
 
-def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
+def _plugin_info(book, origins):
+    """Keep on-screen names separate from the public IDs allowed in diagnostics."""
+    info = {}
+    for name, (key, _) in origins.items():
+        item = book["installed"][key]
+        title = " ".join(str(item.get("title") or "").split())[:65]
+        ids = re.fullmatch(r"([0-9]{1,9}-[0-9]{1,9})-[0-9a-f]{32}", key)
+        if item.get("hdr"):
+            source = "HDR"
+        elif key.startswith("0-1-"):
+            source = "FTP"
+        elif ids:
+            source = "GameBanana " + ids[1]
+        else:
+            source = "local"
+        info[name] = (title or source, source)
+    return info
+
+
+def _build(archive, root, paths, keys, native, folder, plugins, *, owners, plugin_info=None, standard=False):
     import recomp
     from build_storage import clear_interrupted_outputs, reclaim_parts, save_image
     import skyline_seed_data as seed
@@ -150,27 +169,32 @@ def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
     stock = os.path.join(folder, "player")
     # Share the application loader's fixed location, but keep the two
     # sets of compiler inputs and cached objects separate.
-    cache = os.path.join(stock, "skyline" if plugins else "stage-cache")
+    with_support = bool(plugins) or standard
+    cache = os.path.join(stock, "skyline" if with_support else "stage-cache")
     player = os.path.join(stock, "skyline", "dump", "modules")
     stage_hooks = b"main 184a698 inline\nmain 178a9d4 inline\n"
-    hooks = seed.HOOKS if plugins else stage_hooks
-    patches = seed.PATCHES if plugins else b""
+    hooks = seed.HOOKS if with_support else stage_hooks
+    patches = seed.PATCHES if with_support else b""
     data = os.path.join(cache, "dump", "skyline")
     os.makedirs(player, exist_ok=True)
     os.makedirs(os.path.join(data, "sd"), exist_ok=True)
     import service_mods
     import skyline_deps
-    names = [*sky.RELEASES, *(n for n, _ in plugins)] if plugins else []
-    deps = skyline_deps.location(service_mods.ROOT, root) if plugins else None
-    legacy = bool(plugins) and sky.legacy_smashline(deps)
+    names = [*sky.RELEASES, *(n for n, _ in plugins)] if with_support else []
+    deps = skyline_deps.location(service_mods.ROOT, root) if with_support else None
+    legacy = with_support and sky.legacy_smashline(deps)
     outputs = ["game.so", *(name + ".reloc.bin" for name in (*MODULES, *names))]
     clear_interrupted_outputs(player, (*outputs, "plugins-build.json"))
     identity = {"abi": SKYLINE_ABI, "stock": file_digest(os.path.join(stock, "ssu-build.json")),
                 "plugin_labels": owners,
                 "modules": names, "hooks": native.sha256(hooks).hex(),
                 "inputs": [guest_digest(n) for n, _ in plugins],
-                "dependencies": list(sky.dependency_hashes(legacy).values()) if plugins else [],
+                "dependencies": list(sky.dependency_hashes(legacy).values()) if with_support else [],
                 "patches": native.sha256(patches).hex()}
+    import build_identity
+    profile = getattr(build_identity, "BATTLE_PROFILE", None)
+    if profile:
+        identity["battle_profile"] = profile
     if _complete(player, identity, outputs):
         reclaim_parts(cache, CONSOLE_ABI)
         report("Verified local Skyline player and %d images" % len(names))
@@ -184,18 +208,21 @@ def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
         write_atomic(os.path.join(data, "patches.txt"), patches)
         if not {0x184a698, 0x178a9d4} <= set(plugin_state("main")["inline"]):
             raise ValueError("Missing stage load callbacks")
-        if plugins and not all(plugin_state(n)["hooks"] for n in ("main", "sdk", "lua2cpp_common")):
+        if with_support and not all(plugin_state(n)["hooks"] for n in ("main", "sdk", "lua2cpp_common")):
             raise ValueError("Missing OpenSmash plugin hook list")
         extra, images = [], {}
-        if plugins:
+        if with_support:
             extra, images = sky.build_dependencies(deps, player, native, SKYLINE_ABI, plugins,
-                                                   owners=owners, legacy=legacy)
+                                                   owners=owners, legacy=legacy, plugin_info=plugin_info)
         if list(images) != names:
             raise ValueError("Wrong linked plugin order")
-        program = build_full_program(archive, cache, native, CONSOLE_ABI, native.progress)
+        program = build_full_program(archive, cache, native, CONSOLE_ABI, native.progress, reuse_from=folder)
         reclaim_parts(cache, CONSOLE_ABI)
+        if profile:
+            from battle_profile import compile_jobs
+            timers = compile_jobs(archive, native, cache, CONSOLE_ABI)
         roster = link_inputs(folder, FIGHTER_ABI)[1:]
-        if plugins:
+        if with_support:
             common = STOCK_MODULES.index("lua2cpp_common")
             roster[common] = _common(archive, paths, keys, native, cache, SKYLINE_ABI, file_digest(roster[common]))
     finally:
@@ -216,6 +243,8 @@ def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
         if obj[:6] != b"\x7fELF\x02\x01" or obj[16:20] != b"\x01\x00\x3e\x00":
             raise ValueError("Invalid plugin link input")
         objects.append(obj)
+    if profile:
+        objects.append(timers)
     game = native.link_player(objects)
     del objects, obj
     if not linked_player(game) or not all((n + "\0").encode() in game for n in names):
@@ -232,7 +261,8 @@ def _build(archive, root, paths, keys, native, folder, plugins, *, owners):
 
 def prepare(archive, root, paths, keys, native, folder):
     import service_mods
-    for var in ("SSU_SKYLINE_GENERATION", "SSU_SKYLINE_NAMES", "SSU_STAGE_ONLY", "SSU_STAGE_GENERATION"):
+    for var in ("SSU_SKYLINE_GENERATION", "SSU_SKYLINE_NAMES", "SSU_STAGE_ONLY", "SSU_STAGE_GENERATION",
+                "SSU_EFFECTS_GENERATION"):
         os.environ.pop(var, None)
     book = service_mods.state()
     origins = {}
@@ -249,7 +279,10 @@ def prepare(archive, root, paths, keys, native, folder):
             native.progress("Registering added stages")
             service_mods.apply_enabled(book, book["enabled"], at_start=True)
     stages = service_mods.stage_routes(book)
-    if not plugins and not stages:
+    standard = service_mods.effects_only(book)
+    if standard and plugins:
+        raise ValueError("Reapply mods to refresh the effect selection.")
+    if not plugins and not stages and not standard:
         return
     if not plugin_build():
         raise ValueError("This mod requires a build with Skyline support")
@@ -257,7 +290,8 @@ def prepare(archive, root, paths, keys, native, folder):
         raise ValueError("Cannot change the linked player after online setup")
     labels = service_mods.folder_labels(book) if plugins else {}
     owners = {name: labels.get(pair, "hdr") for name, pair in origins.items()}
-    player = _build(archive, root, paths, keys, native, folder, plugins, owners=owners)
+    player = _build(archive, root, paths, keys, native, folder, plugins, owners=owners,
+                    plugin_info=_plugin_info(book, origins), standard=standard)
     if service_mods.state() != book:
         raise ValueError("Plugin selection changed during compilation")
     # First launch runs the plugins. On the next launch merge their actual
@@ -296,11 +330,13 @@ def prepare(archive, root, paths, keys, native, folder):
     write_atomic(os.path.join(sky, "mods.txt"), ("\n".join(folders) + "\n").encode())
     os.environ["SSU_PLAYER_DIR"] = player
     os.environ["SSU_SKYLINE_GENERATION"] = book["generation"]
+    if standard:
+        os.environ["SSU_EFFECTS_GENERATION"] = book["generation"]
     if names:
         os.environ["SSU_SKYLINE_NAMES"] = ",".join(names)
     if service_mods.stage_routes(book):
         os.environ["SSU_STAGE_GENERATION"] = book["generation"]
-        if not plugins:
+        if not plugins and not standard:
             os.environ["SSU_STAGE_ONLY"] = "1"
         report("Verified stage selection")
     if plugins:

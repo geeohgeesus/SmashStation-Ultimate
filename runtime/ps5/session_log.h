@@ -7,7 +7,62 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define SSU_RELEASE "1.0.6"
+#define SSU_RELEASE "1.0.7"
+
+/* Lifted code and plugins supply the reason. Never forward their strings
+ * to a log, even if the beginning looks like a known message. */
+static inline const char *ssu_trap_reason(const char *why) {
+    static const char *const known[] = {
+        "unsupported", "udf", "exception-generating instruction", "jump table miss",
+        "jump table could not be resolved statically", "fell off the end of a function",
+        "function not recompiled", "no code at call target",
+        "wrapped guest function missing from this build's modules"
+    };
+    if (why)
+        for (unsigned i = 0; i < sizeof known / sizeof *known; ++i)
+            if (!strcmp(why, known[i])) return known[i];
+    return "unclassified";
+}
+
+/* Only fixed classifications may leave the plugin's error dialog. Its
+ * details can contain account names, host paths or arbitrary private text. */
+static inline const char *ssu_plugin_error(const char *title, const char *detail) {
+    const char prefix[] = "ingame-dev has panicked";
+    if (strncmp(title, prefix, sizeof prefix - 1) && strncmp(detail, prefix, sizeof prefix - 1))
+        return "Plugin error dialog";
+    char sample[1501];
+    size_t n = 0;
+    while (n < sizeof sample - 1 && detail[n]) { sample[n] = detail[n]; ++n; }
+    sample[n] = 0;
+    if (strstr(sample, "ruzstd") || strstr(sample, "zstd_decoder"))
+        return "Ingame Dev panic in decompression";
+    if (strstr(sample, "smash-arc") || strstr(sample, "smash_arc"))
+        return "Ingame Dev panic in archive lookup";
+    if (strstr(sample, "motion_lib") || strstr(sample, "motion-lib"))
+        return "Ingame Dev panic in motion parsing";
+    if (strstr(sample, "PoisonError")) return "Ingame Dev panic on poisoned lock";
+    if (strstr(sample, "index out of bounds")) return "Ingame Dev panic on index bounds";
+    if (strstr(sample, "allocation of") || strstr(sample, "capacity overflow"))
+        return "Ingame Dev panic on allocation";
+    if (strstr(sample, "unwrap()")) return "Ingame Dev panic on unwrap";
+    return "Ingame Dev panic unclassified";
+}
+
+/* Bounded, nonblocking deduplication for fatal records only. An earlier
+ * reporter can be stuck. Preserve the first fault on another worker without
+ * writing thousands of entries for a single recursive shutdown. */
+enum { SSU_FAULT_WORKERS = 16 };
+typedef struct { uint32_t worker[SSU_FAULT_WORKERS]; } SsuFaultWorkers;
+static inline int ssu_first_worker_fault(SsuFaultWorkers *seen, uint32_t thread) {
+    if (!thread) thread = UINT32_MAX;
+    for (unsigned i = 0; i < SSU_FAULT_WORKERS; ++i) {
+        uint32_t empty = 0;
+        if (__atomic_compare_exchange_n(&seen->worker[i], &empty, thread, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 1;
+        if (empty == thread) return 0;
+    }
+    return 0;
+}
 
 /* The player and third-party libraries print arbitrary text, including pad
  * user IDs. Their FILE handles must never point at a log. If the null device

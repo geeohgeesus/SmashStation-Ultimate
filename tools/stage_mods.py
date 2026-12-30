@@ -6,9 +6,8 @@ stage_database_entries, stage_resource_redirection_entries) checked strictly and
     inherited), at most 96 rows.
 
 Everything fails closed: a file that is not exactly what is expected raises StageError and no row,
-tile or stages.bin comes from it. Nothing here touches stock rows or stock stage resources: a
-redirect is keyed by the NEW ui_stage_id, so picking the original stage keeps the original
-resources (tools/mods.py, tools/ps5/launcher/service_mods.py: local play only)."""
+tile or stages.bin comes from it. Redirects are keyed by a new ui_stage_id. A replacement
+may also edit the menu or series of an existing tile without creating a redirect."""
 import copy
 import json
 import re
@@ -21,6 +20,7 @@ ROW = struct.Struct("<8Q")
 MAX_ROWS = 96
 MAX_JSON = 64 * 1024
 MAX_ENTRIES = 32
+MAX_STOCK_EDITS = 256   # Menu edits don't consume any of the runtime redirect slots.
 STAGE_DB = "ui/param/database/ui_stage_db.prc"
 SERIES_DB = "ui/param/database/ui_series_db.prc"
 DB_ROOT = prc.hash40("db_root")
@@ -59,10 +59,19 @@ HASH = re.compile(r"^0x[0-9a-f]{1,10}$")
 # field: (kind, required). "set" fields go into the cloned row (with the row's own type for them).
 SERIES_FIELDS = {"ui_series_id": ("series", True), "clone_from_series_id": ("series", True),
                  "name_id": ("name", True), "disp_order": ("int", False), "disp_order_sound": ("int", False),
-                 "save_no": ("int", False), "is_dlc": ("bool", False), "is_use_amiibo_bg": ("bool", False)}
+                 "save_no": ("int", False), "is_dlc": ("bool", False), "is_use_amiibo_bg": ("bool", False),
+                 "shown_as_series_in_directory": ("bool", False), "is_patch": ("bool", False),
+                 "dlc_chara_id": ("character", False)}
+MUSIC_FIELDS = {"bgm_set_id": ("name", False), "bgm_setting_no": ("int", False),
+                "bgm_selector": ("bool", False)}
+SECRET_TARGETS = {"secret_stage_place_id": "stage_place_id", "secret_command_id": "secret_command_id",
+                  "secret_command_id_joycon": "secret_command_id_joycon"}
+STOCK_FIELDS = {"ui_stage_id": ("stage", True), "ui_series_id": ("series", False),
+                "disp_order": ("int", False), **MUSIC_FIELDS,
+                **{key: ("name", False) for key in SECRET_TARGETS}}
 STAGE_FIELDS = {"ui_stage_id": ("stage", True), "clone_from_ui_stage_id": ("stage", True),
                 "name_id": ("name", True), "ui_series_id": ("series", True), "disp_order": ("int", False),
-                "is_dlc": ("bool", False), "bgm_set_id": ("name", False), "bgm_setting_no": ("int", False),
+                "is_dlc": ("bool", False), **MUSIC_FIELDS,
                 "can_select": ("bool", False), "is_usable_flag": ("bool", False),
                 "is_usable_amiibo": ("bool", False)}
 NOT_COPIED = {"clone_from_series_id", "clone_from_ui_stage_id"}
@@ -105,7 +114,9 @@ def _value(kind, v, where):
         if type(v) is not bool:
             raise StageError(f"{where} must be true or false")
     else:
-        rx = {"stage": STAGE_ID, "series": SERIES_ID, "name": NAME}[kind]
+        if kind == "character" and v == "":
+            return v
+        rx = {"stage": STAGE_ID, "series": SERIES_ID, "name": NAME, "character": NAME}[kind]
         if type(v) is not str or not rx.match(v):
             raise StageError(f"{where} is not a valid {kind} id")
     return v
@@ -169,12 +180,34 @@ def parse(raw, label="database"):
     red_in = doc.get("stage_resource_redirection_entries")
     if type(series_in) is not list or len(series_in) > MAX_ENTRIES:
         raise StageError(f"{label}: series_database_entries must be a list of at most {MAX_ENTRIES}")
-    if type(stages_in) is not list or not 1 <= len(stages_in) <= MAX_ENTRIES:
-        raise StageError(f"{label}: stage_database_entries must be a list of 1 to {MAX_ENTRIES} entries")
-    if type(red_in) is not dict or not red_in:
+    if type(stages_in) is not list or not 1 <= len(stages_in) <= MAX_ENTRIES + MAX_STOCK_EDITS:
+        raise StageError(f"{label}: expected a non-empty list of stage entries within the database limits")
+    edits, stages, aliases = [], [], []
+    for i, e in enumerate(stages_in):
+        where = f"{label}: stage_database_entries[{i}]"
+        if not isinstance(e, dict) or not e.keys() <= STOCK_FIELDS.keys():
+            stages.append(_entry(e, STAGE_FIELDS, where))
+            continue
+        # Some layouts repeat the same setting under both stage_X and ui_stage_X.
+        # Never infer an ID from a short name alone or let it override a real row.
+        short = isinstance(e.get("ui_stage_id"), str) and e["ui_stage_id"].startswith("stage_")
+        if short:
+            e = dict(e, ui_stage_id="ui_" + e["ui_stage_id"])
+        edit = _entry(e, STOCK_FIELDS, where)
+        if len(edit) < 2 or (edit.keys() & MUSIC_FIELDS.keys() and "ui_series_id" not in edit):
+            raise StageError(f"{where}: incomplete stock stage edit")
+        if edit.keys() & SECRET_TARGETS.keys() and not SECRET_TARGETS.keys() <= edit.keys():
+            raise StageError(f"{where}: incomplete alternate stage selection")
+        (aliases if short else edits).append(edit)
+    if len(stages) > MAX_ENTRIES or len(edits) + len(aliases) > MAX_STOCK_EDITS:
+        raise StageError(f"{label}: at most {MAX_ENTRIES} added stages and {MAX_STOCK_EDITS} stock edits")
+    if len({e["ui_stage_id"] for e in aliases}) != len(aliases) or any(e not in edits for e in aliases):
+        raise StageError(f"{label}: short stage ID needs one identical full entry")
+    if not stages and "stage_resource_redirection_entries" not in doc:
+        red_in = {}
+    elif type(red_in) is not dict or not red_in:
         raise StageError(f"{label}: stage_resource_redirection_entries must be a non-empty object")
     series = [_entry(e, SERIES_FIELDS, f"{label}: series_database_entries[{i}]") for i, e in enumerate(series_in)]
-    stages = [_entry(e, STAGE_FIELDS, f"{label}: stage_database_entries[{i}]") for i, e in enumerate(stages_in)]
     seen = set()
     for e in series:
         if e["ui_series_id"] == e["clone_from_series_id"] or e["ui_series_id"] in seen:
@@ -185,6 +218,9 @@ def parse(raw, label="database"):
         if e["ui_stage_id"] == e["clone_from_ui_stage_id"] or e["ui_stage_id"] in by_id:
             raise StageError(f"{label}: {e['ui_stage_id']} is duplicated or clones itself")
         by_id[e["ui_stage_id"]] = e
+    edit_ids = {e["ui_stage_id"] for e in edits}
+    if len(edit_ids) != len(edits) or edit_ids.intersection(by_id):
+        raise StageError(f"{label}: duplicate stock stage edit")
     redirects = []
     for place, items in red_in.items():
         where = f"{label}: stage_resource_redirection_entries[{place!r}]"
@@ -223,20 +259,20 @@ def parse(raw, label="database"):
         missing = [f for f in REQUIRED_FORMS if (sid, f) not in pairs]
         if missing:
             raise StageError(f"{label}: {sid} has no {', '.join(missing)} resources (it would load the stage it clones)")
-    return {"series": series, "stages": stages, "redirects": redirects}
+    return {"series": series, "stages": stages, "redirects": redirects, "stock_edits": edits}
 
 
 def combine(parsed):
     """[(mod, file, parse())] of every enabled mod in order -> one plan; ids clashing across files fail."""
-    plan = {"series": [], "stages": [], "redirects": [], "sources": []}
+    plan = {"series": [], "stages": [], "redirects": [], "sources": [], "stock_edits": []}
     owner = {}
     for mod, path, one in parsed:
         if one is None:
             continue
-        for kind, key in (("series", "ui_series_id"), ("stages", "ui_stage_id")):
-            for e in one[kind]:
+        for kind, key in (("series", "ui_series_id"), ("stages", "ui_stage_id"), ("stock_edits", "ui_stage_id")):
+            for e in one.get(kind, ()):
                 if e[key] in owner:
-                    raise StageError(f"{mod}: {path}: {e[key]} is also added by {owner[e[key]]}")
+                    raise StageError(f"{mod}: {path}: {e[key]} is also defined by {owner[e[key]]}")
                 owner[e[key]] = f"{mod}: {path}"
                 plan[kind].append(e)
         plan["redirects"].extend(one["redirects"])
@@ -275,6 +311,11 @@ def check_stock(plan, stage_ids, series_ids):
         if hash40(e["clone_from_ui_stage_id"]) not in stage_ids:
             raise StageError(f"{e['clone_from_ui_stage_id']} (cloned by {e['ui_stage_id']}) is not one of the game's stages")
         if hash40(e["ui_series_id"]) not in series_ids | new_series:
+            raise StageError(f"{e['ui_stage_id']}: series {e['ui_series_id']} does not exist")
+    for e in plan.get("stock_edits", ()):
+        if hash40(e["ui_stage_id"]) not in stage_ids:
+            raise StageError(f"{e['ui_stage_id']}: a menu edit needs an existing stage")
+        if "ui_series_id" in e and hash40(e["ui_series_id"]) not in series_ids | new_series:
             raise StageError(f"{e['ui_stage_id']}: series {e['ui_series_id']} does not exist")
 
 
@@ -362,8 +403,7 @@ def _set(row, field, value):
 
 
 def apply_db(data, plan, kind):
-    """ui_stage_db.prc ("stage") or ui_series_db.prc ("series") bytes with the added rows appended,
-    each a copy of the stock row it clones with the entry's fields set; stock rows untouched."""
+    """Clone from untouched rows, then apply explicit menu edits to the overlay."""
     id_field, clone_field, entries = (("ui_stage_id", "clone_from_ui_stage_id", plan["stages"]) if kind == "stage"
                                       else ("ui_series_id", "clone_from_series_id", plan["series"]))
     root = prc.read(data)
@@ -376,6 +416,20 @@ def apply_db(data, plan, kind):
     for kind_, row in rows_param[1]:
         if kind_ == prc.STRUCT and dict(row).get(key, (0, None))[0] == prc.HASH:
             index.setdefault(dict(row)[key][1], row)
+    pending = []
+    if kind == "stage":
+        targets = {}
+        for edit in plan.get("stock_edits", ()):
+            original = index.get(hash40(edit["ui_stage_id"]))
+            if original is None:
+                raise StageError(f"{edit['ui_stage_id']} is not in the database")
+            for field, source in SECRET_TARGETS.items():
+                if field in edit:
+                    if source not in targets:
+                        targets[source] = {dict(row).get(hash40(source)) for row in index.values()}
+                    if (prc.HASH, hash40(edit[field])) not in targets[source]:
+                        raise StageError(f"{edit['ui_stage_id']}: unknown {field} {edit[field]}")
+            pending.append((original, edit))
     for e in entries:
         if hash40(e[id_field]) in index:
             raise StageError(f"{e[id_field]} is already in the database")
@@ -388,6 +442,10 @@ def apply_db(data, plan, kind):
                 _set(row, field, value)
         rows_param[1].append((prc.STRUCT, row))
         index[hash40(e[id_field])] = row
+    for original, edit in pending:
+        for field in STOCK_FIELDS:
+            if field != "ui_stage_id" and field in edit:
+                _set(original, field, edit[field])
     return prc.write(root)
 
 

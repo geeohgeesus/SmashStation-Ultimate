@@ -168,7 +168,8 @@ def strip_region(path):
     if not m or m.group(1).lower() not in REGIONS:
         return path, None
     return path[:m.start()] + path[m.end():], m.group(1).lower()
-SKIP_FILES = {"info.toml", "config.json", "preview.webp", "preview.png", "preview.jpg", "readme.txt", "readme.md"}
+SKIP_FILES = {"info.toml", "config.json", "preview.webp", "preview.png", "preview.jpg", "readme.txt", "readme.md",
+              "desktop.ini", "thumbs.db"}
 GAMEBANANA = "https://gamebanana.com/apiv11"
 
 
@@ -286,6 +287,20 @@ def arc_path(rel):
     return rel
 
 
+def _support_file(path):
+    """Bundled plugin settings, author backups and console setup files have no data.arc target."""
+    if path.startswith("configs/") and path.endswith(".toml"):
+        return True
+    if path.startswith("fighter/") and "_old/" in path:
+        return bool(re.match(r"fighter/[^/]+/motion/body/c[0-9]{2}_old/", path))
+    if path.startswith("atmosphere/contents/"):
+        parts = path.split("/", 3)
+        if len(parts) == 4 and parts[2].lower() == "01006a800016e000":
+            return (parts[3].startswith(("exefs/", "manual_html/"))
+                    or parts[3] in ("romfs/arcropolis.toml", "romfs_metadata.bin"))
+    return False
+
+
 def mod_files(folder):
     """(arc path, file) of every file a mod's folder holds (not its code plugins: plugins())."""
     out = []
@@ -296,7 +311,8 @@ def mod_files(folder):
                 continue
             full = os.path.join(dp, n)
             path = arc_path(os.path.relpath(full, folder))
-            if is_plugin(path) or path.split("/", 1)[0].lower() in PLUGIN_DATA or "/" not in path:
+            if (is_plugin(path) or path.split("/", 1)[0].lower() in PLUGIN_DATA
+                    or "/" not in path or _support_file(path)):
                 continue   # (and a file at the mod's top - victory.toml, config_param.toml: its plugins' settings, not data.arc's)
             out.append((path, full))
     return out
@@ -716,7 +732,10 @@ OWN_FILE = 0x1000000      # an info-to-data entry's last field for a file in its
 SHARED_INFO = 0x300000    # a file info's flags for a copy of another directory's file (a costume sharing c00's)
 REGIONAL_INFO = 0x18000   # a file info's flags for a file with one data per region or language
 TEXTURE_INFO = 0x1000
-SLOT = re.compile(r"/c\d\d(?=/|$)")
+# Directory slots also occur at the end of the name. Keep the separator in
+# the suffix so replacing c120 in c120/camera doesn't make c00camera.
+SLOT_DIR = re.compile(r"/c(\d{2,3})(?=/|$)")
+SLOT_FILE = re.compile(r"/c(\d{2,3})/")
 # fighters whose costume slots go together: one picked on the character select screen loads the others'
 # directories of the same slot (Pyra/Mythra and both together; Pokémon Trainer and the three; Ice Climbers)
 LINKED = [("eflame", "elight", "element"), ("ptrainer", "pzenigame", "pfushigisou", "plizardon"), ("popo", "nana")]
@@ -815,6 +834,43 @@ FIGHTER_PREFIXES = ("fighter/{}", "effect/fighter/{}", "camera/fighter/{}")
 LINK_DIR = 0x10000000   # a directory's flags for one that is another's (its folder entry names that directory)
 
 
+def _costume_sources(config):
+    """Group alternate slots by explicit same-file shares within one fighter."""
+    donors = {}
+    for src, dests in config.get("share-to-added", {}).items():
+        if not isinstance(src, str) or not src.startswith("fighter/"):
+            continue
+        old = SLOT_FILE.search(src)
+        if not old or int(old[1]) < 8:
+            continue
+        for dst in ([dests] if isinstance(dests, str) else dests):
+            new = SLOT_FILE.search(dst) if isinstance(dst, str) else None
+            if (not new or new[1] == old[1] or int(new[1]) < 8 or
+                    SLOT_FILE.sub("/c" + new[1] + "/", src, count=1) != dst):
+                continue
+            donors.setdefault((src.split("/", 2)[1], new[1]), set()).add(old[1])
+    return donors
+
+
+def resolve_file_shares(shares, file_index):
+    """Resolve aliases independently of path hash order. None means missing or cyclic."""
+    resolved, aliases = {}, {}
+    for start in shares:
+        trail, current = [], start
+        while current not in resolved:
+            value = file_index(current)
+            # A provisional None also marks a visit on the current chain. Following
+            # it back to itself stops the walk without allocating a fake file.
+            resolved[current] = value
+            if value is not None or current not in shares:
+                break
+            trail.append(current)
+            current = shares[current][1]
+        for key in trail:
+            aliases[key] = resolved[key] = resolved[current]
+    return aliases
+
+
 class Table:
     """data.arc's file table, to change: each of its tables a list of entries of its own, so files
     can be added (add_file); bytes() puts the table together again.
@@ -851,11 +907,13 @@ class Table:
         self.extra = bytes(t[arc.extra_at:])
         self.base_datas = self.count("datas")
         self.streams = None
+        self.new_streams = {}   # normalized BGM path -> (size, absolute data.arc offset)
         self.owned = None
         self.parents = None
         self.replaced = {}   # folder -> {data index: (stored bytes, size, flags)}
         self.added = {}      # folder -> [(data index, stored bytes, size, flags)], in the order they go
         self.new_files = {}  # directory -> [(path, bytes)]
+        self.extended_dirs = set()  # changed directories retained after payloads are released
         self.stage_dirs = set()  # original stage directories with new slots or localized imports
         self.new_paths = []  # (hash40, path index)
         self.dirs_by_hash = None
@@ -866,6 +924,9 @@ class Table:
         self.listed_in = {}     # file hash40 -> the directory config.json gives it to
         self.shares = {}        # new path hash40 -> (path, the hash40 of the file it is)
         self.notes = []         # what was left out, for the log
+        self.missing_shares = []
+        self.slot_donors = {}
+        self.texture_names = {}
         self.path_names = []    # the new paths (for the search section)
         self.ii_paths = None    # info index index -> how many paths name it
         self.path_infos = None  # path index -> (directory, info) of the directory's entry for it
@@ -959,11 +1020,19 @@ class Table:
         raw = self.arc.read(self.arc.file_section + self.arc._entry("folder_offsets", folder, "<Q")[0] + offset * 4, stored)
         return unzstd(raw, f"data entry {data}") if flags & 3 else raw
 
+    packs = None
+
+    def packed(self, raw, codec=None):
+        if self.packs is None or not raw:
+            return codec(raw) if codec else raw
+        mode = "raw" if codec is None else "stage" if codec is stage_compress else "game"
+        return self.packs.encode(raw, mode, codec)
+
     def replace(self, folder, data, raw, *, stage=False):
         """A file's new bytes (stored as the original is: zstd-compressed or not)."""
         flags = self.entry("datas", data, "<4I")[3]
         compress = stage_compress if stage else game_compress
-        stored = compress(raw) if flags & 3 else raw
+        stored = self.packed(raw, compress if flags & 3 else None)
         self.replaced.setdefault(folder, {})[data] = (stored, len(raw), flags)
 
     def sharers(self, path):
@@ -1175,9 +1244,9 @@ class Table:
     def like_dir(self, path):
         """The game's directory a new one is made like: the same path with another costume slot
         (c00 first: fighter/mario/c08 -> fighter/mario/c00), else Luigi's c00 (as ARCropolis)."""
-        if SLOT.search(path):
+        if SLOT_DIR.search(path):
             for k in range(8):
-                like = SLOT.sub(f"/c0{k}", path, count=1)
+                like = SLOT_DIR.sub(f"/c0{k}", path, count=1)
                 d = self.dir_index(hash40(like))
                 if d is not None and d not in self.new_dirs:
                     self.dir_names[d] = like
@@ -1207,9 +1276,12 @@ class Table:
             return None
         d = self.new_dir(h, hash40(path.rsplit("/", 1)[-1]), hash40(parent) if parent else 0, p, like, bool(base))
         self.dir_names_new[d] = path
-        m = SLOT.search(path)
-        if not base and m and SLOT.search(self.dir_path(like) or ""):
-            self.slots[d] = path[m.start() + 2:m.start() + 4]
+        m = SLOT_DIR.search(path)
+        if not base and m and SLOT_DIR.search(self.dir_path(like) or ""):
+            # The anonymous path reslotter only accepts equal-width names.
+            # Three-digit slots use their declared paths, never a truncated ID.
+            if len(m[1]) == 2:
+                self.slots[d] = m[1]
         return d
 
     def dir_path(self, d):
@@ -1237,9 +1309,56 @@ class Table:
             self.new_children.setdefault(p, []).append(h | d << 40)
         return d
 
+    def _slot_camera_destination(self, d, files):
+        """A cNN/camera link points to a camera/cNN directory, never to file data.
+
+        Some packs explicitly list their camera files on the link, reusing
+        c00's link record. Give the link a private target record and attach
+        the files to the corresponding new directory. Leave deliberate aliases
+        alone unless both sides and the listed camera paths agree.
+        """
+        if d not in self.based or not files:
+            return d
+        match = re.fullmatch(r"fighter/([^/]+)/c(\d{2,3})/camera", self.dir_names_new.get(d, ""))
+        if not match:
+            return d
+        fighter, slot = match.groups()
+        prefix = f"camera/fighter/{fighter}/c{slot}/"
+        if not all(isinstance(p, str) and p.startswith(prefix) for p in files):
+            return d
+        target = self.dir_index(hash40(f"fighter/{fighter}/camera/c{slot}"))
+        if target not in self.new_dirs or target in self.based:
+            return d
+        link = self.entry("dirs", d, "<QQQ7I")
+        if not (link[9] & LINK_DIR) or link[6] or self.entry("dirs", target, "<QQQ7I")[9] & LINK_DIR:
+            return d
+        source = self.entry("folder_offsets", link[0] >> 40, "<QIIIII")
+        # A pack can reuse a different stock colour for each slot, even
+        # though like_dir picks the first available colour as its template.
+        if source[4] or not any(
+            self.new_dirs[d] == self.dir_index(hash40(f"fighter/{fighter}/c0{k}/camera"))
+            and source[5] == self.dir_index(hash40(f"fighter/{fighter}/camera/c0{k}"))
+            for k in range(8)
+        ):
+            return d
+        folder = self.append("folder_offsets", "<QIIIII", 0, 0, 0, 0, 0, target)
+        self.put("dirs", d, "<QQQ7I", (link[0] & LOW40) | folder << 40, *link[1:])
+        # complete_files used to fill the unlisted target from its template.
+        # Keep those fallbacks for a listed clip the pack does not supply.
+        # Explicit shares and files supplied by the mod still take precedence.
+        like = self.dir_path(self.new_dirs[target])
+        if like:
+            template = "camera/fighter/" + fighter + "/" + like.rsplit("/", 1)[1] + "/"
+            for path in files:
+                donor = path_hash(template + path[len(prefix):])
+                if self.path_index_of(donor) is not None:
+                    self.shares.setdefault(path_hash(path), (path, donor))
+        return target
+
     def use_config(self, config):
         """ARCropolis' config.json (the turned-on mods', merged): new directories made now; files
         shared and given to directories when the files are committed."""
+        self.slot_donors = _costume_sources(config)
         for path in config.get("new-dir-infos", []):
             if self.add_dir(path) is None:
                 self.notes.append(f"new directory {path} not made")
@@ -1249,17 +1368,24 @@ class Table:
         self.keep_shared = {config_hash(p)[0] for p in config.get("unshare-blacklist", [])}
         for key in ("share-to-vanilla", "share-to-added"):
             for target, news in config.get(key, {}).items():
-                th, _ = config_hash(target)
+                th, source = config_hash(target)
                 for new in [news] if isinstance(news, str) else news:
                     nh, np = config_hash(new)
                     if np:   # (a path entry needs the path's own parts: a bare hash can't be one)
                         self.shares.setdefault(nh, (np, th))
+                        suffix = "_trans_nor.nutexb"
+                        if (source and source.startswith("fighter/") and np.startswith("fighter/") and source.endswith(suffix)
+                                and np.endswith(suffix) and self.shares[nh][1] == th):
+                            self.texture_names[nh] = (path_hash(source[:-len(suffix)] + "_nor_trans.nutexb"),
+                                                      path_hash(np[:-len(suffix)] + "_nor_trans.nutexb"))
         for dpath, files in config.get("new-dir-files", {}).items():
             d = self.dir_index(config_hash(dpath.strip("/") if isinstance(dpath, str) else dpath)[0])
             if d is None:
                 if files:
                     self.notes.append(f"new-dir-files: {dpath} isn't a directory")
                 continue
+            if STAGES:
+                d = self._slot_camera_destination(d, files)
             for f in files:
                 fh, fp = config_hash(f)
                 if fp and ONE_SLOT_EFFECT.match(fp) and not ONE_SLOT_PLUGIN:
@@ -1509,6 +1635,49 @@ class Table:
                 break
         return out
 
+    def _repair_slot_shares(self, own):
+        """Use only declared names and an unambiguous existing file. Never invent content."""
+        listed = self.listed_in
+        for d, entries in self.listed.items():
+            directory = self.dir_names_new.get(d, "")
+            if d not in self.new_dirs or not directory.startswith("fighter/"):
+                continue
+            for h, path in entries:
+                # Supplied bytes and explicit non-self aliases win.
+                if (not path or not path.startswith("fighter/") or h in own or
+                        (h in self.shares and self.shares[h][1] != h)):
+                    continue
+                slot = SLOT_FILE.search(path)
+                if not slot or int(slot[1]) < 8 or not directory.endswith("/c" + slot[1]):
+                    continue
+                choices = self.slot_donors.get((path.split("/", 2)[1], slot[1]), ())
+                matches = set()
+                for donor in choices:
+                    target = path_hash(SLOT_FILE.sub("/c" + donor + "/", path, count=1))
+                    if target in own and target in listed:
+                        matches.add(target)
+                if len(matches) == 1:
+                    self.shares[h] = (path, matches.pop())
+                elif not matches:
+                    # Same fallback as missing_shares for a listed file in a new slot.
+                    target = path_hash(SLOT_FILE.sub("/c00/", path, count=1))
+                    if self.path_index_of(target) is not None:
+                        self.shares[h] = (path, target)
+
+        # A reslotter can transpose two suffixes in both sides of an unused
+        # share. Suppress it only when the declared pair already resolves to
+        # real bytes under the other spelling and nothing uses the stale name.
+        if self.texture_names:
+            referenced = {target for _, target in self.shares.values()}
+            for h, (src, dst) in self.texture_names.items():
+                if h not in self.shares or h in referenced:
+                    continue
+                stale = self.shares[h][1]
+                if any(x in listed or x in own or self.path_index_of(x) is not None for x in (h, stale)):
+                    continue
+                if src in own and src in listed and dst in listed and self.shares.get(dst, (None, None))[1] == src:
+                    del self.shares[h]
+
     def complete_slots(self):
         """A new costume slot as the game's own are, whatever config.json leaves out (a reslotter's
         list of names misses some of the game's files): for a new fighter/<f>/cNN, each of the
@@ -1546,6 +1715,7 @@ class Table:
                     if self.dir_index(nh) is None:
                         self.slots[self.new_dir(nh, hash40(f"c{slot}"), self.entry("dirs", c, "<Q")[0] & LOW40, c, g, False)] = slot
                         self.notes.append(f"made {path.rsplit('/', 1)[0]}/<{hex(gh)}>: c{slot}, as config.json didn't")
+        positions = {}
         for d, slot in self.slots.items():
             like = self.new_dirs[d]
             dh = self.entry("dirs", d, "<Q")[0] & LOW40
@@ -1563,7 +1733,7 @@ class Table:
                 nh = reslot2(kh & LOW40, at, old, slot)
                 if nh not in kids and self.dir_index(nh) is None:
                     self.new_dir(nh, kname, dh, d, k, True)
-            self.complete_files(d, like, old, slot, known)
+            self.complete_files(d, like, old, slot, known, positions)
 
     def children(self, d):
         """A directory's child directories (the new ones too)."""
@@ -1571,7 +1741,7 @@ class Table:
         out = [self.entry("child_hashes", i, "<Q")[0] >> 40 for i in range(cstart, cstart + ccount)]
         return out + [v >> 40 for v in self.new_children.get(d, ())]
 
-    def complete_files(self, d, like, old, slot, known):
+    def complete_files(self, d, like, old, slot, known, positions):
         """The files of `like` new slot directory `d` has no path for (config.json's new-dir-files
         doesn't list them), shared to the game's (as share-to-vanilla would)."""
         have = {h for h, _p in self.listed.get(d, ())} | {hash40(p) for p, _r in self.new_files.get(d, ())}
@@ -1582,8 +1752,12 @@ class Table:
             h, ext, parent, name = v & LOW40, ext & LOW40, parent & LOW40, name & LOW40
             # (the place other slots of the game's have the file at - the most of them, as a name
             # can have digits of its own: def_light_001_col)
-            votes = {a: sum(reslot2(h, a, old, f"0{k}") in known for k in "01234567" if f"0{k}" != old) for a in range(1, h >> 32)}
-            at = max(votes, key=lambda a: (votes[a], a)) if votes and max(votes.values()) else None
+            # Every new costume using this template shares the same stock offsets.
+            if (h, old) not in positions:
+                votes = {a: sum(reslot2(h, a, old, f"0{k}") in known for k in "01234567" if f"0{k}" != old)
+                         for a in range(1, h >> 32)}
+                positions[h, old] = max(votes, key=lambda a: (votes[a], a)) if votes and max(votes.values()) else None
+            at = positions[h, old]
             if at is None:   # (no other slot has it: a file of this slot's only)
                 missing += 1
                 continue
@@ -1624,22 +1798,24 @@ class Table:
             for path, raw in sorted(self.new_files[d]):
                 ii = self.append("info_indices", "<2I", d, 0)
                 own[path_hash(path)] = (d, path, raw, self.new_path(path, ii), ii)
+        self._repair_slot_shares(own)
+
+        def file_index(h):
+            if h in own:
+                return own[h][4]
+            tp = self.path_index_of(h)
+            if tp is not None:
+                # Keep the original slot even when a mod unshared the stock file.
+                return self.vanilla_ii.get(tp, self.entry("paths", tp, "<Q")[0] >> 40)
+            return None
+
         shared = {}   # hash40 -> (path index, info index index) of a new path that is another file
-        for nh, (np, th) in sorted(self.shares.items()):
-            if nh in own or self.path_index_of(nh) is not None:
-                continue   # (the mod's own file, or the game's, wins)
-            if th in own:
-                tii = own[th][4]
-            elif th in shared:
-                tii = shared[th][1]
-            else:
-                tp = self.path_index_of(th)
-                if tp is None:
-                    self.notes.append(f"{np}: the file it shares isn't the game's or the mod's")
-                    continue
-                # (the game's file, not a mod's file unshared from it: a new costume's model is the
-                # game's c00 one, whatever a mod makes of c00's)
-                tii = self.vanilla_ii.get(tp, self.entry("paths", tp, "<Q")[0] >> 40)
+        for nh, tii in sorted(resolve_file_shares(self.shares, file_index).items()):
+            np, th = self.shares[nh]
+            if tii is None:
+                self.notes.append(f"{np}: the file it shares isn't the game's or the mod's")
+                self.missing_shares.append((nh, th))
+                continue
             shared[nh] = (self.new_path(np, tii) if isinstance(np, str) else self.new_path_hashed(nh, np, tii), tii)
 
         # each directory's new files, in order (the listed ones by path, then the rest)
@@ -1702,7 +1878,7 @@ class Table:
                     to_data = None
                     for r in raws:
                         if id(r) not in datas:
-                            stored = game_compress(r)
+                            stored = self.packed(r, game_compress)
                             datas[id(r)] = self.append("datas", "<4I", 0, len(stored), len(r), 3)
                             first = datas[id(r)] if first is None else first
                             self.added.setdefault(folder, []).append((datas[id(r)], stored, len(r), 3))
@@ -1722,7 +1898,7 @@ class Table:
                 # An unrelated file's generic flags cannot describe a texture.
                 default = TEXTURE_INFO if ext in ("nutexb", "eff") else sibling.get(None, 0x10)
                 fflags = sibling.get(hash40(ext), default)
-                stored = stage_compress(raw) if path.lower().startswith(STAGE_PATHS) else game_compress(raw)
+                stored = self.packed(raw, stage_compress if path.lower().startswith(STAGE_PATHS) else game_compress)
                 data = self.append("datas", "<4I", 0, len(stored), len(raw), 3)
                 first = data if first is None else first
                 to_data = self.append("info_to_datas", "<3I", folder, data, OWN_FILE)
@@ -1807,6 +1983,7 @@ class Table:
         for h, o in own.items():
             if h not in place:
                 self.notes.append(f"{o[1]}: in no directory")
+        self.extended_dirs = set(plans)
         self.new_files = {}
         self.unshared = {}
 
@@ -1856,9 +2033,58 @@ class Table:
         # (the game finds a directory by a binary search of its hash)
         self.tabs["dir_hash_to_info"] = bytearray(sorted_hashes(self.tabs["dir_hash_to_info"]))
         struct.pack_into("<I", self.head, self.arc.bucket_table - 8, fs[1])   # (the buckets' entry count)
-        fs[0] = len(self.head) + sum(len(v) for v in self.tabs.values()) + len(self.extra)
-        struct.pack_into("<22I", self.head, 0, *fs)
-        return bytes(self.head) + b"".join(self.tabs[name] for name in TABLES) + self.extra
+        head = self._stream_head() if self.new_streams else self.head
+        fs[0] = len(head) + sum(len(v) for v in self.tabs.values()) + len(self.extra)
+        struct.pack_into("<22I", head, 0, *fs)
+        return bytes(head) + b"".join(self.tabs[name] for name in TABLES) + self.extra
+
+    def _stream_head(self):
+        """Extend the BGM directory on serialization. All earlier edits (including
+        stock replacements) still use the original offsets in self.head."""
+        pos = 0x58 + self.arc.regions * 12
+        q, count, indices, datas = struct.unpack_from("<4I", self.head, pos)
+        extra = len(self.new_streams)
+        if max(count, indices, datas) + extra >= 1 << 24:
+            raise Error("Too many audio streams. Previous selection kept.")
+        groups = [struct.unpack_from("<QI", self.head, pos+16+12*i) for i in range(q)]
+        bgm = [i for i, (word, _) in enumerate(groups) if word & LOW40 == hash40("bgm")]
+        if len(bgm) != 1:
+            raise Error("Missing or ambiguous BGM directory. Previous selection kept.")
+        word, start = groups[bgm[0]]
+        at = start + (word >> 40)
+        if at > count:
+            raise Error("Invalid BGM directory. Previous selection kept.")
+        # A stream entry points into the variant index array. Preserve every
+        # existing data ID, including shared, localized movie and sound entries.
+        split = self.entry("stream_entries", at, "<QI")[0] >> 40 if at < count else indices
+        if split > indices:
+            raise Error("Invalid BGM variant range. Previous selection kept.")
+        head = self.head[:pos]
+        head += struct.pack("<4I", q, count+extra, indices+extra, datas+extra)
+        for i, (word, first) in enumerate(groups):
+            if i == bgm[0]:
+                word += extra << 40
+            elif first >= at:
+                first += extra
+            head += struct.pack("<QI", word, first)
+        items = [self.entry("stream_entries", i, "<QI") for i in range(count)]
+        items = [(word + ((extra << 40) if word >> 40 >= split else 0), flags) for word, flags in items]
+        keys = sorted(self.new_streams)
+        items[at:at] = [(hash40(path) | ((split+i) << 40), 0) for i, path in enumerate(keys)]
+        if len({word & LOW40 for word, _ in items}) != len(items):
+            raise Error("Duplicate BGM stream identifier. Previous selection kept.")
+        lookup = b"".join(struct.pack("<Q", (word & LOW40) | (i << 40))
+                          for i, (word, _) in enumerate(items))
+        head += sorted_hashes(lookup)
+        head += b"".join(struct.pack("<QI", *item) for item in items)
+        insert = self.arc.tab["stream_indices"][0] + split*4
+        end = self.arc.tab["stream_datas"][0] + datas*16
+        head += self.head[self.arc.tab["stream_indices"][0]:insert]
+        head += b"".join(struct.pack("<I", datas+i) for i in range(extra))
+        head += self.head[insert:end]
+        head += b"".join(struct.pack("<QQ", *self.new_streams[path]) for path in keys)
+        head += self.head[end:]   # group count and file buckets
+        return head
 
     def folder_files(self):
         """folder -> the file data entries in its chunk: the ones its info-to-data entries name
@@ -1939,7 +2165,51 @@ class Table:
             self.put("folder_offsets", folder, "<QIIIII", base - self.arc.file_section, max(0, decomp + grow),
                      end - base, start, count + len(added), res)
 
-    def pack_stage_links(self):
+    def _fighter_dirs(self, candidates):
+        """Fighter folders that gained payloads, including unshared files.
+
+        Use the destination directory. A transplanted effect lives under
+        effect/ on disk but its config can put it in fighter/<kind>/cmn.
+        """
+        root = hash40("fighter")
+        for d in candidates:
+            path, _, parent = self.entry("dirs", d, "<3Q")
+            if not self.added.get(path >> 40):
+                continue
+            seen = set()
+            parent &= LOW40
+            while parent and parent not in seen:
+                if parent == root:
+                    yield d
+                    break
+                seen.add(parent)
+                p = self.dir_index(parent)
+                if p is None:
+                    break
+                parent = self.entry("dirs", p, "<3Q")[2] & LOW40
+
+    def _extended_fighter_dirs(self):
+        return self._fighter_dirs(self.extended_dirs - self.new_dirs.keys())
+
+    def pack_resource_ranges(self):
+        """Make sequential and named lookups agree for the PS5 overlay."""
+        fighters = set(self._extended_fighter_dirs())
+        moved = self._extend_folder_ranges(self.stage_dirs | fighters)
+        self._pack_file_links(self.stage_dirs, fighter=False)
+        # New costumes have contiguous data slots from commit_files, but
+        # it allocates owned links before shared links. Their file order
+        # can interleave both. Pack the links without moving their data.
+        fresh = set()
+        for d in self._fighter_dirs(self.extended_dirs & self.new_dirs.keys()):
+            row = self.entry("dirs", d, "<QQQ7I")
+            if d in self.based or row[9] & LINK_DIR:
+                continue
+            _, _, _, first, count, _ = self.entry("folder_offsets", row[0] >> 40, "<QIIIII")
+            if first >= self.base_datas and count == row[6] and first + count <= self.count("datas"):
+                fresh.add(d)
+        self._pack_file_links((fighters & moved) | fresh, fighter=True)
+
+    def _pack_file_links(self, directories, *, fighter):
         """Keep the directory's file-to-data links in the same order as its files.
 
         An import localized in place points to a new link at the table tail.
@@ -1948,35 +2218,41 @@ class Table:
         final links after slot relocation, retaining other directories' links
         and the indices of the dependencies they still use.
         """
-        for d in sorted(self.stage_dirs):
+        for d in sorted(directories):
             directory = self.entry("dirs", d, "<QQQ7I")
             start, count = directory[5:7]
             if count < 2:
                 continue
             rows = [self.entry("infos", i, "<4I") for i in range(start, start + count)]
-            # These have per-language runs rather than one link per file.
-            if any(flags & REGIONAL_INFO for _, _, _, flags in rows):
+            # Fighter voice banks have a default followed by one link
+            # per region. Keep the other locale format and regional stage
+            # directories untouched.
+            skip = 0x10000 if fighter else REGIONAL_INFO
+            if any(flags & skip for _, _, _, flags in rows):
                 continue
-            if all(td == rows[0][2] + j for j, (_, _, td, _) in enumerate(rows)):
-                continue
+            runs = [self.arc.regions + 1 if flags & 0x8000 else 1 for _, _, _, flags in rows]
             end = self.count("info_to_datas")
-            if any(td >= end for _, _, td, _ in rows):
-                raise Error(f"stage directory {d} has an invalid file link")
+            if any(row[2] + n > end for row, n in zip(rows, runs)):
+                raise Error(f"{'fighter' if fighter else 'stage'} directory {d} has an invalid file link")
+            if all(rows[j][2] + runs[j] == rows[j+1][2] for j in range(count-1)):
+                continue
             for j, (p, ii, td, flags) in enumerate(rows):
-                link = self.entry("info_to_datas", td, "<3I")
-                index = self.append("info_to_datas", "<3I", *link)
+                index = self.count("info_to_datas")
+                for r in range(runs[j]):
+                    link = self.entry("info_to_datas", td + r, "<3I")
+                    self.append("info_to_datas", "<3I", *link)
                 self.put("infos", start + j, "<4I", p, ii, index, flags)
 
-    def extend_stage_ranges(self):
-        """Publish contiguous data records for extended, slot-based stage folders.
+    def _extend_folder_ranges(self, directories):
+        """Publish contiguous data records for extended slot-based folders.
 
         rebuild_folders places the bytes correctly but newly allocated records
         live at the table tail. Growing the old count in place includes records
         of the *next* folder. Copy metadata only, retaining any shared holes.
         Patch folders use a different index space and are not slot based.
         """
-        moves = {}
-        for d in sorted(self.stage_dirs):
+        moves, moved = {}, set()
+        for d in sorted(directories):
             directory = self.entry("dirs", d, "<QQQ7I")
             folder = directory[0] >> 40
             extra = self.added.get(folder)
@@ -1989,15 +2265,45 @@ class Table:
             indices = list(range(start, start + old)) + [data for data, *_ in extra]
             if not self.folder_files().get(folder, set()).issubset(indices):
                 continue
+            if len(set(indices)) != count:
+                continue
             first = self.count("datas")
             moves[folder] = {idx: self.append("datas", "<4I", *self.entry("datas", idx, "<4I"))
                              for idx in indices}
             self.put("folder_offsets", folder, "<QIIIII", off, size, stored, first, count, dep)
+            moved.add(d)
         if moves:
             for i, (folder, data, kind) in enumerate(struct.iter_unpack("<3I", self.tabs["info_to_datas"])):
                 if folder in moves and data in moves[folder]:
                     self.put("info_to_datas", i, "<3I", folder, moves[folder][data], kind)
             self.owned = None
+        return moved
+
+    def add_bgm(self, key, chosen, place):
+        """Register both members of a new music stream or leave both out.
+        Existing names always use the replacement path, even for a lone file."""
+        if not re.fullmatch(r"stream:/sound/bgm/[^/]+\.(?:nus3audio|nus3bank)", key):
+            return "stream"
+        stem = key.rsplit(".", 1)[0]
+        pair = [stem + ext for ext in (".nus3audio", ".nus3bank")]
+        for path in pair:
+            if len(path.encode()) > 255:
+                return "stream_name"
+            if self.stream_targets(path):
+                continue
+            if path not in chosen:
+                return "stream_pair"
+            src = chosen[path][1]
+            with open(src, "rb") as f:
+                header = f.read(12)
+            tag = b"AUDI" if path.endswith(".nus3audio") else b"BANK"
+            if (len(header) != 12 or header[:4] != b"NUS3" or header[8:] != tag
+                    or int.from_bytes(header[4:8], "little") + 8 > os.path.getsize(src)):
+                return "stream_format"
+        with open(chosen[key][1], "rb") as f:
+            data = f.read()
+        self.new_streams[key] = (len(data), place(self.packed(data), 0x10))
+        return None
 
     def stream_targets(self, path):
         """The stream-data entries of a stream: file (each of its variants), or None."""
@@ -2018,7 +2324,7 @@ class Table:
         return sorted(set(out))
 
 
-def mod_config(tree, names):
+def mod_config(tree, names, *, share_owners=None):
     """The turned-on mods' config.json (ARCropolis'), merged in their order: new-dir-infos,
     new-dir-infos-base, share-to-vanilla, share-to-added, new-dir-files (what a mod adding a costume
     slot has, as the reslotter writes it), unshare-blacklist (paths whose file stays shared)."""
@@ -2049,7 +2355,12 @@ def mod_config(tree, names):
         for key in ("share-to-vanilla", "share-to-added", "new-dir-files"):
             for k, v in (cfg.get(key) or {}).items():
                 have = out[key].setdefault(k, [])
-                have += [x for x in ([v] if isinstance(v, str) else v) if x not in have]
+                items = [v] if isinstance(v, str) else v
+                if share_owners is not None and key != "new-dir-files":
+                    target = config_hash(k)[0]
+                    for item in items:
+                        share_owners.setdefault((config_hash(item)[0], target), name)
+                have += [x for x in items if x not in have]
     return out
 
 
@@ -2343,13 +2654,13 @@ def stage_prepare(table, config, added, stage_files, log):
                                 lambda h, want: (table.dir_index(h) is not None if want == "dir" else
                                                  h in new_hashes or table.path_index_of(h) is not None))
         stage_mods.rows(plan)
-        if console is not None and hasattr(console, "progress"):
+        if plan["redirects"] and console is not None and hasattr(console, "progress"):
             import standalone
             stage_mods.verify_resource_rows(plan, os.path.join(standalone.ROOT, "player", "main.reloc.bin"))
     except (OSError, stage_mods.StageError, prc.Error, struct.error) as e:
         raise Error(f"added stages: {e}")
-    log(f"added stages: {', '.join(e['ui_stage_id'] for e in plan['stages'])} ({len(plan['redirects'])} redirected "
-        f"forms; local play only)")
+    log(f"stage database: {len(plan['stages'])} added, {len(plan['stock_edits'])} existing tiles edited, "
+        f"{len(plan['redirects'])} redirected forms")
     return plan
 
 
@@ -2376,7 +2687,7 @@ def stage_new_files(table, config, added):
 def write_stages(tree, plan):
     """<work>/stages.bin (tools/stage_mods.py's format) for a plan; without one, none (a stale one removed)."""
     path = os.path.join(tree.work, "stages.bin")
-    if not plan:
+    if not plan or not plan["redirects"]:
         if os.path.exists(path):
             os.remove(path)
         return
@@ -2417,6 +2728,8 @@ def plugin_file_callbacks(tree, table, log, *, only=None):
         f0, d0 = targets[0]
         if d0 in table.replaced.get(f0, {}):
             stored, _size, dflags = table.replaced[f0][d0]
+            if table.packs and hasattr(stored, "location"):
+                stored = table.packs.payload(stored)
             data = unzstd(stored, "a modded file") if dflags & 3 else stored
         else:
             data = table.original(f0, d0)
@@ -2772,9 +3085,6 @@ def select_screen_arcropolis(tree, on, log):
         f.writelines(h + "\n" for h in hidden)
 
 
-SLOT = re.compile(r"/c(\d{2,3})/")
-
-
 def missing_shares(tree, on, log, into=CHARACTERS):
     """With the real ARCropolis: files a mod's config.json lists as a new costume's (new-dir-files) that
     the mod doesn't ship and nothing shares to it (Sans' c120 lists Palutena's wings and portal and
@@ -2800,7 +3110,7 @@ def missing_shares(tree, on, log, into=CHARACTERS):
                     for path in files if isinstance(files, list) else []:
                         if path in shared or os.path.isfile(os.path.join(root, *path.split("/"))):
                             continue
-                        m = SLOT.search(path)
+                        m = SLOT_FILE.search(path)
                         source = path[:m.start()] + "/c00/" + path[m.end():] if m and int(m.group(1)) >= 8 else None
                         if source and game.locate(source) is not None and path not in shares.setdefault(source, []):
                             shares[source].append(path)
@@ -2832,14 +3142,25 @@ def _overlay_extents(base, meta_at, arc_at, start, end, src, head, aliases, comp
     """Map the logical extension to consecutive writes and unchanged base spans."""
     spans = []
     pos, physical = start, head
-    for where, original, n in sorted(aliases):
+    for alias in sorted(aliases):
+        where, original, n = alias[:3]
         boundary = arc_at + where
         if boundary < pos or n < 0 or boundary + n > end:
             raise Error("Invalid mod folder span")
         if boundary > pos:
             spans.append((pos, boundary, src, physical))
             physical += boundary - pos
-        spans += pieces(base, meta_at, arc_at + original, arc_at + original + n, boundary)
+        if len(alias) == 4:
+            # Consecutive resources in the same immutable pack read in one I/O.
+            source = alias[3]
+            if (spans and spans[-1][1] == boundary and spans[-1][2] == source and
+                    spans[-1][3] + boundary - spans[-1][0] == original):
+                first, _, _, offset = spans.pop()
+                spans.append((first, boundary+n, source, offset))
+            else:
+                spans.append((boundary, boundary+n, source, original))
+        else:
+            spans += pieces(base, meta_at, arc_at + original, arc_at + original + n, boundary)
         pos = boundary + n
         if not compact:
             physical += n
@@ -2849,6 +3170,18 @@ def _overlay_extents(base, meta_at, arc_at, start, end, src, head, aliases, comp
 
 
 def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progress=None, compact_overlay=False):
+    # Report phases without filenames or mod paths. Buffered write time is a
+    # subset of these phases, not a measurement of the drive's throughput.
+    phase_start = time.monotonic_ns()
+    write_ns = payload_bytes = 0
+
+    def completed_phase(phase):
+        nonlocal phase_start
+        if compact_overlay:
+            now = time.monotonic_ns()
+            log("Mod apply phase %s: %d ms" % (phase, (now-phase_start)//1000000))
+            phase_start = now
+
     def tracked(stage, items):
         if not progress or not items:
             yield from items
@@ -2876,7 +3209,13 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
     arc = Arc(lambda off, n: image.read(arc_at + off, n))
     log("reading the game's file table")
     table = Table(arc)
-    config = mod_config(tree, on)
+    packs = getattr(tree, "packs", None) if compact_overlay else None
+    if packs is not None:
+        if len(sources) != 1:
+            raise Error("Shared mod packs require a single base image")
+        table.packs = packs
+    share_owners = {} if compact_overlay else None
+    config = mod_config(tree, on, share_owners=share_owners)
     table.use_config(config)
     if config["new-fighters"]:   # (OpenSmash's own fighters under their own names: Table.clone_fighter)
         all_paths = sorted({p for n in on for p, _src in mod_files(os.path.join(tree.mods, n))})
@@ -2890,11 +3229,27 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
     patches = {}
     regional = {}   # path -> {region: (path, file, mod)}: whole files for one region (a later mod wins)
     stage_files = []   # (mod, path, file): database/*.json, read by stage_prepare (STAGES only)
+    # Compact per-folder results. Never put filenames or exception text in the reason codes.
+    outcomes = {name: {} for name in on}
+    announcer_digests = {}
+    linked_clips = set()
+    earlier = {}  # full replacements only. Keep the last source as the single physical winner.
+
+    def count_result(name, event):
+        if name in outcomes:
+            counts = outcomes[name]
+            counts[event] = counts.get(event, 0) + 1
+
+    def skip(name, path, reason):
+        skipped.setdefault(name, []).append(path)
+        count_result(name, reason)
+
     for name in on:
         for plugin in plugins(os.path.join(tree.mods, name)):
             log(f"{name}: {plugin} is a Skyline code plugin (a moveset, a new character...): recompiled into the game "
                 "(tools/skyline.py)")
         for path, src in mod_files(os.path.join(tree.mods, name)):
+            count_result(name, "resources")
             if STAGES and stage_mods.is_database(path):
                 stage_files.append((name, path, src))
                 continue
@@ -2903,12 +3258,19 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             if ext.lower() in PATCHES:
                 patches.setdefault((stem + PATCHES[ext.lower()]).lower(), []).append((path, src, name, region))
             elif region:   # (a whole file for one region: msg_name+us_en.msbt)
+                previous = regional.get(base.lower(), {}).get(region)
+                if previous and compact_overlay:
+                    earlier.setdefault((base.lower(), region), []).append(previous)
                 regional.setdefault(base.lower(), {})[region] = (path, src, name)
             else:
+                if compact_overlay and path.lower() in chosen:
+                    earlier.setdefault((path.lower(), ""), []).append(chosen[path.lower()])
                 chosen[path.lower()] = (path, src, name)
     # A full roster replacement can add many visible fighters without a plugin.
     # An explicit arrangement (including a 91+ layout pack) owns its own grid.
-    csk_entries = csk.load(tree.root)
+    csk_entries = getattr(tree, "ps5_registrations", None) if compact_overlay else None
+    if csk_entries is None:
+        csk_entries = csk.load(tree.root)
     roster_extra = 0
     if compact_overlay and "/".join(ARRANGEMENT) not in chosen:
         roster_extra = roster_additions(table, chosen, patches, regional, csk_entries)
@@ -2932,6 +3294,7 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
 
     def same_file(a, b):
         return a == b or filecmp.cmp(a, b, shallow=False)
+    completed_phase("index")
     HEAD = 0x100   # overlay: [0, 0x50) the RomFS header, [0x50, 0x88) data.arc's, from HEAD data.arc's new bytes
     grow_at = align(arc_size, 0x10)   # data.arc's new bytes start here (data.arc offsets)
     with open(tmp_path, "wb", buffering=2 * 1024 * 1024 if compact_overlay else -1) as out:
@@ -2941,13 +3304,26 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
         out.write(b"\0" * (grow_at - arc_size))
         at = grow_at
 
-        def place(data, a):
-            nonlocal at
+        def place(data, a, *, index=False):
+            nonlocal at, write_ns, payload_bytes
             pad = align(at, a) - at
+            if compact_overlay:
+                started = time.monotonic_ns()
             out.write(b"\0" * pad)
             at += pad
             where = at
+            if packs is not None and hasattr(data, "location"):
+                layer, offset = packs.place(data, separate=index)
+                # Keep the last index's real end in the archive header. Any
+                # padding after it belongs to the enclosing file system.
+                size = len(data) if index else align(len(data), 16)
+                aliases.append((where, offset, size, layer))
+                at += size
+                return where
             out.write(data)
+            if compact_overlay:
+                write_ns += time.monotonic_ns() - started
+                payload_bytes += len(data)
             at += len(data)
             return where
 
@@ -2982,11 +3358,16 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             if path.startswith("stream:/"):
                 targets = table.stream_targets(path)
                 if not targets:
-                    skipped.setdefault(name, []).append(path)
+                    why = table.add_bgm(key, chosen, place)
+                    if why:
+                        skip(name, path, why)
+                    else:
+                        added.setdefault(name, []).append(path)
+                        changed += 1
                     continue
                 with open(src, "rb") as f:
                     data = f.read()
-                where = place(data, 0x10)
+                where = place(table.packed(data), 0x10)
                 for d in targets:
                     table.put("stream_datas", d, "<QQ", len(data), where)
                 changed += 1
@@ -2995,14 +3376,14 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             with open(src, "rb") as f:
                 data = f.read()
             if targets is None and ONE_SLOT_EFFECT.match(path) and not ONE_SLOT_PLUGIN:
-                skipped.setdefault(name, []).append(path)
+                skip(name, path, "effects")
                 log(f"{name}: {path.rsplit('/', 1)[1]} left out: one-slot effects need the One Slot Effects plugin "
-                    "(not supported yet) - this costume uses the fighter's own effects")
+                    "- this costume uses the fighter's own effects")
                 continue
             if targets is None:   # a file the game doesn't have: added to its folder's directory
                 why = table.add_file(path, data)
                 if why:
-                    skipped.setdefault(name, []).append(path)
+                    skip(name, path, "folder")
                     log(f"{name}: {path} not added: {why}")
                 else:
                     added.setdefault(name, []).append(path)
@@ -3011,7 +3392,7 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             # file's buffer from that other one, so new bytes here overrun it - left as it is)
             targets = [(f, d) for f, d in targets if table.entry("datas", d, "<4I")[2]]
             if not targets:
-                skipped.setdefault(name, []).append(path)
+                skip(name, path, "empty_slot")
                 continue
             if compact_overlay and path.lower().startswith("stage/") and table.stage_replacement(path, data):
                 unshared += 1
@@ -3056,10 +3437,10 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
                 if any(p[0] == STAGE_MARK for p in plist):
                     raise Error(f"Missing stage database target: {key}")
                 for path, _src, name, _region in plist:
-                    skipped.setdefault(name, []).append(path)
+                    skip(name, path, "target")
                     log(f"{name}: {path} not merged: the game has no {key}")
                 for path, _src, name in mine.values():
-                    skipped.setdefault(name, []).append(path)
+                    skip(name, path, "target")
                     log(f"{name}: {path} left out: the game has no {key}")
                 continue
             if whole:
@@ -3076,7 +3457,7 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
                 if own:
                     with open(own[1], "rb") as f:
                         data = f.read()
-                    used.add(own[0])
+                    used.add((own[2], own[0]))
                 else:
                     data = whole_data if whole else table.original(folder, d)
                 for path, src, name, _region in todo:
@@ -3103,36 +3484,73 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
                             data = msbt.patch_bytes(data, patch)
                         else:
                             data = prc.patch_bytes(data, patch, xml=path.lower().endswith("xml"))
-                        used.add(path)
+                        used.add((name, path))
                     except (msbt.Error, prc.Error, ValueError, struct.error, ET.ParseError) as e:
                         # one patch that can't be merged is left out, the others still go in (as
                         # ARCropolis leaves out a patch it can't read): before, it stopped the whole apply
                         # (seen: a mod's ui_series_db.prcx against another mod's whole ui_series_db.prc)
-                        failed.add(path)
-                        skipped.setdefault(name, []).append(path)
+                        failed.add((name, path))
                         log(f"{name}: {path} left out: it can't be merged into {key}: {e}")
                 table.replace(folder, d, data)
             for path, _src, name, _region in plist:
-                if path in used:
+                if (name, path) in used:
                     merged.setdefault(name, []).append(path)
-                elif path not in failed and _src is not None:
-                    skipped.setdefault(name, []).append(path)
+                if (name, path) in failed:
+                    skip(name, path, "merge")
+                elif (name, path) not in used and _src is not None:
+                    skip(name, path, "region")
                     log(f"{name}: {path} left out: the game reads the {GAME_REGION} text of {key}")
             for path, _src, name in mine.values():
-                if path in used:
+                if (name, path) in used:
                     changed += 1
                 else:
-                    skipped.setdefault(name, []).append(path)
+                    skip(name, path, "region")
                     log(f"{name}: {path} left out: the game reads the {GAME_REGION} text of {key}")
         plugin_file_callbacks(tree, table, log)
+        if compact_overlay:
+            import announcer_check
+            import mod_packs
+            try:
+                banks, calls = announcer_check.merge(table, chosen, csk_entries, on, log)
+            except (ValueError, KeyError, IndexError, struct.error, SystemExit):
+                # A custom bank can have its own layout. Retain the original
+                # three tables and report the unlinked clips in the audit.
+                log("Announcer merge unavailable")
+            else:
+                announcer_digests = {k: mod_packs.digest(v) for k, v in banks.items()}
+                del banks
+                for path, _src, name in calls:
+                    linked_clips.add(path.lower())
+                    merged.setdefault(name, []).append(path)
+                    # A legacy vc_narration clip is an input to the bank.
+                    # It does not need its own directory in the game's archive.
+                    if path in skipped.get(name, ()) and outcomes[name].get("folder"):
+                        skipped[name].remove(path)
+                        outcomes[name]["folder"] -= 1
+                        if not skipped[name]:
+                            del skipped[name]
+                        if not outcomes[name]["folder"]:
+                            del outcomes[name]["folder"]
+                changed += len(announcer_digests)
+            try:
+                announcer_check.inspect(table, chosen, csk_entries, count_result, log)
+            except (Exception, SystemExit):
+                # A third-party resource reader can also raise its own error.
+                # This optional diagnostic must not invalidate the overlay.
+                log("Announcer index check unavailable")
         if table.kept_shared:
             log(f"{len(table.kept_shared)} file{'s' if len(table.kept_shared) > 1 else ''} kept shared with the fighter's other "
                 "costumes (made a costume's own, they'd stop those costumes' matches loading): the mod's version shows on "
                 "every costume that shares it - " + ", ".join(table.kept_shared[:3]) + (" ..." if len(table.kept_shared) > 3 else ""))
+        completed_phase("resources")
         if progress:
             progress("Building the file table")
         log(f"building the file table ({sum(len(v) for v in table.new_files.values())} new files)")
         table.commit_files(progress=progress)
+        if share_owners:
+            for pair in table.missing_shares:
+                count_result(share_owners.get(pair), "unresolved_share")
+            share_owners.clear()
         unlisted = [n for n in table.notes if n.endswith("listed in a new directory, but the mod doesn't have it")]
         for note in table.notes:
             if note not in unlisted:
@@ -3140,10 +3558,19 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
         if unlisted:   # (a reslotter's config often lists files the mod leaves out: harmless)
             log(f"config.json lists {len(unlisted)} file{'s' if len(unlisted) > 1 else ''} its mod doesn't have (left out)")
         log(f"laying out the changed folders ({len(set(table.replaced) | set(table.added))})")
+        completed_phase("packing")
         table.rebuild_folders(alias, place, progress=progress)
+        completed_phase("folders")
         if compact_overlay:
-            table.extend_stage_ranges()
-            table.pack_stage_links()
+            table.pack_resource_ranges()
+
+        def index_bytes(raw):
+            z = zstd_compress(raw)
+            return struct.pack("<4I", 0x10, len(raw), len(z), align(len(z), 4)) + z
+
+        def place_index(raw):
+            encoded = packs.encode(raw, "index", index_bytes) if packs else index_bytes(raw)
+            return place(encoded, 0x10, index=True)
 
         # the table (and the search section, with the new paths), then data.arc's new end
         hdr = list(arc.header)
@@ -3163,16 +3590,14 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
             if progress:
                 progress("Sorting the search index")
             t = search.to_bytes()
-            z = zstd_compress(t)
-            hdr[5] = place(struct.pack("<4I", 0x10, len(t), len(z), align(len(z), 4)) + z, 0x10)
+            hdr[5] = place_index(t)
         if progress:
             progress("Writing the file table")
         log("writing the new file table")
         t = table.to_bytes()
         if progress:
             progress("Compressing the file table")
-        z = zstd_compress(t)
-        table_at = place(struct.pack("<4I", 0x10, len(t), len(z), align(len(z), 4)) + z, 0x10)
+        table_at = place_index(t)
         new_arc_size = at
         hdr[4] = table_at
 
@@ -3200,6 +3625,14 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
         out.write(struct.pack("<10Q", *rhdr))
         out.write(struct.pack("<7Q", *hdr))
     replace_file(tmp_path, overlay_path)
+    if packs is not None:
+        packs.finish(log)
+        write_ns += packs.write_ns
+        payload_bytes += packs.disk_bytes
+    completed_phase("tables")
+    if compact_overlay:
+        log("Mod buffered writes: %d bytes in %d ms" % (payload_bytes, write_ns//1000000))
+        log("Mod audio streams added: %d" % len(table.new_streams))
 
     # the layer map: the game's, with the two headers, the new bytes and the tables from the overlay
     src = len(sources)
@@ -3218,19 +3651,32 @@ def _apply(tree, image, lines, state, on, log, open_image=RomfsImage, *, progres
     if progress:
         progress("Verifying changes")
     log("checking the modded files read back right")
+    completed_phase("mapping")
     stage_ranges = []
     verified_stages = check(cfg_text, {k: v for k, v in chosen.items()
-                                      if k not in patches and (not compact_overlay or k not in regional)},
+                                      if k not in patches and (not compact_overlay or k not in regional)
+                                      and k not in announcer_digests and k not in linked_clips},
                             skipped, added, tree, open_image, verify_stages=compact_overlay,
-                            stage_ranges=stage_ranges)
+                            stage_ranges=stage_ranges, announcer_digests=announcer_digests)
+    if announcer_digests:
+        log("Announcer tables verified 3")
+    completed_phase("verification")
     with open(tree.cfg + ".tmp", "w", encoding="utf-8") as f:
         f.write(cfg_text)
     replace_file(tree.cfg + ".tmp", tree.cfg)
     written = disk_size(overlay_path)
+    if packs is not None:
+        written += packs.disk_bytes
     write_stages(tree, stage_plan if STAGES else None)
     summary = {"mods": on, "files": changed, "added": added, "merged": merged, "skipped": skipped, "kept_shared": kept_shared,
                "bytes": written, "stage_checks": verified_stages, "roster_additions": roster_extra,
                "stages": [e["ui_stage_id"] for e in (stage_plan or {}).get("stages", [])]}
+    if compact_overlay:
+        if earlier:
+            from mod_feedback import record_shared
+            record_shared(earlier, chosen, regional, skipped, count_result)
+        summary["resource_results"] = outcomes
+        summary["shared_results"] = 1
     if stage_ranges:
         summary["stage_ranges"] = sorted(stage_ranges)
         summary["stage_texture_flags"] = 1
@@ -3277,7 +3723,50 @@ def misplaced_stage_textures(index, wanted):
     return offsets
 
 
-def check(cfg_text, chosen, skipped, added, tree, open_image=RomfsImage, *, verify_stages=False, stage_ranges=None):
+def check_bgm(arc, sources):
+    """Check the game's sorted lookup, quick directory and virtual file reads
+    for newly registered audio, before committing the replacement overlay."""
+    if not sources:
+        return
+    pos = 0x58 + arc.regions * 12
+    groups, count, indices, datas = struct.unpack_from("<4I", arc.t, pos)
+    ranges = [struct.unpack_from("<QI", arc.t, pos+16+12*i) for i in range(groups)]
+    bgm = [(first, first+(word >> 40)) for word, first in ranges if word & LOW40 == hash40("bgm")]
+    invalid = "Audio stream index check failed. Previous selection kept."
+    if len(bgm) != 1:
+        raise Error(invalid)
+    start, stop = bgm[0]
+    lookup = {}
+    last = -1
+    for i in range(count):
+        word, = arc._entry("stream_hash_to_entry", i, "<Q")
+        h, entry = word & LOW40, word >> 40
+        if h <= last or entry >= count or arc._entry("stream_entries", entry, "<Q")[0] & LOW40 != h:
+            raise Error(invalid)
+        lookup[h] = entry
+        last = h
+    for path, src in sources:
+        entry = lookup.get(hash40(path), -1)
+        if not start <= entry < stop:
+            raise Error(invalid)
+        word, flags = arc._entry("stream_entries", entry, "<QI")
+        if flags or word >> 40 >= indices:
+            raise Error(invalid)
+        data, = arc._entry("stream_indices", word >> 40, "<I")
+        if data >= datas:
+            raise Error(invalid)
+        size, offset = arc._entry("stream_datas", data, "<QQ")
+        if not size or size != os.path.getsize(src):
+            raise Error(invalid)
+        with open(src, "rb") as f:
+            for at in range(0, size, 1<<20):
+                n = min(1<<20, size-at)
+                if arc.read(offset+at, n) != f.read(n):
+                    raise Error("Audio stream data check failed. Previous selection kept.")
+
+
+def check(cfg_text, chosen, skipped, added, tree, open_image=RomfsImage, *, verify_stages=False,
+          stage_ranges=None, announcer_digests=None):
     """Read back new resources, a general sample and each PS5 stage substitution."""
     probe = os.path.join(tree.work, "check.cfg")
     with open(probe, "w", encoding="utf-8") as f:
@@ -3288,7 +3777,21 @@ def check(cfg_text, chosen, skipped, added, tree, open_image=RomfsImage, *, veri
         arc_at = next(o for p, o, _s in romfs_entries(image) if p == "data.arc")
         arc = Arc(lambda off, n: image.read(arc_at + off, n))
         bad = set(p for v in skipped.values() for p in v)
+        if announcer_digests:
+            import announcer_check
+            import mod_packs
+            # A read-only view of the newly packed archive avoids copying its
+            # 50+ MiB table to select the same language as the merger.
+            class Mounted(Table):
+                def __init__(self, arc):
+                    self.arc, self.head, self.entry = arc, arc.t, arc._entry
+                    self.replaced = {}
+            view = Mounted(arc)
+            for key, expected in announcer_digests.items():
+                if mod_packs.digest(announcer_check._resource(view, key)) != expected:
+                    raise Error("Announcer verification failed. Previous selection kept.")
         new = set(p for v in added.values() for p in v)
+        check_bgm(arc, [(p, src) for p, src, _ in chosen.values() if p in new and p.startswith("stream:/")])
         if verify_stages and misplaced_stage_textures(arc, added_stage_textures(added)):
             raise Error("Invalid stage texture flags. Previous selection kept.")
         checked = stages = 0

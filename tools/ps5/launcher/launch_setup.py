@@ -7,7 +7,6 @@ from contextlib import contextmanager
 
 from game_version import MAIN_BUILD_ID, REQUIRED, UPDATE_TITLE_VERSION
 from lift import Lifter
-from patch_metadata import patch_versions
 from launch_io import native, reader, report
 
 
@@ -64,51 +63,96 @@ def program_status(root):
     return "Game executable pending", None
 
 
+VERIFIED = "Version " + REQUIRED + " verified"
+# Result screen space is limited to two status lines and four action lines.
+UPDATE_HELP = {
+    "missing": ("Add the 13.0.5 update", "Place the 13.0.5 .nsp beside eboot.bin. Press X to retry."),
+    "addon": ("No update in the package", "Keep DLC in dlc/. Add the 13.0.5 .nsp beside eboot.bin."),
+    "different title": ("Update for a different game", "Use the Smash Ultimate 13.0.5 update. Press X to retry."),
+    "header": ("Unsupported update file", "Extract the original .nsp. Renaming an archive will not work."),
+    "unreadable": ("Cannot read the update", "Check the file transfer and folder access. Press X to retry."),
+    "metadata missing": ("Update metadata missing", "Use a complete .nsp with its original content metadata."),
+    "metadata invalid": ("Invalid or incomplete update", "Check the transfer and the original .nsp. Press X to retry."),
+    "old": ("Update older than 13.0.5", "Replace it with the Smash 13.0.5 .nsp. Press X to retry."),
+    "new": ("Update newer than 13.0.5", "SSU requires the Smash 13.0.5 .nsp. Press X to retry."),
+    "keys": ("Cannot open update metadata", "Check prod.keys beside eboot.bin and the update transfer."),
+    "program missing": ("Update program missing", "Use the full 13.0.5 .nsp with its program and metadata."),
+    "compressed": ("Compressed update program", "Use the uncompressed 13.0.5 update .nsp. Press X to retry."),
+    "ambiguous": ("Multiple update entries", "Keep one complete 13.0.5 update beside eboot.bin."),
+}
+
+
+def _find_update(paths, root, log=False):
+    from archive_program import best_reason, inspect_package, personal_keys
+    keys = None
+
+    def load_keys():
+        nonlocal keys
+        if keys is None:
+            keys = personal_keys(root, paths)
+        return keys
+
+    choice = None
+    sources = set()
+    failure = "missing"
+    for path in paths:
+        if not path.lower().endswith((".nsp", ".nsz")):
+            continue
+        ext = path[-4:].lower()
+        try:
+            with reader(path) as stream:
+                reason, program = inspect_package(stream, load_keys)
+                if log and program:
+                    report(f"Read {ext} metadata from a {stream.seek(0, 2)}-byte file")
+        except (OSError, ValueError, IndexError, KeyError, struct.error, ET.ParseError,
+                SystemExit, NotImplementedError, OverflowError) as error:
+            if log:
+                report(f"Reading {ext} metadata failed")
+            reason = "unreadable" if isinstance(error, OSError) else "metadata invalid"
+            program = None
+        if program:
+            if choice is not None:
+                # 1.0.6 ignored packages without XML. Keep its choice when a
+                # newly visible copy names exactly the same program and size.
+                previous = choice[1]
+                if reason in sources or (program[0], program[1][1]) != (previous[0], previous[1][1]):
+                    failure, choice = "ambiguous", None
+                    break
+            if choice is None or reason == "xml":
+                choice = path, program
+            sources.add(reason)
+        else:
+            failure = best_reason(failure, reason)
+    if log:
+        outcome = "verified " + ("xml" if "xml" in sources else "embedded") if choice else failure
+        report("Update check: " + outcome)
+    return (VERIFIED, choice) if choice else (UPDATE_HELP[failure][0], None)
+
+
 def inspect_inputs(root="/app0", check_prepared=True):
     base = "Add the extracted .xci game backup"
-    update = "Add the 13.0.5 update"
     program = program_status(root)[0] if check_prepared else "Checking the update"
-    for path in backup_paths(root):
-        ext = os.path.splitext(path)[1].lower()
-        if ext not in (".xci", ".nsp", ".nsz"):
+    paths = list(backup_paths(root))
+    for path in paths:
+        if not path.lower().endswith(".xci"):
             continue
         try:
             with reader(path) as stream:
-                size = stream.seek(0, 2)
-                stream.seek(0)
-                head = stream.read(0x104)
-                if ext == ".xci" and head[0x100:0x104] == b"HEAD":
+                stream.seek(0x100)
+                if stream.read(4) == b"HEAD":
                     base = "Game card image located"
-                elif head[:4] == b"PFS0":
-                    versions = patch_versions(stream, size)
-                    if UPDATE_TITLE_VERSION in versions:
-                        update = "Version " + REQUIRED + " verified"
-                    elif versions and not update.endswith("verified"):
-                        update = "An older update was found"
-                report(f"Read {ext} metadata from a {size}-byte file")
-        except (OSError, ValueError, struct.error, ET.ParseError) as error:
-            report(f"Reading {ext} metadata failed")
-            if ext == ".xci" and base.startswith("Add"):
-                base = "Could not read game backup"
-            if ext in (".nsp", ".nsz") and update.startswith("Add"):
-                update = "Could not read game update"
+                    report(f"Read .xci metadata from a {stream.seek(0, 2)}-byte file")
+                    break
+                base = "Invalid game card image"
+        except (OSError, ValueError, struct.error):
+            report("Reading .xci metadata failed")
+            base = "Could not read game backup"
+    update, _ = _find_update(paths, root, log=True)
     return base, update, program
 
 
-def selected_update(selected):
-    from archive_program import update_program
-    matches = []
-    for path in selected:
-        if not path.lower().endswith((".nsp", ".nsz")):
-            continue
-        try:
-            with reader(path) as stream:
-                program = update_program(stream)
-        except (ValueError, OSError, ET.ParseError, struct.error):
-            continue
-        if program:
-            matches.append((path, program))
-    return matches[0] if len(matches) == 1 else None
+def selected_update(selected, root="/app0"):
+    return _find_update(selected, root)[1]
 
 
 def _scan_optional_dlc(root, paths, keys, folder):
@@ -122,6 +166,38 @@ def _scan_optional_dlc(root, paths, keys, folder):
         report("DLC scan interrupted. Keeping the previous list.")
 
 
+def _player_resources(image, base, info, backend, menu_text):
+    from service_mods import gamebanana_menu, player_directory
+    needs_lists = getattr(image, "needs_motion_lists", False)
+    if not (menu_text or needs_lists):
+        return image
+    selected = image
+    directory = None
+    try:
+        root, length, directory = player_directory(image)
+        if menu_text:
+            selected = gamebanana_menu(image, backend, root, directory)
+    except (Exception, SystemExit) as error:
+        report("Keeping original menu text (%s)" % type(error).__name__)
+    if needs_lists:
+        from game_assets import mounted_motion_reader, stock_motion_reader
+        try:
+            # Use the same generation for the directory, offsets and actual bytes.
+            # A menu text wrapper must not hide the original mount's plugin flag.
+            if directory is None:
+                raise ValueError("No mounted file directory")
+            selected.stock_motion = mounted_motion_reader(image, root, length, backend, directory)
+            report("Mounted fighter motion directory ready")
+        except (Exception, SystemExit) as error:
+            report("Mounted fighter motion directory unavailable (%s)" % type(error).__name__)
+            try:
+                selected.stock_motion = stock_motion_reader(base, info, backend)
+                report("Stock fighter motion directory ready")
+            except (Exception, SystemExit) as error:
+                report("Stock fighter motion directory unavailable (%s)" % type(error).__name__)
+    return selected
+
+
 @contextmanager
 def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
     from addons import apply_base_roster
@@ -129,7 +205,7 @@ def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
     from game_assets import open_updated_image, resource_info
     from game_card import card_filesystem, open_card
     paths = list(backup_paths(root))
-    match = selected_update(paths)
+    match = selected_update(paths, root)
     if match is None:
         raise ValueError("Select one readable 13.0.5 update package")
     path, program = match
@@ -155,32 +231,38 @@ def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
             info = resource_info(image, native)
             report(f"Player opened data.arc from the selected backup and update ({info['size']} bytes)")
             if with_mods:
-                from service_mods import gamebanana_menu, mount
-                with mount(image) as selected:
+                from service_mods import mount
+                with mount(image) as mounted:
+                    selected = _player_resources(mounted, image, info, native,
+                                                 not os.path.isfile('/data/opensmash/original-menu-text.enabled'))
                     try:
-                        if not os.path.isfile('/data/opensmash/original-menu-text.enabled'):
-                            selected = gamebanana_menu(selected, native)
-                    except (Exception, SystemExit) as error:
-                        report("Keeping original menu text (%s)" % type(error).__name__)
-                    yield selected
+                        yield selected
+                    finally:
+                        # All native file handles have been released by this point.
+                        # Drop borrowed buffers and break the reader -> image cycle.
+                        if hasattr(selected, "stock_motion"):
+                            del selected.stock_motion
             else:
                 yield image
 
 
 def build_from_backup(base_status, update_status, root="/app0", folder="/data/opensmash/build/13.0.5", *, full=False):
+    if base_status != "Game card image located":
+        return "Game executable pending", "Place the extracted Smash .xci beside the app"
+    if update_status != VERIFIED:
+        for status, action in UPDATE_HELP.values():
+            if update_status == status:
+                return "Game executable pending", action
+        return "Game executable pending", UPDATE_HELP["missing"][1]
     from archive_program import UpdateExeFS, personal_keys
     from build_identity import COMPILER_ABI, FIGHTER_ABI, PLAYER_ABI
     from fighter_build import build_stock, selected_modules
     from player_files import prepare_player
     from startup_program import build_program
-    if base_status != "Game card image located":
-        return "Game executable pending", "Place the extracted Smash .xci beside the app"
-    if update_status != "Version " + REQUIRED + " verified":
-        return "Game executable pending", "Add your 13.0.5 update package, then press X"
     selected = list(backup_paths(root))
-    match = selected_update(selected)
+    current, match = _find_update(selected, root, log=False)
     if match is None:
-        return "Game executable pending", "Select one readable 13.0.5 update package"
+        return "Game executable pending", current + ". Press X to rescan."
     path, program = match
     with reader(path) as stream:
         native.progress("Opening the verified update's executable files")
@@ -197,9 +279,11 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
             import standalone
             if standalone.build(archive, root, selected, keys, native, folder):
                 import skyline_player
+                step = "stage and roster setup"
                 try:
                     import service_mods
                     service_mods.refresh_stage_layout(native)
+                    step = "Skyline startup"
                     skyline_player.prepare(archive, root, selected, keys, native, folder)
                 except (Exception, SystemExit) as error:
                     if os.environ.get("OPENSMASH_SESSION_MODE") != "local":
@@ -207,6 +291,13 @@ def build_from_backup(base_status, update_status, root="/app0", folder="/data/op
                     os.environ.pop("SSU_SKYLINE_GENERATION", None)
                     os.environ["SSU_PLAYER_DIR"] = os.path.join(folder, "player")
                     os.environ["SSU_PLUGIN_RECOVERY"] = "1"
+                    # Session-only diagnostics use fixed categories, never raw exception paths.
+                    import errno
+                    reason = ("Console storage is full." if isinstance(error, OSError) and error.errno == errno.ENOSPC else
+                              "A file is missing." if isinstance(error, FileNotFoundError) else
+                              "Insufficient memory." if isinstance(error, MemoryError) else
+                              "A file could not be read or written." if isinstance(error, OSError) else "")
+                    os.environ["SSU_RECOVERY_STEP"] = (step + " failed. " + reason).strip()
                     report("Skyline startup failed. Using the verified local game without mods")
                     native.progress("Plugin build failed. Opening without mods. See launch.log")
                 return "Console build verified", "Ready to play"
@@ -232,6 +323,7 @@ def console_player(base, update):
     # Only prepare online services after the linked player and mod set agree.
     os.environ["OPENSMASH_SESSION_MODE"] = "local"
     os.environ.pop("SSU_PLUGIN_RECOVERY", None)
+    os.environ.pop("SSU_RECOVERY_STEP", None)
     os.environ.pop("SSU_SKYLINE_GENERATION", None)
     os.environ["SSU_PLAYER_DIR"] = os.path.join(standalone.ROOT, "player")
     os.makedirs(os.environ["SSU_PLAYER_DIR"], exist_ok=True)

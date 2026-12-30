@@ -13,15 +13,25 @@ void opensmash_log(const char *, ...);
 
 void *opensmash_compile_unit(const char *source, size_t length, size_t *out_size, int cpp, int compact) {
     const char *path = cpp ? "/br/entry.cpp" : "/br/entry.c";
+    /* full_program tags only bounded battle units. The marker is also part
+     * of the unit cache digest. Keep the same FP semantics in every mode. */
+    static const char prefix[] = "#define SSU_BATTLE_MATH 1\n";
+    int battle = compact && length >= sizeof(prefix) - 1 &&
+                 !memcmp(source, prefix, sizeof(prefix) - 1);
     const char *args[50] = {
         "-triple", "x86_64-sie-ps5", "-emit-obj", "-mrelocation-model", "pic", "-pic-level", "2",
-        "-target-cpu", "znver2", "-ffp-contract=off", "-femulated-tls", "-O1",
+        "-target-cpu", "znver2", "-ffp-contract=off", "-femulated-tls", battle ? "-O2" : "-O1",
         "-I/br/game", "-isystem", "/br/cxx", "-isystem", "/br/include",
         "-isystem", "/br/builtin", "-Wno-unreachable-code-generic-assoc", "-fgnuc-version=4.2.1",
         "-o", "/br/entry.o"
     };
     int nargs = 0;
     while (args[nargs]) ++nargs;
+    if (battle) {
+        args[nargs++] = "-relaxed-aliasing";
+        args[nargs++] = "-vectorize-slp";
+        args[nargs++] = "-vectorize-loops";
+    }
     args[nargs++] = cpp ? "-std=gnu++20" : "-std=gnu11";
     if (cpp)
         args[nargs++] = "-fcxx-exceptions";

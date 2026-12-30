@@ -89,13 +89,59 @@ def stage(receipt, generation):
     write_atomic(os.path.join(target, "callbacks.applied"), json.dumps(receipt).encode())
 
 
+def ordered_registrations(names):
+    # Only carry registrations belonging to a currently enabled plugin.
+    path = os.path.join(directory(), "csk.json")
+    try:
+        rows = json.loads(_read(path, 2 << 20))
+    except FileNotFoundError:
+        return []
+    if not isinstance(rows, list):
+        raise ValueError("Invalid character registrations")
+    # This file comes from the previous run. Follow the newly selected order,
+    # keeping the registration order inside each plugin and ignoring old ones.
+    by_plugin = {name: [] for name in names}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("plugin"), str):
+            continue
+        bucket = by_plugin.get(row["plugin"])
+        if bucket is None:
+            continue
+        if row.get("kind") in ("ui_chara_db", "ui_layout_db"):
+            bucket.append(row)
+        elif row.get("kind") == "narration" and isinstance(row.get("label"), str) and re.fullmatch(
+                r"vc_narration_characall_[A-Za-z0-9_-]{1,80}", row["label"]):
+            bucket.append({key: row[key] for key in ("kind", "plugin", "label")})
+    return [row for bucket in by_plugin.values() for row in bucket]
+
+
+def stage_roster(tree, names):
+    # Keep the raw CSK receipt for the linked player's equality checks.
+    # This ordered view feeds only the resource overlay, never compilation.
+    tree.ps5_registrations = ordered_registrations(names)
+    if tree.ps5_registrations:
+        folder = os.path.join(tree.root, "dump", "skyline")
+        os.makedirs(folder, exist_ok=True)
+        write_atomic(os.path.join(folder, "roster.applied"),
+                     json.dumps(tree.ps5_registrations, separators=(",", ":")).encode())
+
+
 def changed(receipt, generation):
     path = os.path.join(generation, "dump", "skyline", "callbacks.applied")
     try:
         applied = json.loads(_read(path, 2 << 20))
     except FileNotFoundError:
         applied = None
-    return applied != receipt
+    if applied != receipt:
+        return True
+    if not _current or not _current["names"]:
+        return False
+    path = os.path.join(generation, "dump", "skyline", "roster.applied")
+    try:
+        roster = json.loads(_read(path, 4 << 20))
+    except FileNotFoundError:
+        roster = []
+    return roster != ordered_registrations(_current["names"])
 
 
 def arm(generation):

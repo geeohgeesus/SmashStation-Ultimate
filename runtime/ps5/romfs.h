@@ -3,6 +3,9 @@
 #include <stdint.h>
 
 typedef int (*Ps5RomRead)(void *source, uint64_t offset, void *dst, size_t bytes);
+/* The owner keeps the immutable bytes alive until unmount, including aliases. */
+typedef const unsigned char *(*Ps5StockMotion)(const char *relative, size_t *size);
+extern Ps5StockMotion ps5_stock_motion;
 
 /* The launcher owns source for the lifetime of a game. Attach and detach only while
  * there are no guest threads or file handles using the filesystem. */

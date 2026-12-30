@@ -48,6 +48,18 @@
 
 #include "host.h"
 #include "frame_hooks.h"
+#ifdef __PROSPERO__
+#include "display.h"
+#include "gpu_menu.h"
+#include "input_seq.h"
+#include "ps5/frame_profile.h"
+#include "ps5/refresh_accounting.h"
+extern volatile LONG rb_fast;
+extern int rb_on;
+int rb_net_fixed_clock(void);
+int rb_net_fight_now(void);
+int rb_vi_catchup(void);
+#endif
 
 #define FR_STEP  0x710523d004ull   /* u32: the frame scheduler's step, sixtieths of a refresh (60: a logic frame a refresh) */
 #define FR_SPEED 0x710593b444ull   /* u32: the game speed's index into FR_TABLE (0: normal) */
@@ -92,6 +104,34 @@ static u32 game_step(void) {
     u32 speed = ld32(FR_SPEED);
     return speed < 8 ? ld32(FR_TABLE + 4 * (u64)speed) : 60;
 }
+
+#ifdef __PROSPERO__
+/* Two adjacent frame ends can see refresh deltas of 0 and 2. The first
+ * already ran one step. The unsigned missed-refresh count cannot express
+ * that advance. Use the timestamp sampled by frame_end_after. The fight
+ * hook calls us only once it knows both sides of a round transition.
+ * Only display-paced 60 Hz frames qualify. A fixed clock, replay or
+ * rollback owns its own reports, independent of display pacing. */
+void ps5_account_refresh(const u64 args[8], int active) {
+    static struct Ps5RefreshClock clock;
+    if (!active || !last_ns || rt_refresh_mult != 1 || written || !args[2] ||
+        rb_on || rb_fast || rb_net_fixed_clock() || rb_net_fight_now() || rb_vi_catchup() ||
+        input_seq_on() || menu_is_open() || display_speed() != 1.0 ||
+        !checked() || ld32(FR_SPEED) || ld32(FR_STEP) != 60) goto reset;
+    u64 raw = ld64(args[2]);
+    u32 status = raw && args[0] ? ld32(args[0]) : 0;
+    if (status && status != 0xF0044007u && status != 0xF0044005u) goto reset;
+    u64 kept = ps5_elapsed_misses(&clock, last_ns, raw);
+    ps5_refresh_charge(raw, kept);
+    if (raw != kept) {
+        st64(args[2], kept);
+        if (!kept && status) st32(args[0], 0);
+    }
+    return;
+reset:
+    clock = (struct Ps5RefreshClock){0};
+}
+#endif
 
 static void frame_end_after(Cpu *c, const u64 args[8], void *ctx) {
     (void)c; (void)ctx;

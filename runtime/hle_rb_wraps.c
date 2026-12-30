@@ -23,7 +23,12 @@ HLE_WRAP(7103549720) { rb_job_kick(c, f_7103549720_orig); }
 /* The main loop's presentation callees, by group (SSBU_RB_LITE): each returns `ret` when a
  * re-run frame leaves it out. 1 camera, 2 UI, 4 lighting, 8 render layers, 16 recorder,
  * 32 dynamic resolution, 64 the effect emitters' tick. */
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+void ps5_time_presentation(Cpu *c, GuestFn *run, unsigned group);
+#define LITE(a, group, ret) do { if (rb_lite_skip(c, group)) { c->x[0] = (ret); return; } ps5_time_presentation(c, f_##a##_orig, group); } while (0)
+#else
 #define LITE(a, group, ret) do { if (rb_lite_skip(c, group)) { c->x[0] = (ret); return; } f_##a##_orig(c); } while (0)
+#endif
 /* signature: 16 words, sha256 f789212bc42da8c1 */
 HLE_WRAP(710361d5f0) { LITE(710361d5f0, 1, 0); }
 /* signature: 16 words, sha256 e34905d68bcf5199 */

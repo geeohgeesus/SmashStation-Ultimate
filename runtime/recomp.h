@@ -588,6 +588,28 @@ static inline u64 rt_sshl(i64 a, i8 sh, int esize) {
 }
 
 static inline void rt_tbl(Cpu *c, int rd, int rn, int len, int rm, int q, int tbx) {
+#if defined(SSU_BATTLE_MATH) && defined(__SSSE3__) && defined(__clang__)
+    /* PSHUFB wraps indexes 16..127. Mask them out for each table register
+     * before combining results. Read every input before writing rd, including
+     * overlapping TBL/TBX operands and tables that wrap at register 31. */
+    typedef u8 Bytes __attribute__((vector_size(16)));
+    typedef char Shuffle __attribute__((vector_size(16)));
+    Bytes index, result = {0};
+    memcpy(&index, &c->v[rm], 16);
+    if (tbx) {
+        memcpy(&result, &c->v[rd], 16);
+        result &= (Bytes)(index >= (u8)(16 * len));
+    }
+    for (int i = 0; i < len; i++) {
+        Shuffle src;
+        memcpy(&src, &c->v[(rn + i) & 31], 16);
+        Bytes offset = index - (u8)(16 * i);
+        Bytes mask = offset | (Bytes)(offset >= (u8)16);
+        result |= (Bytes)__builtin_ia32_pshufb128(src, (Shuffle)mask);
+    }
+    memcpy(&c->v[rd], &result, 16);
+    if (!q) c->v[rd].d[1] = 0;
+#else
     u8 table[64];
     for (int i = 0; i < len; i++) memcpy(table + 16 * i, &c->v[(rn + i) & 31], 16);
     V128 idx = c->v[rm], r = c->v[rd];
@@ -598,11 +620,28 @@ static inline void rt_tbl(Cpu *c, int rd, int rn, int len, int rm, int q, int tb
     }
     if (!q) r.d[1] = 0;
     c->v[rd] = r;
+#endif
 }
 
 /* ld1-ld4 / st1-st4 over whole registers: `selem` registers are interleaved per element,
  * `rpt` repeats that for consecutive registers. */
 static inline void rt_ldst_multi(Cpu *c, int load, int rt, int rpt, int selem, int ebytes, int q, u64 addr) {
+#if defined(SSU_BATTLE_MATH)
+    /* LD1/ST1 have no interleaving. Each register is a contiguous block. */
+    if (selem == 1) {
+        unsigned width = 8u << q;
+        for (int i = 0; i < rpt; i++, addr += width) {
+            V128 *v = &c->v[(rt + i) & 31];
+            if (load) {
+                memcpy(v, RT_HOST(addr), width);
+                if (!q) v->d[1] = 0;
+            } else {
+                memcpy(RT_HOST(addr), v, width);
+            }
+        }
+        return;
+    }
+#endif
     int elements = (8 << q) / ebytes;
     for (int r = 0; r < rpt; r++)
         for (int e = 0; e < elements; e++)

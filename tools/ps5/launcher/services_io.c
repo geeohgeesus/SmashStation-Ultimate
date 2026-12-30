@@ -96,11 +96,12 @@ static void mod_text(char *out, size_t size, const char *in) {
 
 PyObject *smash_mod_view(PyObject *self, PyObject *args) {
     Ps5ServiceView v = {0};
-    PyObject *cards, *rows, *warnings = NULL;
+    PyObject *cards, *rows, *warnings = NULL, *details = NULL;
     const char *query, *hint;
-    if (!PyArg_ParseTuple(args, "isiiiO!O!s|O!", &v.kind, &query, &v.page, &v.pages, &v.index,
-                          &PyList_Type, &cards, &PyList_Type, &rows, &hint, &PyList_Type, &warnings)) return NULL;
-    if (v.kind < MOD_CATALOG || v.kind > MOD_ABOUT || PyList_GET_SIZE(cards) > MOD_CARDS ||
+    if (!PyArg_ParseTuple(args, "isiiiO!O!s|O!O!", &v.kind, &query, &v.page, &v.pages, &v.index,
+                          &PyList_Type, &cards, &PyList_Type, &rows, &hint, &PyList_Type, &warnings,
+                          &PyList_Type, &details)) return NULL;
+    if (v.kind < MOD_CATALOG || v.kind > MOD_TOOLS || PyList_GET_SIZE(cards) > MOD_CARDS ||
         PyList_GET_SIZE(rows) > PS5_SERVICE_ROWS)
         return PyErr_Format(PyExc_ValueError, "Invalid mod page");
     mod_text(v.query, sizeof v.query, query);
@@ -117,6 +118,23 @@ PyObject *smash_mod_view(PyObject *self, PyObject *args) {
             const char *note = PyUnicode_AsUTF8(PyList_GET_ITEM(warnings, j));
             if (!note) return NULL;
             mod_text(v.rows[PS5_WARNING_ROW(j)], sizeof v.rows[0], note);
+        }
+    }
+    if (details) {
+        if (v.kind != MOD_FILES || v.count < 1 || v.count > 5 || PyList_GET_SIZE(details) != v.count)
+            return PyErr_Format(PyExc_ValueError, "Invalid download details");
+        for (int j=0; j<v.count; ++j) {
+            PyObject *lines = PyList_GET_ITEM(details,j);
+            int start = PS5_DETAIL_ROW(v.count,j);
+            if (!PyList_Check(lines) || !PyList_GET_SIZE(lines) ||
+                PyList_GET_SIZE(lines) > 1 + PS5_DETAIL_LINES(v.count) ||
+                start + PyList_GET_SIZE(lines) > PS5_WARNING_ROW(0))
+                return PyErr_Format(PyExc_ValueError, "Invalid download details block");
+            for (int k=0; k<PyList_GET_SIZE(lines); ++k) {
+                const char *line = PyUnicode_AsUTF8(PyList_GET_ITEM(lines,k));
+                if (!line) return NULL;
+                mod_text(v.rows[start+k], sizeof v.rows[0], line);
+            }
         }
     }
     for (int j=0; j<v.card_count; ++j) {

@@ -33,6 +33,8 @@ def dlc_label(path):
 _EVENTS = re.compile("|".join((
     r"Read \.(?:xci|nsp|nsz|xcz) metadata from a \d+-byte file",
     r"Reading \.(?:xci|nsp|nsz|xcz) metadata failed",
+    r"Update check: (?:verified xml|verified embedded|missing|addon|different title|header|unreadable|"
+    r"metadata missing|metadata invalid|old|new|keys|program missing|compressed|ambiguous)",
     r"(?:Backup path configuration|Main lookup|App folder enumeration|Base roster setup) failed",
     r"DLC scan: \d+ Smash add-on contents from the selected backup and DLC folder",
     r"Console build (?:verified|incomplete)",
@@ -49,6 +51,7 @@ _EVENTS = re.compile("|".join((
     r"Fighter worker unavailable\. Continuing on the setup thread\.",
     r"Wrote \d+ stock module objects and the table for the player link",
     r"Verified local Skyline player and \d+ images",
+    r"Skyline plugin \d{1,4}/\d{1,4} (?:built-in|GameBanana \d{1,9}-\d{1,9}|FTP|HDR|local) (?:preparing|reused|ready)",
     r"Verified stage selection",
     r"Original plugin selection verified, \d+ plugins",
     r"Skyline startup failed\. Using the verified local game without mods",
@@ -61,15 +64,26 @@ _EVENTS = re.compile("|".join((
     r"Stage texture flags corrected: [0-9]{1,7}",
     r"Additional visible roster entries: [0-9]{1,7}",
     r"Mod apply OS error: [0-9]{1,6}",
+    r"Announcer clips \d{1,6}, linked \d{1,6}, missing from audio bank \d{1,6}",
+    r"Announcer references \d{1,6}, absent tone names \d{1,6}, absent sound labels \d{1,6}",
+    r"Announcer index check unavailable",
+    r"Announcer (?:calls added \d{1,4}|tables verified 3|merge unavailable)",
+    r"Announcer labels already assigned \d{1,6}",
+    r"Announcer clips unreadable \d{1,6}, over budget \d{1,6}, invalid \d{1,6}",
     r"Mod overlay (?:written|staged before failure): [0-9]{1,19} bytes",
+    r"Mod apply phase (?:index|resources|packing|folders|tables|mapping|verification): [0-9]{1,12} ms",
+    r"Mod buffered writes: [0-9]{1,19} bytes in [0-9]{1,12} ms",
+    r"Mod audio streams added: [0-9]{1,8}",
+    r"Mod packs: [0-9]{1,10} reused \([0-9]{1,19} bytes\), [0-9]{1,10} written \([0-9]{1,19} bytes\)",
     r"Mod manifest (?:ZIP|RAR|7Z|7z|folder|Folder): \d+ files, \d+\.\d{2} s",
     r"Mod selection: \d+\.\d{2} s\. Extracting \d+ files, \d+ bytes",
-    r"Mod extraction (?:ZIP|RAR|7Z|7z|folder|Folder): \d+ bytes, \d+\.\d{2} s, \d+\.\d{2} MB/s, (?:serial|pipelined), \d+\.\d{2} s waiting for writes",
+    r"Mod extraction (?:ZIP|RAR|7Z|7z|folder|Folder): \d+ bytes, \d+\.\d{2} s, \d+\.\d{2} MB/s, (?:serial|pipelined(?: x[1-4])?), \d+\.\d{2} s waiting for writes",
     r"Mod archive verified in \d+\.\d{2} s including redirects and transfer",
     r"Mod removal: (?:complete|pending restart)",
     r"Applied \d+ mod changes together in \d+\.\d{2} s",
     r"FTP import installed|FTP import failed \([a-zA-Z]+Error\)",
     r"(?:Checking|Cancelled|Timed out|Installed|Download failed for|Rejected) GameBanana submission \d{1,9}, file \d{1,9}(?: \([A-Za-z]+Error\)| as costume only)?",
+    r"(?:Stock|Mounted) fighter motion directory (?:ready|unavailable \([a-zA-Z]+Error\))",
     r"GameBanana menu label prepared in \d+ languages",
     r"Mod selection cancelled before extraction",
     r"Shadow roster entry pending\. Reopen SSU before using this fighter\.",
@@ -83,6 +97,15 @@ def diagnostic(text):
         return None
     if _EVENTS.fullmatch(text):
         return text
+    if text.startswith("Archive motion "):
+        from arc_index import NRO_NAMES
+        motion = re.fullmatch(r"Archive motion ([a-z0-9_]{1,16}) c([0-9]{2}|[1-9][0-9]{2}) "
+                              r"(ready|missing|invalid-entry|budget|short-read|read-error|invalid-data) "
+                              r"bytes=([0-9]{1,6})", text)
+        if (motion and (motion[1] in NRO_NAMES or motion[1] in ("ptrainer_low", "custom"))
+                and int(motion[2]) <= 255 and int(motion[4]) <= 262144):
+            return text
+        return None
     if text.startswith("DLC package "):
         return "DLC package " + dlc_label(text[12:])
     archive = re.fullmatch(r"DLC archive (.+): ([0-9]+) packages checked", text)

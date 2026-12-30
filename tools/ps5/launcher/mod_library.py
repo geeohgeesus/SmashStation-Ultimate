@@ -11,7 +11,7 @@ from startup_build import write_atomic
 
 
 def source(key):
-    if re.fullmatch(r"0-1-[0-9a-f]{32}", key):
+    if re.fullmatch(r"0-[12]-[0-9a-f]{32}", key):
         return None, None, None
     match = re.fullmatch(r"([0-9]+)-([0-9]+)-([0-9a-f]{32})", key)
     if not match:
@@ -96,7 +96,122 @@ def conflicts(book):
         yield item["path"], [rows[path]["name"] for path in item["mods"]]
 
 
-def save_selection(book, order, switches, progress=None):
+def order_plan(book, profiles=None):
+    """Order required providers before their consumers. Never choose a variant,
+    substitute a different version, or assign priority from an overlap alone.
+    Returns a proposed folder order, moves, open issues and coverage notes.
+    """
+    import mod_requirements as req
+    if book.get("play_mode", "regular") != "regular":
+        raise ValueError("Choose Regular to edit individual mods.")
+    profiles = profiles or {}
+    rows = folder_rows(book)
+    order = list(rows)
+    active = {k: [] for k in book["enabled"]}
+    for i, path in enumerate(order):
+        if rows[path]["enabled"]:
+            active[path.split("/")[0]].append(i)
+    if any(not slots for slots in active.values()):
+        raise ValueError("The active folders changed. Reopen Installed.")
+    titles = {key: book["installed"][key]["title"] for key in active}
+    requires = {key: set() for key in active}
+    linked = {key: set() for key in active}
+    issues, notes, moves = [], [], []
+    support = {}
+    for key in active:
+        entry = book["installed"][key]
+        mid = source(key)[0]
+        needs = profiles.get(mid, (entry.get("guide") or {}).get("requirements"))
+        if needs is None and not entry.get("standalone"):
+            notes.append(titles[key] + " - no requirement list available. Check the author's instructions.")
+        for rank, name, target in req.requirements({"_idRow": mid}, mid, needs or ()):
+            if rank != 0 or target in req.BUILTIN:
+                continue
+            if target in req.SUPPORT_TITLES:
+                if target not in support:
+                    import skyline_deps
+                    support[target] = target in skyline_deps.available(library.ROOT, {target})
+                if not support[target]:
+                    issues.append("%s needs %s. Check the support file in Plugins." % (titles[key], name))
+                continue
+            if isinstance(target, int):
+                providers = [k for k in active if source(k)[0] == target]
+            elif target in req.OPTIONAL:
+                from mod_compat import plugin_files
+                module = "gb_" + req.OPTIONAL[target].digest
+                providers = [k for k in active if any(n == module and owner in active_folders(book["installed"][k])
+                                for n, owner, _ in plugin_files(book["installed"][k]))]
+            else:
+                notes.append(titles[key] + " - verify external requirement " + name + ".")
+                continue
+            if key in providers:
+                continue
+            if not providers:
+                status = req.action(target, book, set())
+                issues.append("%s needs %s (%s)." % (titles[key], name,
+                              "installed but off" if status == "Installed" else "no active provider"))
+            elif len(providers) > 1:
+                issues.append("%s needs %s. Multiple active matches, choose manually - %s" %
+                              (titles[key], name, ", ".join(book["installed"][k]["file"] for k in providers)))
+            else:
+                parent = providers[0]
+                requires[key].add(parent)
+                linked[key].add(parent)
+                linked[parent].add(key)
+
+    # Sort each connected set separately. Disabled and unrelated folders
+    # keep their exact slots, even if the old order interleaves packs.
+    seen = set()
+    for start in active:
+        if start in seen or not linked[start]:
+            continue
+        group, pending = set(), [start]
+        while pending:
+            k = pending.pop()
+            if k in group:
+                continue
+            group.add(k)
+            pending.extend(linked[k] - group)
+        seen.update(group)
+        positions = sorted(i for k in group for i in active[k])
+        waiting = {k: list(reversed(active[k])) for k in group}
+        placed, picked = set(), []
+        while waiting:
+            ready = [k for k in waiting if requires[k] <= placed]
+            if not ready:
+                issues.append("Circular requirements. Order kept for " +
+                              ", ".join(titles[k] for k in sorted(group, key=lambda k: active[k][0])) + ".")
+                break
+            k = min(ready, key=lambda k: waiting[k][-1])
+            picked.append(order[waiting[k].pop()])
+            if not waiting[k]:
+                del waiting[k]
+                placed.add(k)
+        else:
+            for k in sorted(group, key=lambda k: active[k][0]):
+                for parent in sorted(requires[k], key=lambda p: active[p][0]):
+                    if active[parent][-1] > active[k][0]:
+                        moves.append(titles[parent] + " before " + titles[k])
+            for i, path in zip(positions, picked):
+                order[i] = path
+    return order, moves, issues, notes
+
+
+def save_order(book, order, progress=None):
+    """Commit a preview once, only against the library it was computed for."""
+    current = library.state()
+    if current != book or current.get("play_mode", "regular") != "regular":
+        raise ValueError("The library changed. Reopen Mod tools to check the new order.")
+    rows = folder_rows(current)
+    if len(order) != len(rows) or set(order) != set(rows):
+        raise ValueError("The proposed order does not match the installed folders.")
+    if any(a != b and not rows[a]["enabled"] for a, b in zip(rows, order)):
+        raise ValueError("Auto-sort cannot move disabled folders.")
+    if list(rows) != order:
+        save_selection(current, order, {}, progress)
+
+
+def save_selection(book, order, switches, progress=None, *, review=None):
     previous = folder_rows(book)
     if len(order) != len(previous) or set(order) != set(previous) or not set(switches) <= set(order):
         raise ValueError("The mod library changed. Select the folders again.")
@@ -108,15 +223,21 @@ def save_selection(book, order, switches, progress=None):
                 enabled.append(key)
                 selected[key] = []
             selected[key].append(sub)
+    book = dict(book, installed=book["installed"].copy())
     for key, subs in selected.items():
+        book["installed"][key] = dict(book["installed"][key])
         entry = book["installed"][key]
         entry["selected_folders"] = subs
         entry["selected_folders"] = active_folders(entry)
     book["folder_order"] = order
+    if review:
+        changed = {path.partition("/")[0] for path in order if switches.get(path) and not previous[path]["enabled"]}
+        if changed and not review(dict(book, enabled=enabled), changed):
+            raise InterruptedError("Selection cancelled. Installed files are unchanged.")
     return library.apply_enabled(book, enabled, progress)
 
 
-def import_list(rows, fetch, progress=None):
+def import_list(rows, fetch, progress=None, *, review=None):
     """Fetch each missing pack once. Never turn on a partial selection after a failed download."""
     requested = {}
     for row in rows:
@@ -163,7 +284,7 @@ def import_list(rows, fetch, progress=None):
     if changes:
         # Import-list on desktop keeps the unlisted folders and their switches.
         order = list(changes) + [p for p in present if p not in changes]
-        save_selection(book, order, changes, progress)
+        save_selection(book, order, changes, progress, review=review)
     return downloaded, len(changes), missing
 
 
@@ -181,7 +302,7 @@ def archives(page):
     import mod_warnings
     common = mod_warnings.profile(page)
     files = [f for f in page.get("_aFiles") or [] if isinstance(f, dict) and not f.get("_bIsArchived")
-             and str(f.get("_sFile", "")).lower().endswith((".zip", ".7z", ".rar"))]
+             and str(f.get("_sFile", "")).lower().endswith(library.IMPORT_FORMATS)]
     files.sort(key=lambda f: (_superseded(f), -_number(f.get("_tsDateAdded")), -_number(f.get("_idRow"))))
     result = []
     for i, f in enumerate(files):
@@ -204,7 +325,7 @@ def unavailable_reason(page):
     rows = page.get("_aFiles") or []
     if rows and all(isinstance(f,dict) and f.get("_bIsArchived") for f in rows):
         return "All downloads are archived. The author has no current file here."
-    return ("No ZIP, 7z or RAR file is listed." if rows else
+    return ("No ZIP, 7z, RAR or NRO file is listed." if rows else
             "There are no current downloads on this GameBanana page.")
 
 
@@ -258,11 +379,12 @@ def updates(book, lookup, progress=None):
                 progress("Checking " + entry["title"])
             try:
                 pages[mid] = lookup(mid)
-            except (OSError, KeyError, ValueError):
+            except (OSError, KeyError, ValueError, RuntimeError, TypeError, AttributeError):
                 pages[mid] = None
-                unavailable.append(entry["title"])
         page = pages[mid]
-        if page:
+        if not page:
+            unavailable.append(entry["title"])
+        else:
             choices = update_files(page, key, entry)
             if not any(f["_ssuRank"] in ("", "Newest") for f in archives(page)) or (
                     choices and choices[0]["_ssuRank"] == "Unavailable"):
@@ -280,7 +402,7 @@ def updates(book, lookup, progress=None):
     return newer, unavailable
 
 
-def replace_version(old, new, progress=None):
+def replace_version(old, new, progress=None, *, review=None):
     """Match pack variants by leaf name and keep the original download disabled."""
     book = library.state()
     if old == new or old not in book["enabled"]:
@@ -302,4 +424,4 @@ def replace_version(old, new, progress=None):
     for src, dst in mapping.items():
         a, b = order.index(old + "/" + src), order.index(new + "/" + dst)
         order[a], order[b] = order[b], order[a]
-    return save_selection(book, order, changes, progress)
+    return save_selection(book, order, changes, progress, review=review)

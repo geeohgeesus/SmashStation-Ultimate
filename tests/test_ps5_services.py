@@ -21,6 +21,8 @@ import zipfile
 PS5 = Path(__file__).resolve().parents[1] / "tools/ps5"
 sys.path[:0] = [str(PS5 / "launcher"), str(PS5), str(PS5.parent)]
 import service_mods as mods
+# Load the host compiler before mocks install the console-only IO module.
+import recomp
 
 
 def sample_plugin(tag=1):
@@ -75,7 +77,8 @@ class NativeServices(unittest.TestCase):
                            cwd=PS5.parents[1], check=True, text=True, input=r"""
 #include <assert.h>
 #include "ps5/mod_browser.c"
-static int red, in_alert;
+static int red, in_alert, cross;
+int ps5_cross_select(void) { return cross; }
 void mod_images_sync(const Ps5ServiceView *v) {}
 int mod_image_draw(int id, float x, float y, float w, float h, int fit) { return 1; }
 int ps5_mod_download_cancel_state(void) { return 0; }
@@ -100,8 +103,21 @@ int main(void) {
     assert(in_alert>10);
     red=in_alert=0;
     strcpy(v.query,"requirements");
+    cross = 1;
     ps5_mod_draw(&v,1280,720);
     assert(in_alert>10);
+    for (int count=1;count<=5;++count) {
+        v.count=count; v.index=count-1;
+        int row=PS5_DETAIL_ROW(count,v.index);
+        assert(row+PS5_DETAIL_LINES(count)<PS5_WARNING_ROW(0));
+        strcpy(v.rows[row],"1 / 4");
+        for (int i=1;i<=PS5_DETAIL_LINES(count);++i)
+            strcpy(v.rows[row+i],"!Conflict - Test files overlap");
+        red=in_alert=0;
+        ps5_mod_draw(&v,1280,720);
+        assert(in_alert>10);
+        ps5_mod_draw(&v,1920,1080);
+    }
     v.kind=MOD_CONFIRM; v.index=0; v.count=2; red=in_alert=0;
     strcpy(v.rows[PS5_WARNING_ROW(0)],"Read this warning before play");
     ps5_mod_draw(&v,1920,1080);
@@ -111,6 +127,22 @@ int main(void) {
     strcpy(v.rows[3],"A final warning on page four");
     ps5_mod_draw(&v,1920,1080);
     assert(red>20);
+    strcpy(v.query,"conflict");
+    strcpy(v.hint,"Cancel to keep the current selection.");
+    red=0;
+    ps5_mod_draw(&v,1280,720);
+    assert(red>20);
+    v=(Ps5ServiceView){.kind=MOD_LIBRARY,.card_count=8,.count=8};
+    for(int i=0;i<8;++i) {
+        v.cards[i].installed=i+1;
+        strcpy(v.cards[i].name,"Example mod");
+    }
+    red=0;
+    ps5_mod_draw(&v,1920,1080);
+    assert(red>5);
+    assert(!strcmp(state_text(SSU_MOD_LOADED),"LOADED"));
+    assert(!strcmp(state_text(SSU_MOD_START),"NEXT LAUNCH"));
+    assert(!strcmp(state_text(SSU_MOD_SKIPPED),"SKIPPED"));
     return 0;
 }
 """)
@@ -154,6 +186,343 @@ class PlayerServices(unittest.TestCase):
         self.book = {"installed": {"one": {"title": "Sample", "file": "effect.zip", "folders": ["000"]}},
                      "enabled": [], "generation": ""}
         mods.save(self.book)
+
+    def test_feedback_displays_saved_mounted_and_pending_disable_separately(self):
+        import mod_feedback as fb
+        self.book["enabled"] = ["one"]
+        mods.save(self.book)
+        self.assertEqual(self.s._local_card("one", self.book)[4], fb.START)
+        with patch.object(mods, "_running", ("one",)):
+            self.assertEqual(self.s._local_card("one", self.book)[4], fb.LOADED)
+            self.assertEqual(self.s.settings_snapshot(1)[1][0], ("Sample", True, True, False, fb.LOADED))
+            self.book["enabled"] = []
+            self.assertEqual(self.s._local_card("one", self.book)[4], fb.STOP)
+        self.assertEqual(self.s._local_card("one", self.book)[4], fb.OFF)
+
+    def test_recovery_shows_skipped_and_reason_without_claiming_it_is_running(self):
+        import mod_feedback as fb
+        self.book["enabled"] = ["one"]
+        mods.save(self.book)
+        os.environ["SSU_PLUGIN_RECOVERY"] = "1"
+        with mods.mount("stock"):
+            self.assertEqual(self.s.settings_snapshot(1)[1][0], ("Sample", True, False, False, fb.SKIPPED))
+            self.assertIn("Skyline startup failed", mods.result("one", self.book)[1])
+        self.assertFalse(mods._results)
+
+    def test_announcer_checks_final_bank_after_replacements_without_publishing_text(self):
+        import announcer_check as vc
+        import launch_io
+        import prc
+        import mod_feedback as fb
+        def chunk(tag, data):
+            return tag + struct.pack("<I",len(data)) + data
+        # No game audio. One opaque test byte and one synthetic index.
+        label = "vc_narration_characall_example"
+        extra = "vc_narration_characall_extra"
+        raw = label.encode()+b"\0"
+        body = (b"AUDI"+chunk(b"INDX",struct.pack("<I",1))+chunk(b"TNID",struct.pack("<I",0))+
+                chunk(b"NMOF",struct.pack("<I",72))+chunk(b"ADOF",struct.pack("<II",80+len(raw),1))+
+                chunk(b"TNNM",raw)+chunk(b"PACK",b"x"))
+        audio = b"NUS3"+struct.pack("<I",len(body))+body
+        self.assertEqual(vc.names(audio), {label:0})
+        data = bytearray(audio)
+        struct.pack_into("<I",data,56,0xffffffff)
+        with self.assertRaises(ValueError):
+            vc.names(data)
+        contents = {1:audio, 2:b"NUS3"+bytes(4)+b"BANK"+raw,
+                    3:struct.pack("<4sIIQII",b"SLI\0",1,1,prc.hash40(label),1,0)}
+        table = SimpleNamespace(
+            region_targets=lambda key:[(1,{vc.STEM+".nus3audio":1,vc.STEM+".nus3bank":2,vc.SLI:3}[key],None)],
+            replaced={1:{i:(b,len(b),0) for i,b in contents.items()}},packs=None)
+        rows=[dict(kind="narration",label=label),dict(kind="narration",label=label),
+              dict(kind="ui_chara_db",set={"0x1337fc912e":["hash40",hex(prc.hash40(extra))]})]
+        chosen={"sound/bank/narration/"+label+".idsp":("", "", "one/000"),
+                "vc_narration/"+extra+".idsp":("", "", "two/000")}
+        messages, stats = [], {}
+        vc.inspect(table,chosen,rows,lambda owner, key:stats.update({owner:{key:1}}),messages.append)
+        self.assertEqual(stats, {"two/000":{"loose_voice":1}})
+        self.assertIn("linked 2, missing from audio bank 1", messages[0])
+        self.assertIn("absent tone names 1, absent sound labels 1", messages[1])
+        for line in messages:
+            self.assertEqual(launch_io.diagnostic(line), line)
+            self.assertIsNone(launch_io.diagnostic(line+" private"))
+        (self.root/"applied.json").write_text(json.dumps({"resource_results":stats}))
+        state = fb.mounted({"enabled":["two"], "installed":{"two":{}}},self.root)
+        self.assertIn("active voice bank",state["two"][1])
+        table.replaced[1][1] = (b"bad",3,0)
+        vc.inspect(table,chosen,rows,lambda *a:self.fail("unknown format"),messages.append)
+        self.assertEqual(messages[-1], "Announcer index check unavailable")
+
+    def test_partial_failed_and_shadowed_mod_results_use_actual_counts(self):
+        import mod_feedback as fb
+        report = {"resource_results": {
+            "one/000": {"resources": 4, "merge": 1},
+            "two/000": {"resources": 1, "folder": 1},
+            "three/000": {"resources": 1, "overridden": 1},
+            "four/000": {"resources": 2}}}
+        book = {"enabled": ["one", "two", "three", "four"], "installed": {k:{} for k in ("one","two","three","four")}}
+        path = self.root / "applied.json"
+        path.write_text(json.dumps(report))
+        results = fb.mounted(book, self.root)
+        self.assertEqual([results[k][0] for k in book["enabled"]], [fb.PARTIAL, fb.FAILED, fb.SKIPPED, fb.LOADED])
+        self.assertIn("config.json", results["two"][1])
+        self.assertIn("merge", results["one"][1])
+        path.write_text(json.dumps({"skipped":{"one/000":["private-name"]}}))
+        legacy = fb.mounted(book, self.root)
+        self.assertEqual(legacy["one"][0], fb.PARTIAL)
+        self.assertNotIn("private-name", str(legacy))
+        path.write_text("broken")
+        self.assertIn("No per-file report", fb.mounted(book, self.root)["one"][1])
+
+    def test_conflict_review_cancels_before_apply_and_respects_custom_priority(self):
+        import mod_feedback as fb
+        s = self.s
+        self.book["installed"]["two"] = {"title":"Rival", "file":"other.zip", "folders":["000"]}
+        self.book["enabled"] = ["two"]
+        self.book["folder_order"] = ["one/000", "two/000"]
+        mods.save(self.book)
+        for key in ("one", "two"):
+            d = self.root / "files" / key / "000" / "fighter"
+            d.mkdir(parents=True)
+            (d / "test.nutexb").write_bytes(key.encode())
+            (d / "merge.prcxml").write_bytes(b"a")
+        before = mods.state()
+        with patch.object(s, "_about", return_value=False) as prompt, patch.object(mods, "apply_changes") as apply:
+            s.toggle("one")
+            self.assertFalse(s._mod_edits)
+            self.assertIn("Rival takes priority over Sample for 1 shared file.", prompt.call_args.args[1][0])
+            self.assertEqual(prompt.call_args.kwargs["section"], "conflict")
+            self.assertEqual(before, mods.state())
+            apply.assert_not_called()
+            prompt.return_value = True
+            s.toggle("one")
+            s._save_edits()
+            apply.assert_called_once()
+        fb.forget_paths()
+
+    def test_settings_conflicts_use_pending_variants_and_ignore_mergeable_patches(self):
+        import mod_feedback as fb
+        book = self.book
+        book["installed"]["two"] = {"title":"Other", "file":"two.zip", "folders":["000","001"]}
+        for name in ("one/000", "two/000", "two/001"):
+            d = self.root / "files" / name / "fighter"
+            d.mkdir(parents=True)
+            (d / "layout.prcx").write_bytes(b"merged")
+            if not name.endswith("001"):
+                (d / "slot.nutexb").write_bytes(name.encode())
+        for sub, count in (("000",1), ("001",0)):
+            trial, keys = mods.preview_changes(book, {"one":["000"], "two":[sub]})
+            self.assertEqual(len(fb.overlaps(dict(trial, enabled=keys), {"two"}, self.root)), count)
+        self.assertEqual(book["enabled"], [])
+        fb.forget_paths()
+
+    def test_same_voice_data_is_not_a_conflict_and_different_data_uses_last(self):
+        import mod_feedback as fb
+        fb.forget_paths()
+        self.addCleanup(fb.forget_paths)
+        self.book["installed"]["two"] = dict(title="Second",file="two.zip",folders=["000"])
+        self.book["enabled"] = ["one","two"]
+        for k in self.book["enabled"]:
+            base = self.root/"files"/k/"000"/"sound"/"bank"/"narration"
+            base.mkdir(parents=True)
+            voice = base/"vc_narration_characall_example.idsp"
+            voice.write_bytes(b"x"*98528)
+        same = []
+        self.assertEqual(fb.overlaps(self.book, {"two"}, self.root, identical=same), [])
+        self.assertEqual(same, ["sound/bank/narration/vc_narration_characall_example.idsp"])
+        voice.write_bytes(b"x"*98527+b"y")
+        lines = fb.overlaps(self.book, {"two"}, self.root)
+        self.assertIn("Second takes priority over Sample",lines[0])
+        self.assertIn(".idsp",lines[0])
+        self.assertIsNone(fb._same_resource([voice, voice], [64]))
+
+    def test_shared_files_do_not_hide_two_incompatible_fighter_registrations(self):
+        import csk, mod_feedback as fb
+        self.book["installed"]["two"] = dict(title="Second", file="second.zip", folders=["000"])
+        self.book["enabled"] = ["one", "two"]
+        labels = []
+        for name, key in zip(("a", "b"), self.book["enabled"]):
+            module = "gb_" + name * 64
+            self.book["installed"][key].update(skyline=module, plugin_folder="000")
+            labels.append(dict(plugin=module, kind="ui_chara_db", ui_chara_id="0x1",
+                           set={"fighter_kind":["hash40","0x2"], hex(csk.COLOR_START):["byte",66]}))
+        with patch("skyline_callbacks.ordered_registrations", return_value=labels):
+            self.assertEqual(fb.overlaps(self.book, {"two"}, self.root), [])
+            labels[1]["set"]["fighter_kind"][1] = "0x3"
+            labels[1]["set"][hex(csk.COLOR_START)][1] = 120
+            items = fb.overlaps(self.book, {"two"}, self.root)
+            self.assertEqual(len(items), 1)
+            self.assertIn("c66 vs c120", items[0])
+            self.assertIn("Second is last", items[0])
+            del labels[1]["set"]["fighter_kind"]
+            self.assertEqual(fb.overlaps(self.book, {"two"}, self.root), [])
+            self.assertEqual(self.book["enabled"], ["one", "two"])
+
+    def test_sharing_uses_the_final_active_file_and_propagates_no_false_success(self):
+        import mod_feedback as fb
+        self.addCleanup(fb.forget_paths)
+        path = "fighter/sample/c01/skin.bin"
+        book = {"enabled": ["a","b","c"], "installed": {}}
+        sources = []
+        for k,data in (("a",b"first"),("b",b"other"),("c",b"first")):
+            book["installed"][k] = dict(title="Pack "+k,file=k+".zip",folders=["000"])
+            file = self.root/"files"/k/"000"/path
+            file.parent.mkdir(parents=True)
+            file.write_bytes(data)
+            sources.append((path,file,k+"/000"))
+        (sources[0][1].parent/"only_a.bin").write_bytes(b"unique")
+        def run(n,failed=False):
+            selected = sources[:n]
+            winner = selected[-1]
+            reports = {name:dict(resources=2 if name=="a/000" else 1) for _,_,name in selected}
+            def add(name, reason):
+                reports[name][reason] = reports[name].get(reason,0)+1
+            fb.record_shared({(path,""):selected[:-1]}, {path:winner}, {},
+                             {winner[2]:[path]} if failed else {}, add)
+            (self.root/"applied.json").write_text(json.dumps({"resource_results":reports}))
+            return fb.mounted(book,self.root)
+        same = []
+        conflicts = fb.overlaps(book,set(book["enabled"]),self.root,identical=same,full=True)
+        self.assertEqual(same,[path])
+        self.assertEqual(len(conflicts),1)
+        self.assertIn("Pack c takes priority over Pack b",conflicts[0])
+        self.assertNotIn("Pack a",conflicts[0])
+        results = run(3)
+        self.assertEqual(results["a"][0],fb.LOADED)
+        self.assertIn("shared",results["a"][1])
+        self.assertEqual(results["b"][0],fb.SKIPPED)
+        self.assertEqual(run(3,True)["a"][0],fb.PARTIAL)
+        book["enabled"].pop()
+        results = run(2)
+        self.assertEqual(results["a"][0],fb.PARTIAL)
+        self.assertEqual(results["b"][0],fb.LOADED)
+        self.assertEqual((sources[0][1].parent/"only_a.bin").read_bytes(),b"unique")
+
+    def test_shared_regional_replacements_do_not_mix_languages(self):
+        import mod_feedback as fb
+        one,two = self.root/"one",self.root/"two"
+        one.write_bytes(b"a")
+        two.write_bytes(b"b")
+        events = []
+        fb.record_shared({("label.msbt","us_en"):[("label+us_en.msbt",one,"a")]},
+                         {"label.msbt":("label.msbt",two,"b")},
+                         {"label.msbt":{"us_en":("label+us_en.msbt",one,"c")}},
+                         {},lambda *event:events.append(event))
+        self.assertEqual(events,[("a","shared")])
+
+    def test_tools_save_only_after_explicit_preview_and_recheck_real_winner(self):
+        import mod_library, mod_feedback
+        s = self.s
+        a,b = "9-20-"+"a"*32,"8-11-"+"b"*32
+        book = dict(installed={a:dict(title="Costume",file="a.zip",folders=["000"]),
+                               b:dict(title="Fighter",file="b.zip",folders=["000"])},
+                    enabled=[a,b],folder_order=[a+"/000",b+"/000"],generation="")
+        for k in book["enabled"]:
+            path=self.root/"files"/k/"000"/"fighter"/"same.bin"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(k.encode())
+        mods.save(book)
+        rules={9:[(0,"Fighter",8)],8:[]}
+        with patch.object(s,"_progress"),patch.object(s,"_tool_report",return_value=False),patch.object(mod_library,"save_order") as save:
+            self.assertIsNone(s._order_results(book,rules,auto=True))
+            save.assert_not_called()
+        self.assertEqual(mods.state(),book)
+        def apply(bk, enabled, progress):
+            mods.save(dict(bk,enabled=enabled))
+        with patch.object(s,"_progress"),patch.object(s,"_tool_report",return_value=True),patch.object(mods,"apply_enabled",apply):
+            issues, _, summary, saved = s._order_results(book,rules,auto=True)
+        self.assertTrue(saved)
+        self.assertEqual(mods.state()["enabled"],[b,a])
+        self.assertIn("Costume takes priority over Fighter",issues[0])
+        self.assertIn("Order saved",summary[0])
+        mod_feedback.forget_paths()
+
+    def test_mod_tools_paging_and_no_automatic_download(self):
+        s = self.s
+        with patch.object(s, "browser", side_effect=[(s.NEXT,0,""),(s.X,1,"")]):
+            self.assertEqual(s._tool_pick("Tools",list("abcdefgh"),"Select"),7)
+        with patch.object(s,"_tool_pick",return_value=None),patch.object(s,"_install_file") as install:
+            s._review_updates({},[("key",{"_sName":"Update"},{"_sFile":"package.zip","_nFilesize":1})],[])
+            install.assert_not_called()
+
+    def test_guide_access_from_installed_is_offline_and_side_effect_free(self):
+        import mod_feedback as fb
+        s = self.s
+        guide = fb.saved_guide({"_idRow":573626, "_sText":"<b>Pick one variant</b>",
+                                 "_aRequirements":[["Skyline", ""], ["Helper", "/mods/81"]]},
+                                {"_sDescription":"Version A"})
+        key = "573626-100-" + "a"*32
+        self.book["installed"][key] = dict(self.book["installed"]["one"], guide=guide, warnings=[])
+        mods.save(self.book)
+        calls = []
+        def choose(kind, *args):
+            calls.append(kind)
+            if kind == s.MANAGE and len(calls) == 1:
+                return s.INSTALLED, 0, ""
+            if kind == s.ABOUT and args[1] < args[2]:
+                return s.NEXT, 0, ""
+            return s.BACK, 0, ""
+        self.native.mod_view.side_effect = choose
+        with patch.object(s, "public_json", side_effect=AssertionError("Unexpected network request")):
+            s.toggle(key, s._local_card(key, self.book))
+        shown = " ".join(line for view in self.native.mod_view.call_args_list if view.args[0]==s.ABOUT for line in view.args[6])
+        for phrase in ("Layout only", "Squad Strike", "Version A", "Already built in SSU", "Missing", "Pick one variant"):
+            self.assertIn(phrase, shown)
+        self.assertEqual(calls[-1], s.MANAGE)
+        self.assertEqual(mods.state()["enabled"], [])
+
+    def test_feedback_installed_shortcut_opens_existing_load_order(self):
+        s = self.s
+        self.native.mod_view.side_effect = [(s.DONE, 0, ""), (s.BACK, 0, "")]
+        with patch.object(s, "_load_order") as editor:
+            s.catalog(True)
+            editor.assert_called_once()
+
+    def test_conflict_screen_requires_explicit_continue_and_shows_all_names(self):
+        s = self.s
+        card = s._local_card("one", self.book)
+        lines = ["Rival %d" % i for i in range(9)]
+        self.native.mod_view.side_effect = [(s.NEXT,0,""), (s.BACK,0,"")]
+        self.assertFalse(s._about(card, lines, section="conflict"))
+        self.native.mod_view.reset_mock()
+        self.native.mod_view.side_effect = [(s.X,0,"")]*3
+        self.assertTrue(s._about(card, lines, section="conflict"))
+        shown = [row for call in self.native.mod_view.call_args_list for row in call.args[6]]
+        self.assertEqual(lines, shown)
+
+    def test_css_alternatives_and_no_false_positives_for_unrelated_edits(self):
+        import mod_feedback as fb
+        ids = ["642813-1-"+"a"*32, "573626-2-"+"b"*32]
+        book = self.book
+        for key, name in zip(ids, ("Base +60", "Ultimate 91+")):
+            book["installed"][key] = dict(self.book["installed"]["one"], title=name)
+        book["enabled"] = ids + ["one"]
+        self.assertFalse(fb.overlaps(book, {"one"}, self.root))
+        lines = fb.overlaps(book, {ids[1]}, self.root)
+        self.assertIn("Base +60 and Ultimate 91+", lines[0])
+
+    def test_load_order_and_variant_edits_require_a_restart_even_if_both_keys_are_loaded(self):
+        import mod_feedback as fb
+        book = self.book
+        book["installed"]["two"] = {"title":"Other", "file":"alt.zip", "folders":["000","001"],
+                                      "selected_folders":["000"]}
+        book.update(enabled=["one","two"], generation="set-234", folder_order=["two/000","one/000","two/001"])
+        old = ("set-123", [("one","000"),("two","000")])
+        self.assertEqual(fb.status("one", book, book["enabled"], {}, old)[0], fb.CHANGED)
+        book["installed"]["two"]["selected_folders"] = ["001"]
+        self.assertEqual(fb.status("two", book, book["enabled"], {}, old)[0], fb.CHANGED)
+
+    def test_conflicting_import_is_cancelled_before_publication(self):
+        import mod_library
+        ids = ["81-3-"+"a"*32, "82-4-"+"b"*32]
+        book = dict(self.book, installed={k:dict(self.book["installed"]["one"],title=k[:2]) for k in ids},
+                    enabled=[ids[0]])
+        rows = mod_library.folder_rows(book)
+        with patch.object(mods,"apply_enabled") as apply, self.assertRaises(InterruptedError):
+            mod_library.save_selection(book, list(rows), {ids[1]+"/000":True},
+                                       review=lambda proposed, changed: False)
+        apply.assert_not_called()
+        self.assertEqual(book["enabled"],[ids[0]])
 
     def test_skipped_resources_match_enabled_order_and_keep_filenames_private(self):
         generation = self.root / "set-10"
@@ -199,6 +568,115 @@ class PlayerServices(unittest.TestCase):
         events = [c.args for c in self.native.mod_view.call_args_list if c.args[1] == "unpack_kib"]
         self.assertGreater(len(events), 0)
         self.assertEqual(events[0][3], (sum(map(len, data.values())) + 1023) // 1024)
+
+    def test_parallel_unpack_keeps_member_order_and_isolates_siblings(self):
+        import threading
+        import launch_io
+        archive = self.root / "many.zip"
+        output = self.root / "staged"
+        block = mods._UNPACK_BLOCK
+        files = {}
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as f:
+            for i in range(20):
+                n = 0 if i == 0 else (6 if i % 5 == 0 else 1)
+                payload = b"".join(bytes([i + j]) * block for j in range(n)) + bytes(range(i))
+                name = "pack/fighter/c00/%d.bin" % i
+                files[name] = hashlib.sha256(payload).digest()
+                f.writestr(name, payload)
+        # Require actual concurrent opens without relying on wall-clock speed.
+        ready = threading.Barrier(4, timeout=5)
+        opener = mods._ModOutput._open
+        def opening(path, size):
+            if int(Path(path).stem) < 4:
+                ready.wait()
+            return opener(path, size)
+        with patch.object(mods._ModOutput, "_open", staticmethod(opening)):
+            mods.unpack(archive, output, progress=self.s._progress)
+        self.assertEqual({f.relative_to(output).as_posix(): hashlib.sha256(f.read_bytes()).digest()
+                          for f in output.rglob("*.bin")}, files)
+        line = self.native.log.call_args.args[0]
+        self.assertIn("pipelined x4", line)
+        self.assertEqual(launch_io.diagnostic(line), line)
+        self.assertIsNone(launch_io.diagnostic(line + " private path"))
+
+    def test_parallel_unpack_drains_on_short_write_close_error_or_truncation(self):
+        block = bytes(mods._UNPACK_BLOCK)
+        for mode, error in (("short", OSError), ("full", OSError), ("truncated", ValueError)):
+            with self.subTest(mode=mode):
+                opened = []
+                def opening(path, size):
+                    out = Mock(write=Mock(side_effect=len))
+                    out.close.return_value = None
+                    out.__enter__ = Mock(return_value=out)
+                    out.__exit__ = Mock(side_effect=lambda *args: out.close())
+                    if Path(path).name == "3":
+                        if mode == "short":
+                            out.write.side_effect = lambda data: len(data) - 1
+                        if mode == "full":
+                            out.close.side_effect = OSError(errno.ENOSPC, "No space left on device")
+                    opened.append(out)
+                    return out
+                with patch.object(mods._ModOutput, "_open", staticmethod(opening)):
+                    with self.assertRaises(error) as raised:
+                        with mods._ModOutput(self.root, None, 16, 16 * 9 * len(block), True) as output:
+                            output._start_writers(4)
+                            for i in range(16):
+                                output.begin([str(i)], 9 * len(block))
+                                for _ in range(8 if mode == "truncated" and i == 3 else 9):
+                                    output.write(block)
+                if mode == "full":
+                    self.assertEqual(raised.exception.errno, errno.ENOSPC)
+                self.assertEqual(len(output.workers), 4)
+                self.assertFalse(any(t.is_alive() for t in output.workers))
+                for out in opened:
+                    out.close.assert_called_once()
+
+    def test_parallel_unpack_uses_available_workers_and_bounds_small_files(self):
+        import threading
+        start = threading.Thread.start
+        opener = mods._ModOutput._open
+        ready = threading.Barrier(2, timeout=5)
+        def opening(path, size):
+            if Path(path).name in ("0", "1"):
+                ready.wait()
+            return opener(path, size)
+        def two_only(thread):
+            if thread.name == "SSU mod writer 2":
+                raise RuntimeError("Unavailable")
+            start(thread)
+        with patch.object(threading.Thread, "start", two_only), \
+                patch.object(mods._ModOutput, "_open", staticmethod(opening)):
+            with mods._ModOutput(self.root, None, 140, 140, True) as output:
+                self.assertEqual(len(output.workers), 1)
+                for i in range(140):
+                    output.begin(["many", str(i)], 1)
+                    output.write(bytes([i]))
+        self.assertEqual(len(output.workers), 2)
+        self.assertFalse(any(t.is_alive() for t in output.workers))
+        for i in range(140):
+            self.assertEqual((self.root / "many" / str(i)).read_bytes(), bytes([i]))
+
+    def test_install_write_failure_never_publishes_damaged_files(self):
+        post = {"_idRow": 2, "_sName": "Many files"}
+        file = self.archive(["pack/fighter/test/%d.bin" % i for i in range(180)])
+        opener = mods._ModOutput._open
+        def opening(path, size):
+            if Path(path).name == "179.bin":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return opener(path, size)
+        with patch.object(mods._ModOutput, "_open", staticmethod(opening)):
+            with self.assertRaises(OSError) as raised:
+                mods.install(post, file)
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        self.assert_no_new_install()
+
+    def test_buffered_import_rejects_growing_and_shrinking_files(self):
+        for source in (b"xy", b"xyzw"):
+            with self.assertRaisesRegex(ValueError, "Unexpected mod member size"):
+                with mods._ModOutput(self.root, None, 128, 384, True) as out:
+                    out.copy(io.BytesIO(source), ["changed"], 3)
+            self.assertFalse((self.root / "changed").exists())
+            self.assertFalse(any(t.is_alive() for t in out.workers))
 
     def test_mod_writer_failure_is_reported_before_staging_is_deleted(self):
         import threading
@@ -697,6 +1175,230 @@ class PlayerServices(unittest.TestCase):
             self.assertIsNone(self.s._choose_folders(entry))
         self.assertEqual(entry["selected_folders"], ["000"])
 
+    def test_moveset_alongside_resources_survives_install_and_restart(self):
+        import skyline_player as sp
+        folder = "atmosphere/contents/01006A800016E000/romfs/skyline/plugins/"
+        key = self.install_guest({"ultimate/mods/Ike Moveset/fighter/test.bin": b"model",
+                                  folder + "custom.nro": sample_plugin(2),
+                                  folder + "LibArcropolis.NRO": b"runtime",
+                                  folder + "libsmashline_hook.nro": b"runtime"})
+        book = self.start_plugins(key)
+        entry = book["installed"][key]
+        self.assertEqual(entry["selected_folders"], ["000", "001"])
+        self.assertNotIn("plugin_paths", entry)
+        self.assertEqual(self.installed_names(key), ["000/fighter/test.bin", "001/" + folder + "custom.nro"])
+        self.assertEqual(len(sp.selected(book, str(self.root))), 1)
+        entry["selected_folders"] = ["000"]
+        self.assertEqual(sp.selected(book, str(self.root)), [])
+
+    def test_sibling_code_requires_full_consent_and_validates_on_upgrade(self):
+        full = {"pack/fighter/luigi/model/body/c01/model.numdlb": b"shirt",
+                "plugins/libmoveset.nro": sample_plugin()}
+        self.assertIsNone(self.install_guest(full, answer=None))
+        self.assert_no_new_install()
+        key = self.install_guest(full, answer="costume")
+        self.assertFalse(any(p.endswith(".nro") for p in self.installed_names(key)))
+        before = mods.state()
+        with patch.object(mods, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.install_guest(full)
+        self.assertEqual(mods.state(), before)
+        self.assertFalse(any(p.endswith(".nro") for p in self.installed_names(key)))
+        self.assertEqual(self.install_guest(full), key)
+        self.assertEqual(len(mods.state()["installed"][key]["plugin_files"]), 1)
+        self.assertTrue(mods.delete_mod(key))
+        self.assertFalse((self.root / "files" / key).exists())
+
+    def test_invalid_sibling_does_not_publish_partial_mod(self):
+        with self.assertRaises(ValueError):
+            self.install_guest({"pack/fighter/x.bin": b"x", "plugins/libbad.nro": b"bad"})
+        self.assert_no_new_install()
+
+    def test_sibling_alternatives_stay_selectable_without_double_loading(self):
+        import skyline_player as sp
+        key = self.install_guest({"pack/fighter/x.bin": b"x", "pack/plugin.nro": sample_plugin(1),
+                                  "other/plugin.nro": sample_plugin(2), "Optional/alt.nro": sample_plugin(3),
+                                  "plugins/helper.nro": sample_plugin(4), "Wi-Fi/net.nro": sample_plugin(5)})
+        book = self.start_plugins(key)
+        entry = book["installed"][key]
+        self.assertEqual(len(entry["plugin_files"]), 5)
+        self.assertEqual(len(sp.selected(book, str(self.root))), 2)
+        self.assertEqual({entry["leaves"][s] for s in entry["selected_folders"]}, {"pack", "Shared plugins"})
+        entry["selected_folders"] = [sub for _, sub, rel in entry["plugin_files"] if rel == "other/plugin.nro"]
+        self.assertTrue(sp.selected(book, str(self.root))[0][1].endswith("/other/plugin.nro"))
+
+    def test_loose_spirit_pack_gets_a_single_ui_root(self):
+        full = {"Board/message/msg_spirits.msbt": b"text", "Board/param/database/ui_spirit_db.prc": b"db",
+                "Board/replace/spirits/spirits_0/a.bntx": b"one",
+                "Board/replace_patch/spirits/spirits_0/b.bntx": b"two"}
+        post = {"_idRow": 42, "_sName": "Board"}
+        for prefix in ("", "ui/"):
+            key = mods.install(post, self.archive({p.replace("Board/", "Board/" + prefix): b
+                                                   for p, b in full.items()}))
+            self.assertEqual(self.installed_names(key), sorted("000/ui/" + p.split("/", 1)[1] for p in full))
+
+    def test_forward_aliases_resolve_independently_of_order_and_keep_real_files(self):
+        import mods as resources
+        links = {1: ("one", 2), 2: ("two", 3), 3: ("three", 4), 4: ("four", 8),
+                 5: ("loop", 5), 6: ("left", 7), 7: ("right", 6), 9: ("missing", 10)}
+        for order in (links, dict(reversed(list(links.items())))):
+            self.assertEqual(resources.resolve_file_shares(order, {4: 0, 8: 42}.get),
+                             {1: 0, 2: 0, 3: 0, 5: None, 6: None, 7: None, 9: None})
+        many = {n: (str(n), n + 1) for n in range(3000)}
+        self.assertEqual(set(resources.resolve_file_shares(many, {3000: 7}.get).values()), {7})
+
+    def test_unresolved_share_counts_are_per_pack_and_separate_from_skipped_files(self):
+        import mods as resources
+        import mod_feedback as feedback
+        book = {"enabled": ["a", "b", "c"], "installed": {"a": {}, "b": {}, "c": {}}}
+        owners = {}
+        reports = {}
+        for folder, target in (("a/000", "alpha"), ("b/000", "beta"), ("a/001", "gamma")):
+            sub = self.root / folder
+            sub.mkdir(parents=True)
+            config = {"share-to-added": {"missing": [target]}}
+            (sub / "config.json").write_text(json.dumps(config))
+            reports[folder] = {"resources": 1}
+        resources.mod_config(SimpleNamespace(mods=self.root), list(reports), share_owners=owners)
+        self.assertEqual(len(owners), 3)
+        for target in ("alpha", "gamma"):
+            pair = (resources.config_hash(target)[0], resources.config_hash("missing")[0])
+            reports[owners[pair]]["unresolved_share"] = 1
+        reports["b/000"].update(folder=1, unresolved_share=1)
+        (self.root / "applied.json").write_text(json.dumps({"resource_results": reports}))
+        status = feedback.mounted(book, self.root)
+        self.assertEqual(status["a"][0], feedback.PARTIAL)
+        self.assertIn("2 shared file references", status["a"][1])
+        self.assertNotIn("skipped", status["a"][1])
+        self.assertEqual(status["b"][0], feedback.FAILED)
+        self.assertIn("1 skipped", status["b"][1])
+        self.assertEqual(status["c"][0], feedback.LOADED)
+
+    def test_ai_archive_uses_full_fighter_path_once(self):
+        post = {"_idRow": 42, "_sName": "AI"}
+        target = "brave/ai/param/attack_list_param.prc"
+        for prefix in ("", "fighter/"):
+            key = mods.install(post, self.archive({"Choice/" + prefix + target: b"data"}))
+            self.assertEqual(self.installed_names(key), ["000/fighter/" + target])
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "unknown/ai/param/attack_list_param.prc"
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b"example")
+            mods._restore_fighter_ai(tmp)
+            self.assertTrue(file.is_file())
+
+    def test_source_only_archive_guidance_before_download_and_after_import(self):
+        import mod_warnings
+        for f in ("plugin-source.zip", "arena_enabler_source_code.rar"):
+            self.assertIn("source code", " ".join(mod_warnings.download({"_sFile": f})))
+        self.assertFalse(mod_warnings.download({"_sFile": "resource.zip"}))
+        with self.assertRaisesRegex(ValueError, "plugin source code"):
+            mods.install({"_idRow": 42, "_sName": "Example"},
+                         self.archive({"Code/Cargo.toml": b"", "Code/src/lib.rs": b"source"}))
+        self.assert_no_new_install()
+
+    def test_legacy_unmapped_parameter_explains_why(self):
+        with self.assertRaisesRegex(ValueError, "lacks the game folder and file path"):
+            mods.install({"_idRow": 3, "_sName": "Legacy"}, self.archive({"Mod/0xDD459CC8.prc": b"data"}))
+        self.assert_no_new_install()
+
+    def test_plugin_templates_and_console_extras_are_kept_out_of_resource_results(self):
+        import mods as resources
+        import mod_feedback
+        folder = self.root / "examples"
+        base = "atmosphere/contents/01006A800016E000/"
+        settings = ["configs/example.toml", base + "manual_html/index.html", base + "exefs/main.npdm",
+                    base + "romfs_metadata.bin", base + "romfs/arcropolis.toml",
+                    "fighter/test/motion/body/c00_old/backup.nuanmb"]
+        active = ["fighter/test/motion/body/c00/active.nuanmb", "stage/name_old/a.nutexb",
+                  "configs/other.bin", "fighter/test/params/config.toml"]
+        for path in settings + active:
+            target = folder / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"ok")
+        self.assertEqual(sorted(p for p, _ in resources.mod_files(folder)), sorted(active))
+        self.assertTrue(all((folder / path).is_file() for path in settings))
+        def guide(mid, name):
+            return " ".join(mod_feedback.guide_rows(mid, {}, {"installed": {}}, str(self.root), file=name))
+        self.assertIn("templates", guide(686693, "pack.zip"))
+        self.assertIn("Effects only", guide(447919, "effect.zip"))
+        self.assertNotIn("Effects only", guide(447919, "alpha_origin.zip"))
+
+    def test_code_only_plugin_alternatives_default_to_one(self):
+        import skyline_player as sp
+        import mod_feedback
+        key = self.install_guest({"on 100%/skill.nro": sample_plugin(1), "on Death/skill.nro": sample_plugin(2)})
+        book = self.start_plugins(key)
+        entry = book["installed"][key]
+        self.assertEqual(set(entry["leaves"].values()), {"on 100%", "on Death"})
+        first = sp.selected(book, str(self.root))
+        self.assertEqual(len(first), 1)
+        entry["selected_folders"] = ["001"]
+        second = sp.selected(book, str(self.root))
+        self.assertEqual(len(second), 1)
+        self.assertNotEqual(first[0][0], second[0][0])
+        self.assertEqual(mod_feedback.overlaps(book, {key}, self.root), [])
+        entry["selected_folders"] = ["000", "001"]
+        warnings = mod_feedback.overlaps(book, {key}, self.root)
+        self.assertTrue(any("on 100%" in line and "on Death" in line for line in warnings))
+        book["enabled"] = []
+        self.assertEqual(sp.selected(book, str(self.root)), [])
+
+    def test_slot_effects_request_standard_modules_without_guest(self):
+        import mod_compat
+        import skyline_player as sp
+        import launch_setup
+        import nca
+        import mods as resources
+        files = {"Theme/effect/fighter/test/ef_test_c05.eff": b"fx"}
+        key = mods.install({"_idRow": 42, "_sName": "Theme"}, self.archive(files))
+        def build(*args, **kwargs):
+            self.assertTrue(resources.ONE_SLOT_PLUGIN)
+            return {"files": 1}
+        book = mods.state()
+        with patch.object(mod_compat, "plugin_build", return_value=True), patch.object(mods, "_support_files") as deps, \
+                patch.object(launch_setup, "player_filesystem", return_value=nullcontext(SimpleNamespace(size=4096))), \
+                patch.object(nca, "write_layers"), patch.object(resources, "_apply", side_effect=build):
+            mods.apply_enabled(book, [key], at_start=True)
+            deps.assert_called_once()
+        self.assertTrue(mods.effects_only(book))
+        with self.assertRaises(ValueError):
+            mods._check_player(book)
+        os.environ["OPENSMASH_SESSION_MODE"] = "local"
+        base = self.root / "player/skyline/dump"
+        (base / "skyline").mkdir(parents=True)
+        gen = self.root / book["generation"]
+        (gen / "applied.json").write_text(json.dumps({"stages": [], "mods": [key + "/000"]}))
+        with patch.object(sp, "plugin_build", return_value=True), patch.object(sp, "reader", lambda p: open(p, "rb")), \
+                patch.object(sp, "write_atomic", lambda p, data: Path(p).write_bytes(data)), \
+                patch.object(sp, "_build", return_value=str(base / "modules")) as link:
+            sp.prepare(None, "", [], None, self.native, str(self.root))
+        self.assertTrue(link.call_args.kwargs["standard"])
+        self.assertEqual(link.call_args.args[-1], [])
+        self.assertEqual(mods._check_player(book), (True, False))
+        self.assertEqual(mods._online_selection(book)[4], ())
+        mods.apply_enabled(book, [], at_start=True)
+        self.assertFalse(mods.effects_only(mods.state()))
+
+    def test_effect_support_is_scoped_and_unavailable_dependency_is_atomic(self):
+        import mod_compat
+        fx = self.root / "files/one/000/effect/fighter/sample"
+        fx.mkdir(parents=True)
+        (fx / "ef_sample.eff").write_bytes(b"normal")
+        self.assertFalse(mods._slot_effects([self.root / "files/one/000"]))
+        (fx / "ef_sample_c01.eff").write_bytes(b"costume")
+        self.assertTrue(mods._slot_effects([self.root / "files/one/000"]))
+        with patch.object(mod_compat, "plugin_build", return_value=True), \
+                patch.object(mods, "_support_files", side_effect=ValueError("Missing support file")), \
+                self.assertRaisesRegex(ValueError, "Missing support file"):
+            mods.apply_enabled(self.book, ["one"])
+        self.assertEqual(mods.state(), self.book)
+        self.assertFalse(list(self.root.glob("set-*")))
+        stale = dict(self.book, enabled=["one"], generation="set-1", effects_generation="set-2")
+        self.assertFalse(mods.effects_only(stale))
+        os.environ["SSU_EFFECTS_GENERATION"] = "set-2"
+        with self.assertRaisesRegex(ValueError, "Effect selection changed"):
+            mods._check_player(stale)
+
     def test_plugin_download_cancel_costume_and_bad_guest(self):
         full = {"pack/plugin.nro": sample_plugin(),
                 "pack/fighter/luigi/model/body/c01/model.numdlb": b"shirt"}
@@ -808,7 +1510,13 @@ class PlayerServices(unittest.TestCase):
 
     def test_failed_commit_preserves_original_book_and_removes_new_overlay(self):
         overlay = Mock()
-        overlay._apply.return_value = {"files": 1}
+        def stage(tree, *args, **kwargs):
+            writer = tree.packs
+            writer.place(writer.encode(b"new", "raw", None))
+            writer.finish(self.native.log)
+            self.assertTrue(Path(writer.created[0]).exists())
+            return {"files": 1}
+        overlay._apply.side_effect = stage
         setup = Mock()
         setup.player_filesystem.return_value = nullcontext(SimpleNamespace(size=1))
         with patch.dict(sys.modules, {"mods": overlay, "launch_setup": setup, "nca": Mock()}), \
@@ -817,6 +1525,7 @@ class PlayerServices(unittest.TestCase):
         setup.player_filesystem.assert_called_once_with(with_mods=False)
         self.assertEqual(mods.state(), self.book)
         self.assertFalse(list(self.root.glob("set-*")))
+        self.assertFalse(list((self.root/"resource-packs").glob("*.bin")))
 
     def test_failed_final_progress_discards_overlay_before_retry(self):
         overlay = Mock()
@@ -1023,6 +1732,159 @@ class PlayerServices(unittest.TestCase):
         self.assertIn("contains,ABC%201",s.public_json.call_args.args[0])
         self.assertEqual(calls[-1].args[1],"")
 
+    def test_categories_filter_the_remote_index_and_keep_name_search(self):
+        from urllib.parse import parse_qs, urlsplit
+        s = self.s
+        s.public_json = Mock(return_value={"_aRecords": [], "_aMetadata": {"_nRecordCount": 18}})
+        self.assertEqual(s.MOD_TYPES[0], ("All","",0))
+        self.assertEqual(len({category for _,_,category in s.MOD_TYPES}), 15)
+        for label, root, category in s.MOD_TYPES:
+            with self.subTest(label=label):
+                self.assertEqual(s._catalog_page(2, "A&B / 1", category), ([],18))
+                args = parse_qs(urlsplit(s.public_json.call_args.args[0]).query)
+                self.assertEqual(args["_aFilters[Generic_Game]"], ["6498"])
+                self.assertEqual(args["_nPage"], ["2"])
+                self.assertEqual(args["_aFilters[Generic_Name]"], ["contains,A&B / 1"])
+                self.assertEqual(args.get("_aFilters[Generic_Category]"), [str(category)] if category else None)
+                if root:
+                    self.assertEqual(s._installed_type("test", {"category":root}),root)
+
+    def test_plugin_installers_need_no_parent_lookup_and_keep_consent(self):
+        import mod_requirements as req
+        import skyline_deps
+        s = self.s
+        s._previews = Mock()
+        index = s.MOD_TYPES.index(("Plugins", "Skyline", 3322))
+        actions = iter([(s.FILTER,0,""), (s.X,index,""), (s.X,0,""), (s.BACK,1,""),
+                        (s.X,4,""), (s.BACK,1,""), (s.BACK,0,"")])
+        self.native.mod_view.side_effect = lambda kind,*_: (0,0,"") if kind == s.WAIT else next(actions)
+        with patch.object(s,"_catalog_page",return_value=([],0)) as fetch, \
+             patch.object(skyline_deps,"available",return_value={"smashline"}), \
+             patch.object(skyline_deps,"ensure") as support, patch.object(mods,"install") as install:
+            s.catalog()
+        fetch.assert_called_once_with(1,"",0)
+        support.assert_not_called()
+        install.assert_not_called()
+        self.assertFalse(any(c.args[0] for c in s._previews.call_args_list))
+        grids = [c.args for c in self.native.mod_view.call_args_list if c.args[0]==s.CATALOG]
+        self.assertEqual(grids[1][6][:3], ["Plugins","Installers","plugin_installers"])
+        self.assertEqual([c[1] for c in grids[1][5]][:4], [p.name for p in req.OPTIONAL.values()])
+        self.assertEqual(grids[1][6][3:11], ["Download"]*6+["Installed","Download"])
+        self.assertEqual([g[4] for g in grids],[0,0,0,4])
+        confirmations = [c.args for c in self.native.mod_view.call_args_list if c.args[0]==s.CONFIRM]
+        self.assertEqual([c[1] for c in confirmations], ["plugin","support"])
+        self.assertEqual(confirmations[0][4],1)
+        self.assertIn("Stage Config",confirmations[0][6][0])
+
+    def test_plugin_category_pages_into_skyline_and_back_without_skipping_results(self):
+        s = self.s
+        s._previews = Mock()
+        fetches = []
+        def fetch(page,term,category):
+            fetches.append((page,term,category))
+            return [{"_idRow":500+page,"_sName":"Example"}],9
+        actions = iter([(s.FILTER,0,""), (s.X,9,""), (s.NEXT,0,""), (s.NEXT,0,""),
+                        (s.X,0,""), (s.PREV,0,""), (s.PREV,0,""), (s.BACK,0,"")])
+        self.native.mod_view.side_effect = lambda kind,*_: (0,0,"") if kind==s.WAIT else next(actions)
+        with patch.object(s,"_catalog_page",side_effect=fetch),patch.object(s,"mod_files") as details:
+            s.catalog()
+        self.assertEqual(fetches,[(1,"",0),(1,"",3322),(2,"",3322)])
+        self.assertEqual(details.call_args.args[0]["_idRow"],502)
+        grids = [c.args for c in self.native.mod_view.call_args_list if c.args[0]==s.CATALOG]
+        self.assertEqual([c[2] for c in grids],[1,1,2,3,3,2,1])
+        self.assertEqual(grids[1][5],grids[-1][5])
+        self.assertTrue(all(row for c in s._previews.call_args_list for row,_ in c.args[0]))
+
+    def test_plugin_filter_search_and_live_install_status(self):
+        import mod_requirements as req
+        s = self.s
+        self.assertEqual(s._plugin_targets("stage_config"),["stage_config"])
+        self.assertEqual(s._plugin_targets("ImGui Smash"),["imgui_smash"])
+        self.assertEqual(s._plugin_targets("not a listed plugin"),[])
+        p = req.OPTIONAL["stage_config"]
+        def status():
+            cards,rows,ready = s._plugin_cards(["stage_config"],self.book)
+            self.assertEqual(len(cards),1)
+            self.assertEqual(len(rows),5)
+            return rows[3]
+        self.assertEqual(status(),"Download")
+        self.book["installed"][p.key] = {"skyline":"gb_"+p.digest,"standalone":True}
+        self.assertEqual(status(),"Installed")
+        self.book["enabled"] = [p.key]
+        self.assertEqual(status(),"Enabled")
+        self.book.update(enabled=[],pending_delete=[p.key])
+        self.assertEqual(status(),"Restart to remove")
+
+    def test_installed_plugins_also_find_modules_bundled_with_gameplay(self):
+        s = self.s
+        s._previews = Mock()
+        installed = self.book["installed"]
+        installed["one"].update(title="Fighter",category="Gameplay",skyline="plugin")
+        installed["two"] = dict(installed["one"],title="Other",category="Skyline",skyline="")
+        installed["three"] = dict(installed["one"],title="Skin",category="Skins",skyline="")
+        mods.save(self.book)
+        self.native.mod_view.side_effect = [(s.FILTER,0,""),(s.X,9,""),(s.FILTER,0,""),(s.X,2,""),(s.BACK,0,"")]
+        with patch.object(s,"public_json",side_effect=AssertionError("unexpected network lookup")):
+            s.catalog(True)
+        grids = [c.args for c in self.native.mod_view.call_args_list if c.args[0]==s.LIBRARY]
+        self.assertEqual([c[1] for c in grids[1][5]],["[Skyline] Fighter","Other"])
+        self.assertEqual([c[1] for c in grids[2][5]],["[Skyline] Fighter"])
+
+    def test_type_picker_preserves_search_and_uses_separate_page_caches(self):
+        s = self.s
+        s._previews = Mock()
+        calls = []
+        def fetch(page, term, category):
+            calls.append((page,term,category))
+            item = {"_idRow":100+category,"_sName":str(category),"_bIsObsolete":True}
+            return [item],9
+        actions = iter([(s.SEARCH,0,""),(s.DONE,0,"ICE"),(s.NEXT,0,""),(s.FILTER,0,""),
+                        (s.X,3,""),(s.X,0,""),(s.FILTER,0,""),(s.BACK,1,""),(s.INSTALLED,0,""),
+                        (s.FILTER,0,""),(s.X,4,""),(s.INSTALLED,0,""),(s.FILTER,0,""),(s.X,0,""),
+                        (s.BACK,0,""),(s.BACK,0,"")])
+        def press(kind,*args):
+            return (0,0,"") if kind==s.WAIT else next(actions)
+        self.native.mod_view.side_effect = press
+        with patch.object(s,"_catalog_page",side_effect=fetch),patch.object(s,"mod_files") as details:
+            s.catalog()
+        self.assertEqual(calls,[(1,"",0),(1,"ICE",0),(2,"ICE",0),(1,"ICE",6089)])
+        self.assertEqual(details.call_args.args[0]["_idRow"],6189)
+        grids = [c.args for c in self.native.mod_view.call_args_list if c.args[0]==s.CATALOG]
+        self.assertEqual([g[6][0] for g in grids],["All"]*3+["Stages"]*4+["All"]*2)
+        self.assertEqual(grids[3][1:5],("ICE",1,2,0))
+        self.assertTrue(grids[3][8][0])
+        self.assertEqual([c.args[4] for c in self.native.mod_view.call_args_list if c.args[0]==s.TYPES],[0,3,0,3])
+
+    def test_installed_type_filters_before_paging_and_keeps_the_selected_key(self):
+        s = self.s
+        s._previews = Mock()
+        for n in range(9):
+            self.book["installed"]["mod%d"%n] = dict(self.book["installed"]["one"],title="Map %d"%n,category="Stages")
+        mods.save(self.book)
+        self.native.mod_view.side_effect = [(s.FILTER,0,""),(s.X,3,""),(s.NEXT,0,""),(s.X,0,""),
+                                            (s.FILTER,0,""),(s.X,4,""),(s.FILTER,0,""),(s.X,0,""),(s.BACK,0,"")]
+        with patch.object(s,"public_json",side_effect=AssertionError("unexpected network lookup")), \
+             patch.object(s,"toggle") as manage:
+            s.catalog(True)
+        self.assertEqual(manage.call_args.args[0],"mod8")
+        grids=[c.args for c in self.native.mod_view.call_args_list if c.args[0]==s.LIBRARY]
+        self.assertEqual(grids[1][6],["Stages","9 mods"])
+        self.assertEqual(grids[2][2:4],(2,2))
+        self.assertEqual(grids[-2][5],[])
+        self.assertEqual(grids[-1][6],["All","10 mods"])
+        self.assertEqual(mods.state(),self.book)
+
+    def test_ftp_types_use_folder_structure_and_unknowns_stay_in_other(self):
+        key = "0-1-" + "a"*32
+        for i,(directory, expected) in enumerate([("stage","Stages"),("fighter","Skins"),("effect","Effects"),
+                                                   ("stream;/sound/bgm","Music Packs"),("ui","UI"),("misc","Other/Misc")]):
+            sub="%03d"%i
+            (self.root/"files"/key/sub/directory).mkdir(parents=True)
+            entry={"category":"FTP import","folders":[sub]}
+            self.assertEqual(self.s._installed_type(key,entry),expected)
+        self.assertEqual(self.s._installed_type(key,{"folders":["001"],"skyline":"plugin"}),"Gameplay")
+        self.assertEqual(self.s._installed_type(key,{"folders":["005"],"skyline":"plugin"}),"Skyline")
+
     def archive(self, paths):
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -1104,6 +1966,139 @@ class PlayerServices(unittest.TestCase):
         self.assertEqual(folder.read_bytes(), b"first")
         self.assertFalse((self.root / "files" / mods.ftp_key("First Mod")).exists())
         self.assertEqual(len(mods.state()["installed"]), 1)
+
+    def test_loose_ftp_plugin_uses_full_approval_and_preserves_original(self):
+        import mod_requirements as req, skyline_deps
+        raw = sample_plugin()
+        src = Path(mods.ftp_folder()) / "My plugin.NRO"
+        src.write_bytes(raw)
+        self.assertIn(src.name, mods.ftp_sources())
+        title = {"_sName": "My plugin"}
+        file = {"_sFile": src.name}
+        with patch("mod_compat.plugin_build", return_value=True), patch.object(skyline_deps, "ensure") as deps:
+            ask = Mock(return_value=None)
+            self.assertIsNone(mods.install(title, file, ftp_name=src.name, confirm_plugins=ask))
+            ask.assert_called_once_with(1, [])
+            deps.assert_not_called()
+            self.assertEqual(mods.state(), self.book)
+            key = mods.install(title, file, ftp_name=src.name, confirm_plugins=lambda *_: "full")
+            deps.assert_called_once()
+        self.assertEqual(mods.state()["enabled"], [])
+        self.assertEqual(mods.state()["installed"][key]["plugin_files"],
+                         [["gb_" + hashlib.sha256(raw).hexdigest(), "000", src.name]])
+        with patch.object(req.OPTIONAL["param_hook"], "digest", hashlib.sha256(raw).hexdigest()):
+            self.assertEqual(req.action("param_hook", mods.state(), set()), "Installed")
+            with patch.object(self.s, "toggle") as toggle:
+                self.s._plugin_choice((1, "Mod"), mods.state(), "param_hook")
+                self.assertEqual(toggle.call_args.args[0], key)
+            self.assertEqual(req.action("param_hook", self.start_plugins(key), set()), "Enabled")
+        self.native.download.assert_not_called()
+        self.assertEqual(src.read_bytes(), raw)
+
+    def test_loose_plugin_rejects_bad_input_and_duplicate_support(self):
+        import mod_compat, skyline_build, skyline_deps
+        src = Path(mods.ftp_folder())
+        raw = sample_plugin()
+        with patch.object(mod_compat, "plugin_build", return_value=True), \
+                patch.object(skyline_deps, "ensure") as deps, \
+                patch.dict(skyline_build.RELEASES, {"support": ("libsupport.nro", hashlib.sha256(raw).hexdigest())}):
+            for name, payload in (("empty.nro", b""), ("bad.nro", bytes(200)), ("partial.nro", raw[:260]),
+                                  ("LIBNRO_HOOK.NRO", sample_plugin(2)), ("renamed.nro", raw)):
+                (src/name).write_bytes(payload)
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    mods.install({}, {}, ftp_name=name, confirm_plugins=lambda *_: "full")
+            with patch.object(mod_compat, "MAX_GUEST_IMAGE", 128), self.assertRaisesRegex(ValueError, "oversized"):
+                mods.install({}, {}, ftp_name="renamed.nro", confirm_plugins=lambda *_: "full")
+            for name in ("folder/nested.nro", r"folder\nested.nro", ".hidden.nro"):
+                with self.assertRaises(ValueError):
+                    mods.unpack(src/"renamed.nro", self.root/"out", standalone=name)
+            if sys.platform.startswith("linux"):
+                (src/"link.nro").symlink_to(src/"renamed.nro")
+                self.assertNotIn("link.nro", mods.ftp_sources())
+                with self.assertRaises(ValueError):
+                    mods.install({}, {}, ftp_name="link.nro", confirm_plugins=lambda *_: "full")
+            deps.assert_not_called()
+        self.assertEqual(mods.state(), self.book)
+        self.assertFalse(list(self.root.glob(".install-*")))
+
+    def test_loose_gamebanana_plugin_requires_clean_verified_file(self):
+        import mod_library, skyline_deps
+        raw = sample_plugin()
+        digest = hashlib.md5(raw, usedforsecurity=False).digest()
+        file = {"_idRow": 15, "_sFile": "fighter.nro", "_sDownloadUrl": "https://gamebanana.com/test",
+                "_nFilesize": len(raw), "_sMd5Checksum": digest.hex(), "_sAvResult": "clean"}
+        item = {"_idRow": 14, "_sName": "Test plugin", "_aFiles": [
+            file, dict(file, _bIsArchived=True), dict(file, _sFile="fighter.dll")]}
+        [chosen] = mod_library.archives(item)
+        self.assertEqual(chosen["_sFile"], "fighter.nro")
+        def receive(url, path, limit):
+            Path(path).write_bytes(raw)
+            return 200, "", len(raw), digest
+        self.native.download.side_effect = receive
+        with patch("mod_compat.plugin_build", return_value=True), patch.object(skyline_deps, "ensure") as deps:
+            with self.assertRaisesRegex(ValueError, "flagged"):
+                mods.install(item, dict(chosen, _sAvResult="flagged"), confirm_plugins=lambda *_: "full")
+            self.native.download.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                mods.install(item, dict(chosen, _sMd5Checksum="0"*32), confirm_plugins=lambda *_: "full")
+            deps.assert_not_called()
+            key = mods.install(item, chosen, confirm_plugins=lambda *_: "full")
+            deps.assert_called_once()
+        self.assertEqual(key, "14-15-" + digest.hex())
+        self.assertTrue(mods.state()["installed"][key]["standalone"])
+        self.start_plugins(key)
+
+    def test_stage_config_only_pack_preserves_folder_for_plugin(self):
+        key = mods.install({"_idRow": 32, "_sName": "Stage settings"},
+                           self.archive({"Stage/config_stage.toml": b"test = true"}))
+        entry = mods.state()["installed"][key]
+        self.assertEqual((self.root/"files"/key/"000"/"config_stage.toml").read_bytes(), b"test = true")
+        self.assertEqual(self.s._installed_type(key, entry), "Stages")
+        self.assertNotIn("skyline", entry)
+
+    def test_stage_config_sibling_settings_visible_without_moving_resource_root(self):
+        key = mods.install({"_idRow": 32, "_sName": "Settings and stage"}, self.archive({
+            "B/Settings/config_stage.toml": b"test = true",
+            "A/stage/battlefield/data.bin": b"data"}))
+        entry = mods.state()["installed"][key]
+        self.assertEqual(entry["leaves"], {"000": "A", "001": "Settings"})
+        self.assertEqual((self.root/"files"/key/"001"/"config_stage.toml").read_bytes(), b"test = true")
+        self.assertEqual((self.root/"files"/key/"000"/"stage"/"battlefield"/"data.bin").read_bytes(), b"data")
+
+    def test_stage_alts_different_builds_warn_even_with_distinct_plugin_ids(self):
+        import mod_feedback
+        key = self.install_guest({"A/libstage_alts.nro": sample_plugin(1),
+                                  "B/libstage_alts.nro": sample_plugin(2)})
+        book = mods.state()
+        book["enabled"] = [key]
+        entry = book["installed"][key]
+        self.assertFalse(mod_feedback.overlaps(book, {key}, self.root))
+        entry["selected_folders"] = ["000", "001"]
+        self.assertTrue(any("libstage_alts.nro" in line for line in mod_feedback.overlaps(book, {key}, self.root)))
+        self.assertFalse(mod_feedback.overlaps(book, {"other"}, self.root))
+
+    def test_old_patch_guide_refreshes_and_preserves_offline_notes(self):
+        import mod_warnings
+        key = "626194-1-" + "a"*32
+        s = self.s
+        guide = {"description": "Old stage notes", "requirements": [[0, "stage_config", None]]}
+        entry = dict(self.book["installed"]["one"], guide=guide, warnings=["Original"])
+        self.book["installed"][key] = entry
+        mods.save(self.book)
+        card = s._local_card(key, self.book)
+        notes = s._installed_warnings(key, entry)
+        self.assertIn("original stages", notes[0])
+        self.assertIn("Original", notes)
+        page = {"_idRow": 626194, "_aRequirements": [["stage_config", ""]], "_sText": "New stage notes"}
+        self.assertIn(notes[0], mod_warnings.profile(page))
+        with patch.object(s, "_gamebanana_page", side_effect=[OSError(), page]), \
+                patch.object(s, "_about") as view, patch.object(s, "browser"):
+            s._guide(card, None, None, key=key)
+            self.assertIn("Old stage notes", " ".join(view.call_args.args[1]))
+            s._guide(card, None, None, key=key)
+            rows = " ".join(view.call_args.args[1])
+            self.assertIn("New stage notes", rows)
+            self.assertIn("Missing.", rows)
 
     def test_ftp_paths_and_plugin_confirmation(self):
         source = Path(mods.ftp_folder())
@@ -1281,6 +2276,135 @@ class PlayerServices(unittest.TestCase):
         nested = req.requirements({"_aRequirements": [["Extra", "/mods/42"], legacy]}, 1, found, inherited=2)
         self.assertEqual(nested, found + [(2,"Extra",42)])
 
+    def test_optional_plugins_only_install_pinned_releases(self):
+        import mod_requirements as req, skyline_build, skyline_deps
+        for target, plugin in req.OPTIONAL.items():
+            with self.subTest(target=target):
+                self.assertNotIn(target, skyline_build.RELEASES)
+                self.assertNotIn(target, skyline_deps.DOWNLOADS)
+                prefix = "https://github.com/" + plugin.repo
+                for url in (prefix, prefix+"/releases", prefix+"/releases/latest/",
+                            prefix+"/releases/tag/"+plugin.tag, plugin.url):
+                    self.assertEqual(req._requirement([plugin.name, url])[2], target)
+                for url in (prefix+"/releases/tag/older", plugin.url+".extra", prefix+"-fork",
+                            "https://example.org/"+plugin.filename):
+                    self.assertIsNone(req._requirement([plugin.name, url])[2])
+                self.assertEqual(req._requirement([plugin.filename, ""])[2], target)
+                self.assertTrue(req.switchable(target))
+                self.assertEqual(req.action(target, self.book, set()), "Download")
+                self.assertRegex(plugin.digest, r"^[0-9a-f]{64}$")
+
+    def test_optional_raw_plugin_confirmation_hash_and_restart_selection(self):
+        import mod_requirements as req, skyline_deps
+        s = self.s
+        target = "param_hook"
+        selected = req.OPTIONAL[target]
+        raw = sample_plugin()
+        def receive(url, path, size):
+            self.assertEqual(url, selected.url)
+            self.assertEqual(size, len(raw))
+            Path(path).write_bytes(raw)
+            return 200, "", len(raw), b""
+        self.native.download.side_effect = receive
+        self.native.mod_view.return_value = (s.X, 0, "")
+        digest = hashlib.sha256(raw).hexdigest()
+        with patch("mod_compat.plugin_build", return_value=True), patch.object(skyline_deps, "ensure") as deps, \
+                patch.object(selected, "size", len(raw)), patch.object(selected, "digest", digest):
+            s._plugin_choice((1, "Mod"), self.book, target)
+            deps.assert_not_called()
+            self.assertEqual(mods.state(), self.book)
+            with patch.object(selected, "checksum", digest):
+                s._plugin_choice((1, "Mod"), self.book, target)
+            deps.assert_called_once()
+            self.assertEqual(req.action(target, mods.state(), set()), "Installed")
+            book = self.start_plugins(selected.key)
+            self.assertEqual(req.action(target, book, set()), "Enabled")
+            self.assertEqual(book["installed"][selected.key]["author"], "ultimate-research")
+            self.assertEqual(book["installed"][selected.key]["file"], "libparam_hook.nro")
+
+    def test_stage_config_only_maps_author_and_current_release(self):
+        import mod_requirements as req
+        prefix = "https://github.com/ThatNintendoNerd/stage_config"
+        for suffix in ("", "/releases", "/releases/latest/", "/releases/tag/v1.1.1",
+                       "/releases/download/v1.1.1/release.zip"):
+            self.assertEqual(req._requirement(["[stage_config]", prefix+suffix])[2], "stage_config")
+        for url in (prefix+"/releases/tag/v1.1.0", prefix+"-fork", "https://example.org/stage_config",
+                    prefix+"/releases/download/v1.1.1/other.zip"):
+            self.assertIsNone(req._requirement(["stage_config", url])[2])
+        self.assertEqual(req.requirements({"_aRequirements": [["Stage Config", ""], ["libstage_config", prefix]]}, 1),
+                         [(0, "Stage Config", "stage_config")])
+
+    def test_stage_config_from_requirement_to_installed_plugin(self):
+        import mod_compat, mod_library, mod_requirements as req, skyline_deps, skyline_build
+        s = self.s
+        data = sample_plugin()
+        def package(target, path):
+            self.assertEqual(target, "stage_config")
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(skyline_deps.DIR+"libstage_config.nro", data)
+        stage = {"_idRow": 21, "_sName": "Stage", "_aGame": {"_idRow": 6498},
+                 "_aRequirements": [["stage_config", "https://github.com/ThatNintendoNerd/stage_config/releases"]]}
+        s.public_json = Mock(return_value=stage)
+        choices = iter([(s.X, 1), (s.X, 1), (s.BACK, 1)])
+        self.native.mod_view.side_effect = lambda kind, *_: (*next(choices), "") if kind == s.FILES else (s.X, 0, "")
+        with patch.object(mod_compat, "plugin_build", return_value=True), \
+                patch.object(req.OPTIONAL["stage_config"], "digest", hashlib.sha256(data).hexdigest()), \
+                patch.object(skyline_deps, "optional_plugin", side_effect=package) as fetch, \
+                patch.object(skyline_deps, "ensure") as deps, patch.object(s, "toggle") as toggle:
+            s.mod_files(stage, s._card(stage))
+            views = [c.args for c in self.native.mod_view.call_args_list if c.args[0] == s.FILES]
+            self.assertEqual([v[6][1][2] for v in views], ["Download","Enable","Enable"])
+            self.assertEqual(views[1][6][1][:2], (req.OPTIONAL["stage_config"].title,"Required / Off"))
+            self.assertTrue(all(v[5][0][0] == 21 for v in views))
+            fetch.assert_called_once()
+            deps.assert_called_once()
+            toggle.assert_called_once_with(req.OPTIONAL["stage_config"].key,s._local_card(req.OPTIONAL["stage_config"].key,mods.state()),linked=True)
+            self.assertNotIn("stage_config", skyline_build.RELEASES)
+            self.assertEqual(mods.state()["enabled"], [])
+            self.assertEqual(mod_library.source(req.OPTIONAL["stage_config"].key), (None,None,None))
+            book = self.start_plugins(req.OPTIONAL["stage_config"].key)
+            self.assertEqual(req.action("stage_config", book, set()), "Enabled")
+            entry = book["installed"].pop(req.OPTIONAL["stage_config"].key)
+            book["installed"]["other"] = entry
+            book["enabled"] = ["other"]
+            self.assertEqual(req.provider(book, "stage_config"), "other")
+            s._plugin_choice(s._card(stage), book, "stage_config")
+            fetch.assert_called_once()
+            toggle.assert_called_once()
+            book["enabled"] = []
+            self.assertIsNone(req.provider(book, "stage_config"))
+            book = mods.state()
+            book["enabled"] = []
+            mods.save(book)
+            self.assertTrue(mods.delete_mod(req.OPTIONAL["stage_config"].key))
+            self.assertFalse((self.root/"files"/req.OPTIONAL["stage_config"].key).exists())
+
+    def test_stage_config_cancel_wrong_archive_and_wrong_plugin_leave_library_unchanged(self):
+        import mod_compat, mod_requirements as req, skyline_deps
+        s = self.s
+        self.native.mod_view.return_value = (s.BACK,1,"")
+        s._plugin_choice((1, "Stage"), self.book, "stage_config")
+        self.native.download.assert_not_called()
+        self.native.mod_view.return_value = (s.X,0,"")
+        def receive(url,path,size):
+            Path(path).write_bytes(b"x"*size)
+            return 200,"",size,b""
+        self.native.download.side_effect = receive
+        with patch.object(mod_compat,"plugin_build",return_value=True), patch.object(skyline_deps,"ensure") as deps:
+            s._plugin_choice((1, "Stage"), self.book, "stage_config")
+            self.assertEqual(self.native.download.call_args.args[0],
+                "https://github.com/ThatNintendoNerd/stage_config/releases/download/v1.1.1/release.zip")
+            self.assertEqual(mods.state(), self.book)
+            def different(target, path):
+                with zipfile.ZipFile(path,"w") as archive:
+                    archive.writestr(skyline_deps.DIR+"libstage_config.nro",sample_plugin(7))
+            with patch.object(skyline_deps,"optional_plugin",side_effect=different):
+                s._plugin_choice((1, "Stage"), self.book, "stage_config")
+            deps.assert_not_called()
+            self.assertEqual(mods.state(), self.book)
+            self.assertFalse(list(self.root.glob(".install-*")))
+            self.assertFalse((self.root/"files"/req.OPTIONAL["stage_config"].key).exists())
+
     def test_download_requirement_and_parent_without_leaving_details(self):
         s = self.s
         post = {"_idRow": 2, "_sName": "Original"}
@@ -1297,7 +2421,7 @@ class PlayerServices(unittest.TestCase):
         s.mod_files(post, s._card(post))
         views = [c.args for c in self.native.mod_view.call_args_list if c.args[1] == "requirements"]
         self.assertEqual([v[4] for v in views], [0, 1, 0])
-        self.assertEqual(views[1][6][1:], [("Helper", "Required", "Installed"), ("More", "Required", "Download")])
+        self.assertEqual(views[1][6][1:], [("Helper", "Required / Off", "Enable"), ("More", "Required", "Download")])
         self.assertEqual(views[2][6][0][2], "Installed")
         self.assertEqual([v[5][0][0] for v in views], [2, 2, 2])
         self.assertEqual(self.native.download.call_count, 2)
@@ -1433,23 +2557,66 @@ class PlayerServices(unittest.TestCase):
         self.assertEqual(mw.profile({"_sText":"Warning! Pick one. Leave the others off."}),
                          ("Warning! Pick one. Leave the others off.",))
 
+    def test_critical_details_display_below_downloads_before_any_button_press(self):
+        s = self.s
+        other = "642813-1-" + "b"*32
+        self.book["installed"][other] = dict(title="Base plus 60", folders=["000"], file="other.zip")
+        self.book["enabled"] = [other]
+        mods.save(self.book)
+        post = {"_idRow":573626, "_sName":"Roster", "_aGame":{"_idRow":6498},
+                "_aFiles":[dict(self.archive(["pack/ui/test.bntx"]), _sDescription="Not compatible with Squad Strike")],
+                "_aRequirements":[["Helper","/mods/111"]]}
+        s.public_json = Mock(return_value=post)
+        self.native.mod_view.side_effect = [(0,0,""), (s.BACK,0,"")]
+        s.mod_files(post, s._card(post))
+        view = self.native.mod_view.call_args_list[-1].args
+        self.assertEqual(view[0],s.FILES)
+        self.assertEqual(view[6][1],("Helper","Required","Download"))
+        self.assertEqual(view[8][1],"")
+        self.assertIn("!Warning - Not compatible with Squad Strike",view[9][0])
+        self.assertEqual(" ".join(view[9][0]).lower().count("squad strike"), 1)
+        self.assertIn("!Conflict - Base plus 60", " ".join(view[9][0]))
+        self.assertIn("Required - Helper", " ".join(view[9][0]))
+        self.assertEqual(mods.state(),self.book)
+        self.native.download.assert_not_called()
+
+    def test_download_details_detect_exact_installed_file_conflict_without_enabling(self):
+        s = self.s
+        file = self.archive(["pack/ui/example.bntx"])
+        key = "2-%s-%s" % (file["_idRow"], file["_sMd5Checksum"].lower())
+        self.book["installed"][key] = dict(title="New costume",folders=["000"],file=file["_sFile"])
+        self.book["enabled"] = ["one"]
+        for k in ("one",key):
+            folder = self.root/"files"/k/"000"/"ui"
+            folder.mkdir(parents=True)
+            (folder/"example.bntx").write_bytes(k.encode())
+        mods.save(self.book)
+        post = {"_idRow":2, "_sName":"New costume", "_aGame":{"_idRow":6498}, "_aFiles":[file]}
+        s.public_json = Mock(return_value=post)
+        self.native.mod_view.side_effect = [(0,0,""), (s.BACK,0,"")]
+        s.mod_files(post,s._card(post))
+        lines = self.native.mod_view.call_args_list[-1].args[9][0]
+        self.assertIn("!Conflict - New costume takes priority over Sample"," ".join(lines))
+        self.assertEqual(mods.state(),self.book)
+
     def test_warning_scope_and_navigation(self):
         s = self.s
         clean = dict(self.archive(["pack/fighter/test.nutexb"]),_idRow=5)
         affected = dict(clean, _idRow=4, _sDescription="Not Compatible with Squad Strike")
         post = {"_idRow": 2, "_sName": "Layout"}
         s.public_json = Mock(return_value={**post, "_aGame":{"_idRow":6498}, "_aFiles":[affected, clean]})
-        sequence = iter([(s.SEARCH,1),(s.BACK,0),(s.X,1),(s.SEARCH,1),(s.BACK,0),(s.BACK,1),(s.BACK,1)])
+        sequence = iter([(s.SEARCH,1),(s.X,1),(s.SEARCH,1),(s.BACK,0),(s.BACK,1),(s.BACK,1)])
         self.native.mod_view.side_effect = lambda kind,*_: (0,0,"") if kind==s.WAIT else (*next(sequence),"")
         s.mod_files(post,s._card(post))
         views=[c.args for c in self.native.mod_view.call_args_list if c.args[0]!=s.WAIT]
-        self.assertEqual([v[0] for v in views],[s.FILES,s.ABOUT,s.FILES,s.CONFIRM,s.ABOUT,s.CONFIRM,s.FILES])
+        self.assertEqual([v[0] for v in views],[s.FILES,s.FILES,s.CONFIRM,s.ABOUT,s.CONFIRM,s.FILES])
         self.assertEqual(views[0][8],["",affected["_sDescription"]])
-        self.assertEqual(views[1][1],"warnings")
-        self.assertEqual(views[1][6],[affected["_sDescription"]])
-        self.assertEqual(views[2][4],1)
-        self.assertEqual(views[3][8],[affected["_sDescription"]]*2)
-        self.assertEqual(views[5][4],1)
+        self.assertFalse(any(line.startswith("!") for line in views[0][9][0]))
+        self.assertIn("!Warning - "+affected["_sDescription"], views[0][9][1])
+        self.assertEqual(views[1][4],1)
+        self.assertEqual(views[2][8],[affected["_sDescription"]]*2)
+        self.assertEqual(views[3][6],[affected["_sDescription"]])
+        self.assertEqual(views[4][4],1)
         self.native.download.assert_not_called()
 
     def test_archive_notices_survive_install_and_older_selection(self):
@@ -1487,15 +2654,18 @@ class PlayerServices(unittest.TestCase):
         profile = {"_aGame": {"_idRow": 6498}, "_aFiles": files,
                    "_sText": "<h1>Sky &amp; stars</h1><script>ignore</script><p>" + "Sky ☀ " * 230 + "</p>"}
         s.public_json = Mock(return_value=profile)
-        self.native.mod_view.side_effect = [(0, 0, ""), (s.INSTALLED, 1, ""),
-                                            (s.NEXT, 0, ""), (s.BACK, 0, ""), (s.BACK, 1, "")]
+        self.native.mod_view.side_effect = [(0, 0, ""), (s.RIGHT, 1, ""),
+                                            (s.LEFT, 1, ""), (s.BACK, 1, "")]
         s.mod_files(post, (2, "Sky"))
         views = [c.args for c in self.native.mod_view.call_args_list]
-        self.assertEqual([v[0] for v in views], [s.WAIT, s.FILES, s.ABOUT, s.ABOUT, s.FILES])
-        self.assertTrue(views[1][-1].startswith("Sky & stars Sky"))
-        self.assertNotIn("ignore", views[1][-1])
-        self.assertEqual(views[3][2], 2)
-        self.assertTrue(all(len(row.encode()) < 192 for v in views[2:4] for row in v[6]))
+        self.assertEqual([v[0] for v in views], [s.WAIT, s.FILES, s.FILES, s.FILES])
+        self.assertTrue(views[1][7].startswith("Sky & stars Sky"))
+        self.assertNotIn("ignore", str(views[1][9]))
+        self.assertEqual(views[1][6], views[2][6])
+        self.assertEqual(views[1][9][0], views[2][9][0])
+        self.assertTrue(views[2][9][1][0].startswith("2 / "))
+        self.assertEqual(views[1][9], views[3][9])
+        self.assertTrue(all(len(row.encode()) < 192 for v in views[1:] for block in v[9] for row in block))
         self.assertEqual(views[-1][4], 1)
         self.assertEqual(s._description({"_sText": None, "_sDescription": "Simple"}), "Simple")
         self.assertEqual(s._description({}), "")

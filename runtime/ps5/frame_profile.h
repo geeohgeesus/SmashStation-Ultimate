@@ -68,7 +68,16 @@ void ps5_command_draw_time(uint64_t ns);
 void ps5_command_dispatch_time(uint64_t ns);
 void ps5_command_compile_wait(uint64_t ns);
 void ps5_command_texture_time(uint64_t ns);
-enum Ps5FightWork { PS5_BATTLE_TASKS, PS5_LUA_GC, PS5_FIGHT_WORK_COUNT };
+enum Ps5FightWork { PS5_BATTLE_TASKS, PS5_FIGHTER_CONTROL,
+                     PS5_LINE_PLUGIN, PS5_FIGHT_WORK_COUNT };
+void ps5_match_change(int active);
+void ps5_match_sample(int active, uint64_t missed);
+struct Ps5MatchMark {
+    unsigned round, active, frames, missed, after, roots, last_plugin, in_plugin;
+};
+extern struct Ps5MatchMark ps5_match_mark;
+unsigned ps5_profile_plugin_begin(unsigned number);
+void ps5_profile_plugin_end(unsigned previous);
 struct Cpu;
 
 void ps5_frame_profile_start(void);
@@ -78,6 +87,8 @@ int ps5_compare_write_blocks(void);
 void ps5_guest_reads_save_mask(int enabled);
 int ps5_frame_profile_enabled(void);
 void ps5_frame_profile_refresh(uint64_t missed);
+void ps5_refresh_charge(uint64_t requested, uint64_t allowed);
+void ps5_profile_unmap(uint64_t ns);
 void ps5_frame_profile_fighter_line(void);
 void ps5_frame_profile_sample(enum Ps5FrameThread role, uint64_t command_ns);
 void ps5_time_fight_work(enum Ps5FightWork work, struct Cpu *cpu, void (*run)(struct Cpu *));

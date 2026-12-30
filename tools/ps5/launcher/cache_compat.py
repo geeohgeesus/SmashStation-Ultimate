@@ -61,6 +61,30 @@ CACHE_106 = (
 )
 _PRIOR = (PUBLIC_105, FILTERED_TEST, STORAGE_TEST, OVERLAY_TEST)
 _PRIOR_OBJECTS = {new: tuple(old[i] for old in _PRIOR) for i, new in enumerate(CACHE_106)}
+# Test 3/4 and Test 5 use the same seed, compiler, headers and generator.
+# Test 5 fingerprints the seed and checks the plugin image before translating.
+# Do not include earlier releases that lack the instruction fixes.
+SKYLINE_107_PREVIOUS = "002a9e823bc2723f2dbba85c693a00db6bfab7071d81fab0635b9a38c3de21a0"
+SKYLINE_107_PACKS = "1186ffcf79cbea12673e800f9d0cbb70882425546e3738a87d119d8c43d960fc"
+_PRIOR_OBJECTS[SKYLINE_107_PACKS] = (SKYLINE_107_PREVIOUS,)
+# The optional battle profiler is a separate object added at final link.
+# The compiler, seed and plugin object generator are identical. Never reuse
+# an old linked player, whose runtime imports do not include the new timer.
+SKYLINE_107_JOBS = "e584ac517ccc846508dd312b6f4f3290d38faf6492e6dcfbf99cefddb2f23bb8"
+_PRIOR_OBJECTS[SKYLINE_107_JOBS] = (SKYLINE_107_PREVIOUS, SKYLINE_107_PACKS)
+
+# 1.0.7 battle math is opt-in at the source level. Only marked main
+# units change their source digests and cc1 arguments. main gets a new
+# module input digest too. Reuse verified *objects* with identical inputs,
+# never a previous stock or plugin-linked player with the old main object.
+BATTLE_107 = (
+    "b46a4c6833a50986be3f14b1722671f8bff7c77228c5fba54ec0c21bcc04ecee",
+    "a4c5e66692ee4bc77a98cca9e074952c8b0e52c07b1e6e212403fc81a380a3bf",
+    "6f805cc659b74f00e2944d26f6537046cfb27603cd36220d7b5b82ae87a6a727",
+    "c14177d9ef71f93df02b4d6a824411c9eefaa7f25acdd0c98e719dfc63737961",
+)
+for _before, _after in zip((*CACHE_106[:3], SKYLINE_107_JOBS), BATTLE_107):
+    _PRIOR_OBJECTS[_after] = (_before, *_PRIOR_OBJECTS[_before])
 
 
 def plugin_player_identity(stored, current):
@@ -70,7 +94,7 @@ def plugin_player_identity(stored, current):
         return False
     # The stock receipt, plugin inputs, labels, dependencies, hooks and
     # patches must all be unchanged. The caller verifies the entire output.
-    return (current["abi"] == CACHE_106[3] and compatible(stored.get("abi"), current["abi"]) and
+    return (current["abi"] in (CACHE_106[3], SKYLINE_107_PACKS) and compatible(stored.get("abi"), current["abi"]) and
             dict(stored, abi=current["abi"]) == current)
 
 

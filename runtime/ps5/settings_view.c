@@ -151,7 +151,13 @@ void ps5_settings_service(const Ps5ServiceView *v,float w,float h) {
     } else {
         badge(161,footer+34,109,"D-pad");
         text(297,footer+38,27,253,WHITE,0,"Navigate");
-        wrap(568,footer+28,25,1180,PAPER,2,v->hint);
+        if (!strcmp(v->hint,"Select / Back") || !strcmp(v->hint,"Select or toggle / Cancel")) {
+            int toggle = strstr(v->hint,"toggle") != NULL;
+            button(586,footer+57,'O');
+            text(624,footer+38,27,370,PAPER,0,toggle?"Select or toggle":"Select");
+            button(1064,footer+57,'X');
+            text(1102,footer+38,27,360,PAPER,0,toggle?"Cancel":"Back");
+        } else wrap(568,footer+28,25,1180,PAPER,2,v->hint);
     }
 }
 

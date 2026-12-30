@@ -15,6 +15,11 @@
 
 #define RT_EH_CODE 0xE0E4C5A0u
 
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+void ps5_throw_transfer(uint64_t target_sp);
+void ps5_throw_landed(void);
+#endif
+
 #ifdef _WIN32
 int rt_eh_filter(struct _EXCEPTION_POINTERS *e, u64 sp, u64 lp) {
     EXCEPTION_RECORD *r = e->ExceptionRecord;
@@ -24,7 +29,13 @@ int rt_eh_filter(struct _EXCEPTION_POINTERS *e, u64 sp, u64 lp) {
 }
 #else
 /* Linux: the host exception is a C++ one (linux/eh.cpp throws it; recomp.h's catch asks this) */
-int rt_eh_filter(const RtEhSignal *e, u64 sp, u64 lp) { return e->lp == lp && (e->sp == sp || sp == ~0ull); }   /* (~0: a pad that sets its own sp) */
+int rt_eh_filter(const RtEhSignal *e, u64 sp, u64 lp) {
+    int matched = e->lp == lp && (e->sp == sp || sp == ~0ull);   /* (~0: a pad that sets its own sp) */
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    if (matched) ps5_throw_landed();
+#endif
+    return matched;
+}
 _Noreturn void rt_eh_raise(u64 lp, u64 sp);
 #endif
 
@@ -40,6 +51,9 @@ void rt_unwind_jumpto(Cpu *c) {
     ULONG_PTR info[2] = {(ULONG_PTR)pc, (ULONG_PTR)c->sp};
     RaiseException(RT_EH_CODE, 0, 2, info);
 #else
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    ps5_throw_transfer(c->sp);
+#endif
     rt_eh_raise(pc, c->sp);   /* (a frame takes it; if none does, linux/eh.cpp reports that) */
 #endif
     char name[96];

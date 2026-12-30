@@ -9,6 +9,125 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+
+def dispatch_source(indexed, bench=False):
+    src = (ROOT / "runtime/hle_skyline.c").read_text()
+    defs = src[src.index("typedef void InlineNative("):src.index("HLE(A64InlineHook)")]
+    csk = src[src.index("#define CSK_NAME "):src.index("static void csk_trace_hook(")]
+    i = src.index("void rt_inline_hook(Cpu *c, u64 at) {")
+    run = src[i:src.index("\n}", i)+2]
+    return (("#define __PROSPERO__ 1\n" if indexed else "") +
+            ("#define MEASURE 1\n" if bench else "") + r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <assert.h>
+#include <time.h>
+#include <string.h>
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef uint8_t u8;
+typedef struct {
+    u64 x[31], sp, v[64];
+    u32 fpcr, fpsr;
+    u64 tpidr, tpidrro;
+    void *thread;
+} Cpu;
+typedef int SRWLOCK;
+#define SRWLOCK_INIT 0
+#define LOG(...)
+#define P(t,a) ((t *)(uintptr_t)(a))
+static void AcquireSRWLockExclusive(int *lk) { assert(!*lk); *lk = 1; }
+static void ReleaseSRWLockExclusive(int *lk) { assert(*lk); *lk = 0; }
+static void note_inline_point(u64 at) {}
+static void debug_at(Cpu *c, u64 at) {}
+#ifdef __PROSPERO__
+typedef struct { int entry; } SsuEffectTracker;
+static SsuEffectTracker ps5_effect_tracker(u64 callback) { return (SsuEffectTracker){0}; }
+static int ssu_effect_apply(Cpu *c, const SsuEffectTracker *tracker) { assert(0); return 0; }
+#endif
+static int mods_gate = 1, gates, traces, resolutions, loaded, recurse;
+static void skyline_mods_gate(const char *msg) { ++gates; }
+static void csk_trace_hook(u64 at, u64 callback) { ++traces; }
+static const char *rt_describe(u64 value, char *buf, size_t cap) {
+    ++resolutions;
+    if (value == 5 && !loaded) return "unknown";
+    snprintf(buf, cap, "%s+0x%llx", value==2 || value==5 ? "the_csk_collection_" : "other", (unsigned long long)value);
+    return buf;
+}
+""" + defs + csk + r"""
+static void native(Cpu *c, u64 n) {
+    c->x[1] = 10*c->x[1] + n;
+    if (recurse) { recurse = 0; add_inline_hook(88, 0, native, 8); }
+}
+static void rt_call(Cpu *c, u64 callback) {
+    u64 *p = P(u64, c->x[0]);
+    p[1] = 10*p[1]+callback;
+    p[32] += callback;
+    p[31] = 0;
+    c->x[4] = 42;
+    c->sp = 0;
+    c->fpcr = 9; c->fpsr = 8;
+    c->tpidr = 7; c->tpidrro = 6; c->thread = NULL;
+}
+""" + run + r"""
+int main(void) {
+    u64 stack[512];
+    Cpu c = {0};
+    c.sp = (u64)(stack + 512);
+    c.fpcr = 1; c.fpsr = 2;
+    c.tpidr = 3; c.tpidrro = 4; c.thread = &c;
+    add_inline_hook(88, 1, 0, 0);
+    add_inline_hook(88, 0, native, 3);
+    add_inline_hook(88, 2, 0, 0);
+    add_inline_hook(96, 5, 0, 0);
+    loaded = recurse = 1;
+    rt_inline_hook(&c, 88);
+    assert(c.x[1] == 132 && c.v[0] == 3 && gates == 1 && traces == 1);
+    assert(c.sp == (u64)(stack + 512) && c.x[4] == 0);
+    assert(c.fpcr == 1 && c.fpsr == 2);
+    assert(c.tpidr == 3 && c.tpidrro == 4 && c.thread == &c);
+    c.x[1] = 0;
+    rt_inline_hook(&c, 88);
+    assert(c.x[1] == 1328 && c.v[0] == 6);
+    rt_inline_hook(&c, 96);
+    assert(c.x[1] == 13285 && gates == 3);
+    int resolved = resolutions;
+    rt_inline_hook(&c, 96);
+    assert(c.x[1] == 132855 && gates == 4);
+#ifdef __PROSPERO__
+    assert(resolutions == resolved);
+#endif
+    for (int i=0; i<595; ++i) add_inline_hook(1000+4*i, 1, 0, 0);
+    int before = resolutions;
+    clock_t start = clock();
+    unsigned n = 2048;
+#ifdef MEASURE
+    n = 300000;
+#endif
+    u64 sum = 0;
+    for (unsigned i=0; i<n; ++i) {
+        c.x[1] = 0;
+        rt_inline_hook(&c, 1000+4*(i % 595));
+        sum += c.x[1];
+    }
+    assert(sum == n);
+#ifdef __PROSPERO__
+    assert(resolutions == before);
+#endif
+#ifdef MEASURE
+    printf("600 registrations, %u calls, %d names formatted, %.3f ms\n",
+           n, resolutions-before, 1000.*(clock()-start)/CLOCKS_PER_SEC);
+#endif
+    for (unsigned i=inline_n; i<4096; i++) add_inline_hook(5000+4*i, 0, native, 4);
+    add_inline_hook(88, 0, native, 9);
+    c.x[1] = 0;
+    rt_inline_hook(&c, 88);
+    assert(c.x[1] == 1328 && inline_n == 4096);
+    return 0;
+}
+""")
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "requires Linux cc")
 class PacingTests(unittest.TestCase):
     def exercise(self, text):
@@ -75,6 +194,139 @@ int main(void) {
         queue = src[src.index("static int enqueue("):src.index("/* Defer disk")]
         self.exercise(CACHE_STUBS + state + queue + CACHE_TESTS)
 
+
+    def test_compute_wakeup_precedes_cache_bookkeeping(self):
+        src = (ROOT / "runtime/gpu_vk.c").read_text()
+        start = src.index("static CONDITION_VARIABLE ps5_compute_ready")
+        notify = src[start:src.index("\n#endif", start)]
+        result = src[src.index("static void shader_result("):src.index("static void shader_make(")]
+        body = src[src.index("static void shader_job(Job *j) {"):src.index("static int make_log_left(void);", start)]
+        self.assertIn("shader_result(s, 2);", body)
+        self.assertLess(body.index("shader_result(s, 1);"), body.index("warm_list_compute("))
+        self.assertLess(body.index("shader_make(s, hlsl);"), body.index("warm_list_compute("))
+        self.exercise(STAGE_STUBS + JOB_STUBS + notify + r"""
+#define __PROSPERO__ 1
+#define SHADER_COMPUTE 2
+typedef struct { int stage; volatile LONG state; } VShader;
+""" + result + r"""
+int main(void) {
+    VShader s = {SHADER_COMPUTE, 0};
+    shader_result(&s, 1);
+    assert(wakes == 1 && !jobs_lock && s.state == 1);
+    ps5_wait_compute(&s.state);
+    assert(!waited);
+    shader_result(&s, 2);
+    assert(wakes == 2 && s.state == 2 && !jobs_lock);
+    return 0;
+}
+""")
+
+    def test_buffer_release_timeout_turn_and_rollback(self):
+        src = (ROOT / "runtime/ipc_vi.c").read_text()
+        i = src.index("        int slot = -1;", src.index("case DEQUEUE_BUFFER:"))
+        j = src.index("        if (slot >= 0) slot = rb_dequeue_pick", i)
+        self.exercise(r"""
+#include <stdint.h>
+#include <stdlib.h>
+#include <assert.h>
+#define __PROSPERO__ 1
+#define FREE 0
+#define ACQUIRED 1
+#define SLOTS 3
+typedef uint64_t u64;
+typedef unsigned DWORD;
+struct { struct { int has_buffer, state; } slots[3]; int lock, freed; } queue;
+int rb_fast, vi_reacq = -1, queue_holder = 7, queue_held_since, delay, release, turn;
+void (*kernel_pace_hook)(int);
+int GetCurrentThreadId(void) { return 7; }
+int GetTickCount64(void) { return 5; }
+int vi_turn_pick(u64 mask, int lowest) { return turn ? (mask & 4 ? 2 : -1) : lowest; }
+int SleepConditionVariableSRW(int *cv, int *lock, DWORD ms, int flags) {
+    assert(!queue_holder && lock == &queue.lock && cv == &queue.freed && !flags);
+    delay += ms;
+    if (release) queue.slots[2].state = FREE;
+    return release;
+}
+int attempt(void) {
+""" + src[i:j] + r"""
+    return slot;
+}
+int main(void) {
+    unsetenv("SSBU_VI_DEQUEUE_WAIT_MS");
+    queue.slots[2].has_buffer = 1;
+    assert(attempt() == 2 && !delay);
+    queue.slots[2].state = 1;
+    rb_fast = 1;
+    assert(attempt() == -1 && !delay);
+    rb_fast = 0;
+    assert(attempt() == -1 && delay == 2 && queue_holder == 7 && queue_held_since == 5);
+    queue.slots[0].has_buffer = 1;
+    release = turn = 1;
+    assert(attempt() == 2 && delay == 4);
+    assert(attempt() == 2 && delay == 4);
+    return 0;
+}
+""")
+
+    def test_indexed_plugin_dispatch_keeps_order_and_context(self):
+        self.exercise(dispatch_source(True))
+
+
+    def test_busy_graphics_queue_keeps_one_maker_for_compute_in_fight(self):
+        src = (ROOT / "runtime/gpu_vk.c").read_text()
+        i = src.index("static CONDITION_VARIABLE compute_jobs_cv")
+        j = src.index("\n#endif", i)
+        k = src.index("static DWORD WINAPI maker_main(")
+        l = src.index("static void makers_start(", k)
+        self.exercise(STAGE_STUBS + JOB_STUBS + r"""
+#define __PROSPERO__ 1
+#define WINAPI
+#define INFINITE 0xffffffffu
+#include <setjmp.h>
+static jmp_buf idle;
+static int order[10], count;
+static void InterlockedDecrement(int *n) { --*n; }
+static int sleep_until_ready(int *cv, int *lock, DWORD ms, int flags) {
+    assert(ms == INFINITE && *lock);
+    ReleaseSRWLockExclusive(lock);
+    longjmp(idle, 1);
+}
+#define SleepConditionVariableSRW sleep_until_ready
+""" + src[i:j] + src[k:l] + r"""
+static Job list[5];
+static void run(Job *j) { order[count++] = j - list; }
+static void drain(int reserved) {
+    if (!setjmp(idle)) maker_main(reserved ? &compute_jobs_cv : NULL);
+    assert(!jobs_lock);
+}
+int main(void) {
+    for (int i = 0; i < 5; i++) list[i].run = run;
+    fighting = has_compute_maker = 1;
+    job_add(list);
+    job_add(list+1);
+    drain(1);
+    assert(count == 0 && jobs_pending == 2);
+    enqueue_job(list+2, 1);
+    enqueue_job(list+3, 1);
+    job_add(list+4);
+    drain(1);
+    assert(count == 2 && order[0] == 3 && order[1] == 2 && !last_urgent);
+    assert(jobs_pending == 3 && jobs_head == list && jobs_tail == list+4);
+    drain(0);
+    assert(count == 5 && order[2] == 0 && order[3] == 1 && order[4] == 4 && !jobs_pending);
+    fighting = 0;
+    job_add(list);
+    drain(1);
+    assert(!jobs_pending && order[5] == 0);
+    has_compute_maker = 0;
+    fighting = 1;
+    enqueue_job(list+1, 1);
+    drain(0);
+    assert(order[6] == 1 && !jobs_pending && !last_urgent && !jobs_head);
+    return 0;
+}
+""")
+
     def test_large_texture_fast_path_matches_decoder(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "tex"
@@ -93,7 +345,8 @@ int main(void) {
         src = (ROOT / "runtime/ps5/player_platform.c").read_text()
         begin = src.index("struct CommandSample {")
         end = src.index("void ps5_frame_profile_sample(", begin)
-        self.exercise(STAGE_STUBS + "#include <pthread.h>\n" + src[begin:end] + COMMAND_TESTS)
+        shared = next(s for s in src.splitlines() if s.startswith("static pthread_mutex_t slow_lock ="))
+        self.exercise(STAGE_STUBS + "#include <pthread.h>\n" + shared + "\n" + src[begin:end] + COMMAND_TESTS)
 
     def test_fps_uses_completed_present_intervals(self):
         src = (ROOT / "runtime/gpu_overlay.c").read_text()
@@ -399,7 +652,7 @@ static void ReleaseSRWLockExclusive(int *lock) { assert(*lock); *lock = 0; }
 static void WakeConditionVariable(int *cv) { ++wakes; }
 static void WakeAllConditionVariable(int *cv) { assert(jobs_lock); ++wakes; }
 static void InterlockedIncrement(int *p) { ++*p; }
-static void shader_job(Job *j) { ++runs; result = 1; }
+static void InterlockedExchange(volatile LONG *p, LONG v) { assert(jobs_lock); *p = v; }
 void ps5_command_compile_wait(uint64_t ns) { waited = ns; }
 static int SleepConditionVariableSRW(int *cv, int *lock, unsigned ms, int flags) {
     assert(*lock && ms && ms <= 250);
@@ -410,6 +663,12 @@ static int SleepConditionVariableSRW(int *cv, int *lock, unsigned ms, int flags)
 }
 '''
 JOB_TESTS = r'''
+static void ps5_compute_job(Job *j) {
+    ++runs;
+    int before = wakes;
+    ps5_publish_compute(&result, 1);
+    assert(result == 1 && wakes == before + 1 && !jobs_lock);
+}
 int main(void) {
     Job first = {0}, second = {0}, compute = {0, ps5_compute_job};
     job_add(&first);
@@ -429,6 +688,10 @@ int main(void) {
     nmakers = 0;
     enqueue_job(&compute, 1);
     assert(runs == 2 && jobs_pending == 3);
+    int before = wakes;
+    ps5_publish_compute(&result, 2);
+    ps5_wait_compute(&result);
+    assert(result == 2 && wakes == before + 1 && !waited && !jobs_lock);
 }
 '''
 

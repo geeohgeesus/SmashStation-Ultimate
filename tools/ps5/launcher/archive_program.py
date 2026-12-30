@@ -1,32 +1,152 @@
 """Read the boot modules directly from the selected player's 13.0.5 update."""
 import os
+import struct
 import xml.etree.ElementTree as ET
 
 from game_version import UPDATE_TITLE_VERSION
 from launch_io import reader
-from patch_metadata import PATCH, TITLE, package_entries, package_records, patch_version
+from patch_metadata import (PATCH, TITLE, embedded_patch, embedded_records, package_entries,
+                            package_records, patch_version)
 
 
-def update_program(stream):
-    entries = package_entries(stream, stream.seek(0, 2))
-    names = {name.lower(): (off, size) for name, off, size in entries}
-    if len(names) != len(entries):
-        raise ValueError("The update has duplicate entries")
-    programs = set()
-    for xml in package_records(stream, entries):
-        if patch_version(xml) == UPDATE_TITLE_VERSION:
-            for content in ET.fromstring(xml).findall("Content"):
-                if content.findtext("Type") == "Program":
-                    ident = (content.findtext("Id") or "").lower()
-                    if len(ident) != 32 or any(c not in "0123456789abcdef" for c in ident):
-                        raise ValueError("Invalid program ID in the update metadata")
-                    programs.add(ident + ".nca")
-    if not programs:
+def _xml_record(xml):
+    root = ET.fromstring(xml)
+    if root.findtext("Type") != "Patch":
         return None
-    if len(programs) != 1 or not programs.issubset(names):
-        raise ValueError("The 13.0.5 update must contain its unique program")
-    name = programs.pop()
-    return name, names[name], entries
+    version = patch_version(xml)
+    if version is None:
+        return "different title", ()
+    programs = []
+    for item in root.findall("Content"):
+        if item.findtext("Type") == "Program":
+            ident = (item.findtext("Id") or "").strip().lower()
+            if len(ident) != 32 or any(c not in "0123456789abcdef" for c in ident):
+                raise ValueError("Invalid program ID in update metadata")
+            programs.append((ident, None))
+    return version, programs
+
+
+def _binary_records(stream, entries, load_keys, errors):
+    from nca import Nca, pfs0_entries
+    tickets = None
+    for name, offset, size in entries:
+        if not name.lower().endswith(".cnmt.nca"):
+            continue
+        # Mixed packages can also contain unreadable DLC. Discard the entire
+        # bad record, then continue looking for independently valid metadata.
+        nca = None
+        try:
+            if size < 0xc00:
+                raise ValueError("Incomplete metadata container")
+            if tickets is None:
+                tickets = package_tickets(stream, entries)
+            try:
+                keys = load_keys()
+            except (ValueError, OSError):
+                errors.add("keys")
+                return
+            nca = Nca(getattr(stream, "name", ""), offset=offset, stream=stream,
+                      prod=keys, title_keys=tickets)
+            if nca.title_id != PATCH:
+                if nca.title_id & 0xfff == 0x800:
+                    yield "different title", ()
+                continue
+            records = [embedded_patch(*entry) for entry in embedded_records(nca, size, pfs0_entries)]
+            if not records:
+                errors.add("metadata missing")
+            yield from records
+        except SystemExit as error:
+            errors.add("keys" if "key" in str(error).lower() else "metadata invalid")
+        except OSError:
+            errors.add("unreadable")
+        except (ValueError, IndexError, KeyError, struct.error, NotImplementedError, OverflowError) as error:
+            # An unreadable directory in an encrypted container can be a key
+            # mismatch or a bad transfer. Never print a backend error or path.
+            encrypted = nca is not None and not nca.plaintext
+            errors.add("keys" if encrypted and "directory" in str(error) else "metadata invalid")
+
+
+# Prefer a precise failure on the matching update over an unrelated package.
+FAILURES = ("missing", "addon", "different title", "header", "unreadable", "metadata missing",
+            "metadata invalid", "keys", "old", "new", "program missing", "compressed", "ambiguous")
+
+
+def best_reason(left, right):
+    return max((left, right), key=FAILURES.index)
+
+
+def _find_program(records, entries, names):
+    reason = "addon"
+    matches = set()
+    for record in records:
+        if record is None:
+            continue
+        version, programs = record
+        if version == "different title":
+            reason = best_reason(reason, version)
+        elif version != UPDATE_TITLE_VERSION:
+            reason = best_reason(reason, "old" if version < UPDATE_TITLE_VERSION else "new")
+        elif len(programs) > 1:
+            return "ambiguous", None
+        elif not programs:
+            reason = best_reason(reason, "program missing")
+        else:
+            ident, expected = programs[0]
+            name = ident + ".nca"
+            if name not in names:
+                reason = best_reason(reason, "compressed" if ident + ".ncz" in names else "program missing")
+            elif not names[name][1] or (expected is not None and names[name][1] != expected):
+                return "metadata invalid", None
+            else:
+                matches.add(name)
+    if len(matches) > 1:
+        return "ambiguous", None
+    if matches:
+        name = matches.pop()
+        return "verified", (name, names[name], entries)
+    return reason, None
+
+
+def inspect_package(stream, load_keys):
+    """Use the same package selection rules for first boot, relink and live mounting."""
+    size = stream.seek(0, 2)
+    stream.seek(0)
+    if stream.read(4) != b"PFS0":
+        return "header", None
+    entries = package_entries(stream, size)
+    names = {name.lower(): (off, length) for name, off, length in entries}
+    if len(names) != len(entries):
+        return "ambiguous", None
+    reason = "metadata missing"
+    if any(name.endswith(".cnmt.xml") for name in names):
+        try:
+            records = (_xml_record(xml) for xml in package_records(stream, entries))
+            reason, program = _find_program(records, entries, names)
+        except (ET.ParseError, ValueError, LookupError):
+            reason, program = "metadata invalid", None
+        if program:
+            return "xml", program
+        if reason == "ambiguous":
+            return reason, None
+    if any(name.endswith(".cnmt.nca") for name in names):
+        errors = set()
+        records = _binary_records(stream, entries, load_keys, errors)
+        result, program = _find_program(records, entries, names)
+        if program:
+            return "embedded", program
+        for error in errors:
+            result = best_reason(result, error)
+        if reason == "metadata missing":
+            return result, None
+        reason = best_reason(reason, result)
+    return reason, None
+
+
+def update_program(stream, keys=None):
+    reason, program = inspect_package(stream, lambda: keys or {})
+    if reason in ("metadata invalid", "ambiguous", "program missing", "header"):
+        raise ValueError("Invalid or incomplete update program")
+    return program
 
 
 def personal_keys(app, paths):

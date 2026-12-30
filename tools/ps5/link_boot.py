@@ -74,6 +74,16 @@ def build_runtime_archive(kit, output, jobs, shader_sdk=None, *, console_player=
         subprocess.run([sys.executable, RUNTIME.parent / "tools/linux/make_overlay_font.py", work / "overlay_font.h"], check=True)
         subprocess.run([sys.executable, RUNTIME.parent / "tools/ps5/mod_font.py", work / "mod_font.h"], check=True)
 
+        # Use the checked-in original font so end users need no font tools
+        # and updating just the player also updates controller prompts.
+        prompts = (RUNTIME / "ps5/dualsense.ttf").read_bytes()
+        if not prompts.startswith(b"\0\1\0\0") or len(prompts) > 65536:
+            raise ValueError("Invalid PS5 prompt font")
+        (work / "ps5_prompt_font.h").write_text(
+            "static const unsigned char ps5_prompt_font[] = {\n" +
+            "".join(",".join(map(str, prompts[i:i+32])) + ",\n" for i in range(0, len(prompts), 32)) +
+            "};\n", encoding="ascii")
+
         def compile_source(source):
             obj = work / (source.stem + ".o")
             flags = ["-std=gnu++20", "-fexceptions"] if source.suffix == ".cpp" else ["-std=gnu11"]
@@ -81,11 +91,23 @@ def build_runtime_archive(kit, output, jobs, shader_sdk=None, *, console_player=
                 flags += ["-DSSBU_HAVE_VPX", "-I", RUNTIME.parent / "third_party/libvpx"]
             if source.name == "ipc_opus.c":
                 flags.append("-DSSBU_HAVE_OPUS")
+            if source.name == "player_platform.c" and os.environ.get("SSU_TEST_FRAME_TOTALS") == "1":
+                flags.append("-DSSU_TEST_FRAME_TOTALS")
             if source.name == "host.c":
                 flags.append("-Dmain=opensmash_player_main")
+            if source.name in ("player_platform.c", "host.c", "hle_unwind.c", "hle_nv.c", "memory.c",
+                               "hle_paramconfig.c", "hle_rb_core.c", "kernel.c", "hle_rb_wraps.c") and os.environ.get("SSU_TEST_FIGHT_PROFILE") == "1":
+                flags.append("-DSSU_TEST_FIGHT_PROFILE")
+                if os.environ.get("SSU_TEST_BATTLE_JOBS") == "1":
+                    flags.append("-DSSU_TEST_BATTLE_JOBS")
+            if source.name == "hle_skyline.c" and os.environ.get("SSU_TEST_LOCAL_PLUGIN"):
+                module = os.environ["SSU_TEST_LOCAL_PLUGIN"]
+                if os.environ.get("SSU_TEST_FIGHT_PROFILE") != "1" or not re.fullmatch(r"gb_[0-9a-f]{64}", module):
+                    raise ValueError("Offline comparison requires a profiled test build and an exact plugin digest")
+                flags.append(f'-DSSU_TEST_LOCAL_PLUGIN="{module}"')
             if source.name in ("net_region.c", "net_relay.c", "hle_online.c", "hle_rb_link.c", "upnp.c"):
                 flags += ["-Dgetaddrinfo=opensmash_getaddrinfo", "-Dfreeaddrinfo=opensmash_freeaddrinfo"]
-            if source.name == "gpu_overlay.c":
+            if source.name in ("gpu_overlay.c", "hle_pl.c"):
                 flags += ["-I", work]
             if source.name == "hle_pad.c":
                 flags += ["-I", kit / "kit/src/host/ps5"]

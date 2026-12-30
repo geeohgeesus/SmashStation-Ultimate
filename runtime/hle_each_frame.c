@@ -11,6 +11,9 @@
  * The wraps have no code signature yet (tools/recomp.py wrap-sig prints one, from the game). */
 #include "frame_hooks.h"
 #include "host.h"
+#ifdef __PROSPERO__
+#include "ps5/frame_profile.h"
+#endif
 
 typedef struct FrameHook { int order; FrameHookFn *before, *after; void *ctx; } FrameHook;
 typedef struct FrameHooks { int n; FrameHook hook[FRAME_HOOKS_MAX]; } FrameHooks;
@@ -48,12 +51,19 @@ int frame_hook_count(int point) {
 }
 
 /* The befores from the outermost in, the game's function, the afters from the innermost out. */
-static void run(const FrameHooks *l, Cpu *c, GuestFn *orig) {
+static void run(const FrameHooks *l, Cpu *c, GuestFn *orig, int point) {
     u64 args[8];
     memcpy(args, c->x, sizeof args);
     for (int i = 0; i < l->n; i++)
         if (l->hook[i].before) l->hook[i].before(c, args, l->hook[i].ctx);
-    orig(c);
+#ifdef __PROSPERO__
+    if (point == FRAME_HOOK_LINE)
+        ps5_time_fight_work(PS5_FIGHTER_CONTROL, c, orig);
+    else
+#else
+    (void)point;
+#endif
+        orig(c);
     for (int i = l->n; i-- > 0;)
         if (l->hook[i].after) l->hook[i].after(c, args, l->hook[i].ctx);
 }
@@ -64,7 +74,7 @@ static void run(const FrameHooks *l, Cpu *c, GuestFn *orig) {
 HLE_WRAP_EXPORT(_ZN7lua2cpp16L2CFighterCommon31sys_line_system_control_fighterEv) {
     const FrameHooks *l = __atomic_load_n(&in_use[FRAME_HOOK_LINE], __ATOMIC_ACQUIRE);
     if (!l) { orig(c); return; }
-    run(l, c, orig);
+    run(l, c, orig, FRAME_HOOK_LINE);
 }
 
 /* The frame end of the graphics module (FRAME_END in game_addr.h): it compares the game's refresh
@@ -74,7 +84,7 @@ HLE_WRAP_EXPORT(_ZN7lua2cpp16L2CFighterCommon31sys_line_system_control_fighterEv
 HLE_WRAP(71038701e0) {
     const FrameHooks *l = __atomic_load_n(&in_use[FRAME_HOOK_END], __ATOMIC_ACQUIRE);
     if (!l) { f_71038701e0_orig(c); return; }
-    run(l, c, f_71038701e0_orig);
+    run(l, c, f_71038701e0_orig, FRAME_HOOK_END);
 }
 
 /* The player record builder (PLAYER_RECORD_BUILDER in game_addr.h): one player's choice on the
@@ -84,5 +94,5 @@ HLE_WRAP(71038701e0) {
 HLE_WRAP(71017880c0) {
     const FrameHooks *l = __atomic_load_n(&in_use[FRAME_HOOK_RECORD], __ATOMIC_ACQUIRE);
     if (!l) { f_71017880c0_orig(c); return; }
-    run(l, c, f_71017880c0_orig);
+    run(l, c, f_71017880c0_orig, FRAME_HOOK_RECORD);
 }

@@ -61,12 +61,12 @@ def runtime_functions(runtime):
     return sorted(names), sorted(addresses), sorted(exported)
 
 
-def imports(runtime):
+def imports(runtime, extra=()):
     """[(name, kind)] of every runtime function the library calls through a slot, in slot order:
     kind "core" (CORE), "hle" (HLE), "wrap" (HLE_WRAP, by address) or "export" (HLE_WRAP_EXPORT).
     Every one the runtime has, used or not: the program checks that the library's set is its own."""
     names, addresses, exported = runtime_functions(runtime)
-    return ([(name, "core") for name, _head, _args in CORE] + [(f"hle_{n}", "hle") for n in names]
+    return ([(name, "core") for name, _head, _args in CORE + extra] + [(f"hle_{n}", "hle") for n in names]
             + [(f"hle_wrap_{a:x}", "wrap") for a in addresses] + [(f"hle_wrap_{n}", "export") for n in exported])
 
 
@@ -79,11 +79,11 @@ def _call(head, slot, args):
     return f"{{ {call}; }}" if head.startswith("void ") else f"{{ return {call}; }}"
 
 
-def tables_text(runtime):
+def tables_text(runtime, *, extra=(), delegates=None):
     """game_tables.c, the library's side (see the top of this file and runtime/game_dll.h)."""
     _names, addresses, _exported = runtime_functions(runtime)
-    every = imports(runtime)
-    core = {name: (head, args) for name, head, args in CORE}
+    every = imports(runtime, extra)
+    core = {name: (head, args) for name, head, args in CORE + extra}
     out = ["/* The game library's side of its interface with the runtime program (runtime/game_dll.h), written by\n"
            " * tools/game_dll.py from the runtime's sources: each runtime function the game's C calls is one here that\n"
            " * calls the program's through a slot runtime/host.c fills by its name. */\n",
@@ -114,7 +114,13 @@ def tables_text(runtime):
     for a in addresses:
         out.append(f'#ifdef _WIN32\nGuestFn f_{a:x}_orig;\n#pragma comment(linker, "/alternatename:f_{a:x}_orig=rt_game_missing")\n'
                    f"#else\n__attribute__((weak)) void f_{a:x}_orig(Cpu *c) {{ rt_game_missing(c); }}\n#endif\n")
-    out.append("static const RtGameOrig origs[] = {\n" + "".join(f"    {{0x{a:X}ull, f_{a:x}_orig}},\n" for a in addresses)
+    # Optional diagnostic units only replace the body invoked by the existing
+    # wrapper. The uninstrumented player still calls its original body.
+    originals = {a: f"f_{a:x}_orig" for a in addresses}
+    for address, name in (delegates or {}).items():
+        out.append(f"__attribute__((weak)) void {name}(Cpu *c) {{ {originals[address]}(c); }}\n")
+        originals[address] = name
+    out.append("static const RtGameOrig origs[] = {\n" + "".join(f"    {{0x{a:X}ull, {originals[a]}}},\n" for a in addresses)
                + "    {0, 0}\n};\n\n")
     if os.environ.get("SSBU_BUILD_COMMIT_CHECK", "1").strip() != "0":
         out.append("/* The commit this library was linked from: tools/build_commit.py writes it over the 40 '?' right after the\n"
@@ -131,7 +137,7 @@ def tables_text(runtime):
     return "".join(out)
 
 
-def funcs_text(runtime):
+def funcs_text(runtime, *, extra=()):
     """game_funcs.c, the program's side (see the top of this file and runtime/game_dll.h)."""
     _names, addresses, exported = runtime_functions(runtime)
     out = ["/* The runtime program's side of its interface with the game library (runtime/game_dll.h), written by\n"
@@ -142,7 +148,8 @@ def funcs_text(runtime):
     out += [f"GuestFn hle_wrap_{a:x};\n" for a in addresses]
     out += [f"void hle_wrap_{n}(Cpu *c, GuestFn *orig);\n" for n in exported]
     out += [f"static GuestFn *orig_{a:x} = rt_wrap_missing;\nvoid f_{a:x}_orig(Cpu *c) {{ orig_{a:x}(c); }}\n" for a in addresses]
-    rows = [f'    {{"{name}", (RtGameFn *){name}, 0, 0}},\n' for name, _h, _a in CORE]
+    out.extend(head + ";\n" for _, head, _ in extra)
+    rows = [f'    {{"{name}", (RtGameFn *){name}, 0, 0}},\n' for name, _h, _a in CORE + extra]
     rows += [f'    {{"hle_wrap_{a:x}", (RtGameFn *)hle_wrap_{a:x}, 0x{a:X}ull, &orig_{a:x}}},\n' for a in addresses]
     rows += [f'    {{"hle_wrap_{n}", (RtGameFn *)hle_wrap_{n}, 0, 0}},\n' for n in exported]
     out.append("\nconst RtGameFunc rt_game_funcs[] = {\n" + "".join(rows) + "    {0, 0, 0, 0}\n};\n"

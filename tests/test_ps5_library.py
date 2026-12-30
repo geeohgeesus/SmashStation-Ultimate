@@ -41,8 +41,71 @@ class Workspace(unittest.TestCase):
         self.enterContext(patch.object(service, "ROOT", str(self.root)))
         self.book = {"installed": {A: record("Pack", {"000": "Red", "001": "Blue"}),
                                    B: record("Other", {"000": "x"})},
-                     "enabled": [A, B], "folder_order": ORDER, "generation": "set-20"}
+                     "enabled": [A, B], "folder_order": list(ORDER), "generation": "set-20"}
         service.save(self.book)
+
+    def test_sort_required_first_keeps_variants_disabled_slots_and_unrelated_order(self):
+        book = self.book
+        d = "14-13-" + "d"*32
+        book["installed"][d] = record("Separate", {"000":"Single"})
+        book["enabled"].append(d)
+        book["folder_order"].insert(1, d+"/000")
+        book["installed"][A]["selected_folders"] = ["001"]
+        service.save(book)
+        deps = {9:[(0,"Other",8),(1,"Optional",45),(0,"Skyline","runtime")],8:[],14:[]}
+        order, moves, issues, notes = library.order_plan(book, deps)
+        self.assertEqual(order, [B+"/000",d+"/000",A+"/001",A+"/000"])
+        self.assertEqual((moves, issues, notes), (["Other before Pack"], [], []))
+        self.assertEqual(book, service.state())
+        with patch.object(service, "apply_enabled", publish):
+            library.save_order(book, order)
+        after = service.state()
+        self.assertEqual(set(after["enabled"]), {A,B,d})
+        self.assertEqual(after["installed"][A]["selected_folders"], ["001"])
+        self.assertEqual(library.order_plan(after, deps), (order, [], [], []))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            library.save_order(book, order)
+
+    def test_sort_cycle_does_not_block_independent_chain(self):
+        d, e, f = [str(i)+"-11-"+ch*32 for i,ch in zip((11,12,13),"def")]
+        for k in (d,e,f):
+            self.book["installed"][k] = record(k[:2], {"000":"Single"})
+            self.book["enabled"].append(k)
+            self.book["folder_order"].append(k+"/000")
+        rules = {8:[(0,"Pack",9)],9:[(0,"Other",8)],11:[(0,"12",12)],12:[(0,"13",13)],13:[]}
+        order, moves, issues, notes = library.order_plan(self.book,rules)
+        self.assertEqual(order, ORDER+[f+"/000",e+"/000",d+"/000"])
+        self.assertEqual(len(moves),2)
+        self.assertEqual(len(issues),1)
+        self.assertIn("Circular", issues[0])
+        self.assertEqual(notes, [])
+
+    def test_sort_missing_ambiguous_and_optional_requirements(self):
+        self.book["installed"][C] = record("Other Pack", {"000":"Single"})
+        self.book["enabled"].append(C)
+        self.book["folder_order"].append(C+"/000")
+        rules = {8:[(0,"Pack",9),(0,"Missing",90),(1,"Option",91),
+                    (0,"External",None),(0,"CSK","the_csk_collection")],9:[]}
+        with patch("skyline_deps.available", return_value=set()):
+            order, moves, issues, notes = library.order_plan(self.book, rules)
+        self.assertEqual((order,moves), (self.book["folder_order"],[]))
+        self.assertEqual(len(issues),3)
+        for phrase in ("Multiple active","Missing","CSK"):
+            self.assertIn(phrase, " ".join(issues))
+        self.assertNotIn("Option"," ".join(issues))
+        self.assertIn("External"," ".join(notes))
+
+    def test_sort_disabled_provider_and_failed_apply_leave_selection_untouched(self):
+        book = self.book
+        book["enabled"] = [A]
+        order, moves, issues, _ = library.order_plan(book, {9:[(0,"Other",8)]})
+        self.assertEqual((order, moves), (ORDER,[]))
+        self.assertIn("installed but off",issues[0])
+        book["enabled"].append(B)
+        with patch.object(service, "apply_enabled", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                library.save_order(book, [ORDER[1],ORDER[0],ORDER[2]])
+        self.assertEqual(service.state(),book)
 
     def test_pc_list_round_trip_across_interleaved_variants(self):
         book = self.book

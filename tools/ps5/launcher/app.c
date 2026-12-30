@@ -177,7 +177,7 @@ static int log_python_error(void) {
  * generation actually mounted, independently of next launch's switches. */
 static int refresh_mod_list(void) {
     PyObject *module = PyImport_ImportModule("services");
-    PyObject *snapshot = module ? PyObject_CallMethod(module, "settings_snapshot", NULL) : NULL;
+    PyObject *snapshot = module ? PyObject_CallMethod(module, "settings_snapshot", "i", 1) : NULL;
     PyObject *entries;
     Ps5ModList list = {0};
     int ok = snapshot && PyArg_ParseTuple(snapshot, "iO!", &list.patches, &PyList_Type, &entries);
@@ -185,8 +185,8 @@ static int refresh_mod_list(void) {
         list.installed = (int)PyList_GET_SIZE(entries);
         for (int i = 0; i < list.installed; ++i) {
             const char *title;
-            int enabled, running, pending;
-            if (!PyArg_ParseTuple(PyList_GET_ITEM(entries, i), "sppp", &title, &enabled, &running, &pending)) {
+            int enabled, running, pending, status;
+            if (!PyArg_ParseTuple(PyList_GET_ITEM(entries, i), "spppi", &title, &enabled, &running, &pending, &status)) {
                 ok = 0;
                 break;
             }
@@ -197,7 +197,7 @@ static int refresh_mod_list(void) {
             snprintf(list.mods[i].title, sizeof list.mods[i].title, "%s", title);
             list.mods[i].enabled = enabled;
             list.mods[i].running = running;
-            list.mods[i].pending = pending;
+            list.mods[i].status = pending ? SSU_MOD_EDIT : status;
         }
     }
     if (ok) ps5_publish_mods(&list);
@@ -264,10 +264,12 @@ static int read_player_files(void *source, uint64_t offset, void *dst, size_t si
 #ifdef OPENSMASH_GAME_PLAYER
     const size_t total = size;
     const uint64_t begin = offset;
-    uint64_t start = time_resource_reads ? rt_now_ns() : 0;
+    uint64_t start = rt_now_ns();
+    struct ssu_pending *pending = ssu_begin_read(start, offset, size);
 #endif
     PyGILState_STATE gil = PyGILState_Ensure();
 #ifdef OPENSMASH_GAME_PLAYER
+    ssu_read_acquired(pending);
     uint64_t acquired = time_resource_reads ? rt_now_ns() : 0;
 #endif
     unsigned char *out = dst;
@@ -290,6 +292,7 @@ static int read_player_files(void *source, uint64_t offset, void *dst, size_t si
 #ifdef OPENSMASH_GAME_PLAYER
     uint64_t completed = rt_now_ns();
     ssu_record_read(completed, begin, total, ok);
+    ssu_end_read(pending);
 #endif
     PyGILState_Release(gil);
 #ifdef OPENSMASH_GAME_PLAYER
@@ -304,6 +307,54 @@ static int read_player_files(void *source, uint64_t offset, void *dst, size_t si
 }
 
 #ifdef OPENSMASH_GAME_PLAYER
+/* Held through unmount. The motion reader caches every successful bytes
+ * object for the session, so native reads need neither the GIL nor more IO. */
+static PyObject *motion_reader;
+static const unsigned char *read_stock_motion(const char *relative, size_t *size) {
+    const unsigned char *data = NULL;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *raw = PyObject_CallFunction(motion_reader, "s", relative);
+    if (raw && PyBytes_Check(raw)) {
+        *size = (size_t)PyBytes_GET_SIZE(raw);
+        data = (const unsigned char *)PyBytes_AS_STRING(raw);
+    }
+    Py_XDECREF(raw);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        opensmash_log("Archive motion lookup failed validation or read");
+    }
+    PyGILState_Release(gil);
+    return data;
+}
+
+static void load_mod_ranges(PyObject *fs, uint64_t bytes) {
+    ssu_mod_count = 0;
+    PyObject *index = PyObject_GetAttrString(fs, "mod_read_ranges");
+    if (index && PyTuple_Check(index) && PyTuple_GET_SIZE(index) <= SSU_MOD_RANGES) {
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(index); ++i) {
+            PyObject *row = PyTuple_GET_ITEM(index, i);
+            if (!PyTuple_Check(row) || PyTuple_GET_SIZE(row) != 5) {
+                ssu_mod_count = 0;
+                break;
+            }
+            uint64_t v[5];
+            for (int j = 0; j < 5; ++j)
+                v[j] = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(row, j));
+            if (PyErr_Occurred() || v[0] >= v[1] || v[1] > bytes ||
+                v[2] > 65535 || v[3] > SSU_MOD_RANGES || v[4] > 7 ||
+                (!!v[2] != !!v[3]) || (!!v[2] != !!v[4]) ||
+                (i && v[0] < ssu_mod_ranges[i-1].end)) {
+                ssu_mod_count = 0;
+                break;
+            }
+            ssu_mod_ranges[ssu_mod_count++] = (struct ssu_mod_range){
+                v[0], v[1], (unsigned)v[2], (unsigned)v[3], (unsigned)v[4]};
+        }
+    }
+    Py_XDECREF(index);
+    PyErr_Clear();
+}
+
 static void load_stage_ranges(PyObject *fs, uint64_t bytes) {
     ssu_range_count = 0;
     PyObject *ranges = PyObject_GetAttrString(fs, "stage_ranges");
@@ -363,8 +414,10 @@ static void startup_note(const char *message) {
     opensmash_log("Player +%.3f s, heap %zu MiB, peak %zu MiB, fallbacks %llu: %s", (double)rt_now_ns() / 1e9,
                   heap.in_use_bytes >> 20, heap.peak_bytes >> 20, heap.libc_fallbacks, message);
     if (!strncmp(message, "the guest called svcBreak", 25) || !strncmp(message, "the guest aborted", 17)
-        || !strcmp(message, "Resource open failed") || !strcmp(message, "Runtime stopped"))
+        || !strcmp(message, "Guest trap") || !strcmp(message, "Resource open failed") || !strcmp(message, "Runtime stopped"))
         log_recent_reads();
+    if (strstr(message, "frames presented") && (ssu_range_count || ssu_mod_count))
+        ssu_load_sample(message, rt_now_ns(), opensmash_log);
     /* Only reviewed player milestones come here. Free-form guest output
      * and the launcher's status display are deliberately separate. */
     FILE *log = strstr(message, "frames presented") ? player_metrics : player_events;
@@ -392,6 +445,11 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
             opensmash_log("Native player mounted %llu bytes from the player's backup and update", (unsigned long long)bytes);
 #ifdef OPENSMASH_GAME_PLAYER
             load_stage_ranges(fs, bytes);
+            load_mod_ranges(fs, bytes);
+            motion_reader = PyObject_GetAttrString(fs, "stock_motion");
+            if (!motion_reader) PyErr_Clear();
+            else if (PyCallable_Check(motion_reader)) ps5_stock_motion = read_stock_motion;
+            opensmash_log("Load trace index: %u added ranges, %u stage ranges", ssu_mod_count, ssu_range_count);
             refresh_mod_list();
 #endif
             Py_BEGIN_ALLOW_THREADS
@@ -427,6 +485,9 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
 #endif
             Py_END_ALLOW_THREADS
             ps5_unmount_romfs();
+#ifdef OPENSMASH_GAME_PLAYER
+            Py_CLEAR(motion_reader);
+#endif
         }
         log_python_error();
         Py_XDECREF(read);

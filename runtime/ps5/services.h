@@ -8,20 +8,25 @@
 enum {
     PS5_UP = 0x10, PS5_RIGHT = 0x20, PS5_DOWN = 0x40, PS5_LEFT = 0x80,
     PS5_ACCEPT = 0x4000, PS5_BACK = 0x2000,
-    PS5_PREV = 0x400, PS5_NEXT = 0x800, PS5_SEARCH = 0x1000, PS5_LIBRARY = 0x8000, PS5_DONE = 8
+    PS5_PREV = 0x400, PS5_NEXT = 0x800, PS5_SEARCH = 0x1000, PS5_LIBRARY = 0x8000, PS5_DONE = 8,
+    PS5_FILTER = 4
 };
-enum { MOD_CATALOG = 1, MOD_LIBRARY, MOD_FILES, MOD_KEYBOARD, MOD_WAIT, MOD_CONFIRM, MOD_MANAGE, MOD_NOTICE, MOD_ABOUT };
+enum { MOD_CATALOG = 1, MOD_LIBRARY, MOD_FILES, MOD_KEYBOARD, MOD_WAIT, MOD_CONFIRM, MOD_MANAGE, MOD_NOTICE, MOD_ABOUT, MOD_TYPES, MOD_TOOLS };
+#define MOD_TYPE_COLS 3
 #define MOD_COLUMNS 4
 #define MOD_CARDS 8
 #define MOD_KEY_COLS 10
 #define MOD_KEYS "1234567890QWERTYUIOPASDFGHJKL-ZXCVBNM.'_"
+/* Matches mod_feedback.py. Reuse the existing state fields in the player ABI. */
+enum { SSU_MOD_NONE, SSU_MOD_OFF, SSU_MOD_START, SSU_MOD_LOADED, SSU_MOD_STOP,
+       SSU_MOD_PARTIAL, SSU_MOD_FAILED, SSU_MOD_SKIPPED, SSU_MOD_CHANGED, SSU_MOD_EDIT };
 typedef struct {
-    int id, installed; /* 0 online, 1 installed, 2 enabled */
+    int id, installed;
     char name[192], author[96], category[80];
 } Ps5ModCard;
 typedef struct {
     int installed, enabled, running, patches, pending;
-    struct { char title[144]; int enabled, running, pending; } mods[PS5_MOD_PREVIEW];
+    struct { char title[144]; int enabled, running, status; } mods[PS5_MOD_PREVIEW];
 } Ps5ModList;
 typedef struct {
     char title[192], hint[320], rows[PS5_SERVICE_ROWS][192];
@@ -39,6 +44,15 @@ typedef struct {
 /* Mod views use at most eight visible choices. The last eight unused text
  * slots carry the warning previews, preserving the existing player ABI. */
 #define PS5_WARNING_ROW(i) (PS5_SERVICE_ROWS - MOD_CARDS + (i))
+/* Download screens have at most five choices. Cache the heading and current
+ * block of text for each choice between those rows and the warning slots.
+ * This keeps switching files local to the renderer, with no ABI change. */
+#define PS5_DETAIL_LINES(count) (9 + 2 * (5 - (count)))
+#define PS5_DETAIL_ROW(count,i) (5 + (1 + PS5_DETAIL_LINES(count)) * (i))
+static inline int ps5_mod_details(const Ps5ServiceView *v) {
+    return v->kind == MOD_FILES && v->count > 0 && v->count <= 5 &&
+           v->index >= 0 && v->index < v->count && v->rows[PS5_DETAIL_ROW(v->count,v->index)][0];
+}
 static inline const char *ps5_mod_warning(const Ps5ServiceView *v, int i) {
     return (v->kind == MOD_FILES || v->kind == MOD_CONFIRM || v->kind == MOD_MANAGE) &&
            v->count <= MOD_CARDS && i >= 0 && i < v->count ? v->rows[PS5_WARNING_ROW(i)] : "";

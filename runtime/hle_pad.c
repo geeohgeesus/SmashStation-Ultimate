@@ -39,6 +39,9 @@
 
 #include "config_folder.h"
 #include "pad.h"
+#ifdef __PROSPERO__
+#include "ps5/prompt_controls.h"
+#endif
 #include "padusb.h"
 #include "padble.h"
 #include "settings.h"
@@ -1318,6 +1321,10 @@ static void log_connect(const Dev *d) {
 #ifdef __PROSPERO__
 static void dualsense_poll(PadState fresh[PAD_SLOTS], char names[PAD_SLOTS][48], PadInfo info[PAD_SLOTS], int trace) {
     static u32 previous_buttons[PAD_PLAYERS];
+    static SsuFaceGate gates[PAD_PLAYERS];
+    _Static_assert(RB_SOUTH == 0 && RB_EAST == 1, "DualSense face bit order");
+    const int cross = ps5_cross_select();
+    const int gameplay = ps5_gameplay_input();
     static const struct { u32 mask; int button; } buttons[] = {
         {PAD_CROSS, RB_SOUTH}, {PAD_CIRCLE, RB_EAST}, {PAD_SQUARE, RB_WEST}, {PAD_TRIANGLE, RB_NORTH},
         {PAD_OPTIONS, RB_START}, {PAD_TOUCH_PAD, RB_BACK}, {PAD_TOUCH_PAD, RB_TOUCHPAD},
@@ -1330,7 +1337,12 @@ static void dualsense_poll(PadState fresh[PAD_SLOTS], char names[PAD_SLOTS][48],
     ULONGLONG now = GetTickCount64();
     for (int i = 0; i < PAD_PLAYERS; ++i) {
         Dev *d = &devs[i];
-        if (!(connected & (1u << i))) { d->used = 0; previous_buttons[i] = 0; continue; }
+        if (!(connected & (1u << i))) {
+            d->used = 0;
+            previous_buttons[i] = 0;
+            gates[i] = (SsuFaceGate){0};
+            continue;
+        }
         struct pad p = first;
         if (i && !pad_player(i, &p)) continue;
         if (!d->used) {
@@ -1353,6 +1365,11 @@ static void dualsense_poll(PadState fresh[PAD_SLOTS], char names[PAD_SLOTS][48],
         raw.axis[RA_LEFT_TRIGGER] = (i32)(p.l2 * 32767);
         raw.axis[RA_RIGHT_TRIGGER] = (i32)(p.r2 * 32767);
         dev_state(d, &raw, &fresh[i]);
+        PadState *sample = &fresh[i];
+        sample->menu_buttons = cross ? ps5_navigation(sample->buttons, raw.buttons) : sample->buttons;
+        sample->game_buttons = cross && !sample->gc
+            ? ps5_game_buttons(&gates[i], sample->buttons, raw.buttons, gameplay)
+            : sample->buttons;
         if (trace && previous_buttons[i] != p.held) {
             fprintf(stderr, "[input] PS5 player %d buttons %#x mapped to %#llx\n", i + 1, p.held,
                     (unsigned long long)fresh[i].buttons);

@@ -96,6 +96,7 @@ typedef struct { u32 parent, sibling; u64 offset, size; u32 hash, name_len; char
 #include "ps5/romfs.h"
 static void *rom_stream;
 static Ps5RomRead stream_read;
+Ps5StockMotion ps5_stock_motion;
 
 int ps5_mount_romfs(void *source, uint64_t bytes, Ps5RomRead read) {
     u64 h[10];
@@ -120,6 +121,7 @@ int ps5_mount_romfs(void *source, uint64_t bytes, Ps5RomRead read) {
 }
 
 void ps5_unmount_romfs(void) {
+    ps5_stock_motion = NULL;
     if (!stream_read) return;
     free(rom.dirs);
     free(rom.files);
@@ -504,6 +506,9 @@ typedef struct Handle {
     int system_save;          /* the game's system save (system_data.bin): its text language is the chosen one */
     u64 offset, size;         /* rom file: data offset in the RomFS image and length */
     u64 accessor;             /* arc file: guest nn-fuse IFile */
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    const u8 *stock_motion;   /* immutable session data, owned by the launcher */
+#endif
     char **names; u8 *types; u64 *sizes; i64 count, next;   /* directory listing */
     size_t list_cap;
     int list_failed;
@@ -539,6 +544,38 @@ static struct Mount *mount_named(const char *name) {
         if (__atomic_load_n(&mounts[i].kind, __ATOMIC_ACQUIRE) && !strcmp(mounts[i].name, name)) return &mounts[i];
     return NULL;
 }
+
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+/* Only used after a real mount lookup has failed. No writes, redirects from
+ * mods:, or synthesized c00 when a requested costume doesn't exist. */
+static u32 stock_motion_file(const char *path, int mode, Handle *h) {
+    if (!ps5_stock_motion || strncmp(path, "arc:/", 5)) return R_NOT_MOUNTED;
+    path += 5;
+    while (*path == '/') ++path;
+    if (strncmp(path, "fighter/", 8)) return R_NOT_MOUNTED;
+    char key[96];
+    size_t i = 0;
+    for (; i < sizeof key - 1 && path[i]; ++i) {
+        unsigned char ch = (unsigned char)path[i];
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') &&
+            ch != '_' && ch != '/' && ch != '.') return R_PATH_NOT_FOUND;
+        key[i] = (char)ch;
+    }
+    if (path[i]) return R_PATH_NOT_FOUND;
+    key[i] = 0;
+    if (!strstr(key, "/motion/body/") || strstr(key, "..")) return R_NOT_MOUNTED;
+    if (mode != OPEN_READ) return R_UNSUPPORTED;
+    size_t size = 0;
+    const u8 *data = ps5_stock_motion(key, &size);
+    u32 result = data && size >= 24 && size <= 262144 ? 0 : R_PATH_NOT_FOUND;
+    if (!result && h) {
+        h->stock_motion = data;
+        h->size = size;
+    }
+    return result;
+}
+#endif
 
 static void make_dirs(const char *path) {   /* every folder of the chain */
     char tmp[1024];
@@ -873,6 +910,9 @@ static int rb_io_tracing(void) {
 static int rb_fs_rom = -1;
 static int rb_fs_rom_on(void) { if (rb_fs_rom < 0) { const char *e = getenv("SSBU_RB_FS_ROM"); rb_fs_rom = !(e && *e == '0'); } return rb_fs_rom; }
 static int rb_rom_handle(const Handle *h) {   /* (the lock held) */
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    if (h->stock_motion) return 0; /* cannot be restored as a RomFS offset */
+#endif
     if (!rb_fs_rom_on() || !h->used || h->kind != FILE_ENTRY || h->host || (h->mode & OPEN_WRITE) || h->system_save || h->names) return 0;
     for (int m = 0; m < 16; m++) if (mounts[m].id == h->mount) return mounts[m].kind == M_ROM;
     return 0;
@@ -1899,6 +1939,14 @@ HLE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[1]), &rest);
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    if (!m) {
+        u32 r = stock_motion_file(P(char, c->x[1]), OPEN_READ, NULL);
+        if (!r) st32(c->x[0], FILE_ENTRY);
+        c->x[0] = r;
+        return;
+    }
+#endif
     if (!m) { c->x[0] = R_NOT_MOUNTED; return; }
     if (m->kind == M_ROM) {
         u32 d, f = 0;
@@ -1941,12 +1989,19 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     rb_trace_path = P(char, c->x[1]);
     struct Mount *m = find_mount(P(char, c->x[1]), &rest);
     int mode = (int)c->x[2];
-    if (!m) { c->x[0] = R_NOT_MOUNTED; return; }
     Handle h = {0};
     h.kind = FILE_ENTRY;
     h.mode = mode;
-    h.mount = m->id;
-    if (m->kind == M_ROM) {
+    if (m) h.mount = m->id;
+    if (!m) {
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+        u32 r = stock_motion_file(P(char, c->x[1]), mode, &h);
+        if (r) { c->x[0] = r; return; }
+#else
+        c->x[0] = R_NOT_MOUNTED;
+        return;
+#endif
+    } else if (m->kind == M_ROM) {
         u32 d, f;
         if (mode & OPEN_WRITE && (skyline_provides(rest) || rom_lookup(rest, &d, &f))) { c->x[0] = R_UNSUPPORTED; return; }
         if (skyline_provides(rest)) {   /* (an empty file: the plugin is native) */
@@ -2031,6 +2086,13 @@ static u64 read_at(Handle *h, i64 offset, void *buf, u64 size) {
     if (offset < 0 || (u64)offset > total) return ~0ull;
     if (size > total - (u64)offset) size = total - (u64)offset;
     if (!size) return 0;
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    if (h->stock_motion) {
+        rb_guest_writing(buf, size);
+        memcpy(buf, h->stock_motion + offset, size);
+        return size;
+    }
+#endif
     int ok = h->host ? pread_all(h->host, (u64)offset, buf, size) : rom_read(h->offset + (u64)offset, buf, size);
     if (ok && h->system_save) system_save_language(total, offset, buf, size);
     /* Costume inference reads headers, not pixels: only a full load needs a snapshot. */

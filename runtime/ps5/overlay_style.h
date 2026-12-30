@@ -5,6 +5,7 @@
 #include <windows.h>
 #include "../gpu_overlay.h"
 #include "../ui_utf8.h"
+#include "prompt_controls.h"
 
 #undef RGB
 #define RGB(r,g,b) OVL_RGBA(r,g,b,255)
@@ -89,6 +90,7 @@ static void line(float x,float y,float x1,float y1,float dx,float dy,unsigned co
     ovl_quad_soft(p,color);
 }
 static void button(float x,float y,char k) {
+    k = ps5_prompt_symbol(k);
     if (k=='X') {
         line(x-12,y-12,x+12,y+12,-2,2,BLUE);
         line(x+12,y-12,x-12,y+12,2,2,BLUE);

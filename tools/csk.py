@@ -80,6 +80,8 @@ def apply(data, entries, db_kind):
     if not rows or rows[0] != prc.LIST:
         raise prc.Error("no db_root list")
     rows = rows[1]
+    original_count = len(rows)
+    kind_key = prc.hash40("fighter_kind")
     notes = []
 
     def find(h):
@@ -93,7 +95,22 @@ def apply(data, entries, db_kind):
             continue
         new_id = int(e[id_name], 16)
         at = find(new_id)
-        if at is not None:
+        # A newly created slot can be claimed by two complete fighter packs.
+        # Updating only the explicitly supplied fields leaves the previous
+        # fighter's defaults in the winning row. Keep the index and rebase on
+        # the winner's own donor. Stock rows and partial edits stay additive.
+        rebase = False
+        if db_kind == "ui_chara_db" and at is not None and at >= original_count:
+            spec = e.get("set", {})
+            fighter = spec.get("fighter_kind")
+            first = spec.get("color_start_index", spec.get(hex(COLOR_START)))
+            if fighter and first and first[1] and "name_id" in spec:
+                old_kind = dict(rows[at][1]).get(kind_key, (None, None))[1]
+                new_kind = int(fighter[1], 16)
+                rebase = old_kind is not None and old_kind != new_kind and any(
+                    dict(fields).get(kind_key, (None, None))[1] == new_kind
+                    for _, fields in rows[:original_count])
+        if at is not None and not rebase:
             row = rows[at]
         else:
             base = find(int(e["clone_from"], 16)) if e.get("clone_from") else None
@@ -111,7 +128,10 @@ def apply(data, entries, db_kind):
             for i, (k, p) in enumerate(fields):
                 if k == id_key:
                     fields[i] = (k, (prc.HASH, new_id))
-            rows.append(row)
+            if rebase:
+                rows[at] = row
+            else:
+                rows.append(row)
         fields = row[1]
         index = {k: i for i, (k, _p) in enumerate(fields)}
         sets = {key(name): (TYPES[tname], v) for name, (tname, v) in e.get("set", {}).items()}
@@ -140,7 +160,8 @@ def limit_new(entries, log=print):
     """The entries with at most NEW_TILES new characters (the first ones, in the plugins' order); the
     others are left off the select screen (their costumes still work, by number)."""
     keep, dropped = [], []
-    new_ids = [e["ui_chara_id"] for e in entries if e.get("kind") == "ui_chara_db" and int(e["ui_chara_id"], 16) not in KNOWN]
+    new_ids = list(dict.fromkeys(e["ui_chara_id"] for e in entries
+                   if e.get("kind") == "ui_chara_db" and int(e["ui_chara_id"], 16) not in KNOWN))
     allowed = set(new_ids[:NEW_TILES])
     for e in entries:
         if e.get("kind") == "ui_chara_db" and e["ui_chara_id"] in new_ids and e["ui_chara_id"] not in allowed:

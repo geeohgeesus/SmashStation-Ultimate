@@ -24,6 +24,9 @@
 #include <stdlib.h>
 
 #include "host.h"
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+#include "ps5/frame_profile.h"
+#endif
 u64 rb_gpu_ns(void);   /* (gpu.c: rt_now_ns, or the fixed clock in a rollback fight, SSBU_RB) */
 #include "gpu.h"
 #include "gpu_backend.h"   /* (gfx_gpu_unmapped, gfx_guest_unmapped) */
@@ -125,9 +128,19 @@ static int gpu_memory_overlaps(u64 addr, u64 size) {
 /* The kernel is about to decommit guest memory [addr, addr + size). If the GPU may read it,
  * queued GPU work runs first, and the renderer lets go of what it made from it: nothing may
  * read that memory once it is gone (the graphics driver crashed doing so). */
+static void unmap_drain(void) {
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    u64 start = rt_now_ns();
+#endif
+    gpu_queue_drain();
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    u64 end = rt_now_ns();
+    if (end >= start) ps5_profile_unmap(end - start);
+#endif
+}
 void gpu_memory_unmapping(u64 addr, u64 size) {
     if (!gpu_memory_overlaps(addr, size)) return;
-    gpu_queue_drain();
+    unmap_drain();
     gfx_guest_unmapped(addr, size);
 }
 
@@ -156,7 +169,7 @@ static void set_pages(u64 va, u64 size, u64 guest) {
         }
         u64 *entry = &(*leaf)[page & ((1u << LEAF_BITS) - 1)], now = guest ? guest + off : 0;
         if (*entry && *entry != now) {
-            if (!hi && gpu_threaded()) { gpu_queue_drain(); gpu_stat_drains++; }
+            if (!hi && gpu_threaded()) { unmap_drain(); gpu_stat_drains++; }
             if (!hi) lo = va + off;
             hi = va + off + (1u << PAGE_BITS);
         }
@@ -342,7 +355,7 @@ static u32 address_space(u32 nr, u64 a, u32 request) {
     case 0x09: return NV_OK;                                              /* AllocAsEx / InitializeEx */
     case 0x14: {                                                          /* Remap: entries of 0x14 bytes */
         u32 n = ((request >> 16) & 0x3FFF) / 0x14;
-        if (gpu_threaded()) { gpu_queue_drain(); gpu_stat_drains++; }      /* (queued work may still read what moves) */
+        if (gpu_threaded()) { unmap_drain(); gpu_stat_drains++; }      /* (queued work may still read what moves) */
         for (u32 i = 0; i < n; i++) {
             u64 e = a + 0x14ull * i;
             u32 handle = ld32(e + 4);
@@ -382,7 +395,7 @@ static u32 nvmap_new_handle(void) {
     }
     if (next_handle < limit) return next_handle++;
     if (!nvmap_nspare && nvmap_nfreed) {
-        if (gpu_threaded()) { gpu_queue_drain(); gpu_stat_drains++; }
+        if (gpu_threaded()) { unmap_drain(); gpu_stat_drains++; }
         static int told;
         if (!told++) fprintf(stderr, "nvdrv: all %u nvmap handles used once: reusing the %u the game has freed\n",
                              limit - 1, nvmap_nfreed);

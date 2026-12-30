@@ -12,6 +12,9 @@ typedef struct PadState {
     u32 connected;            /* a device drives this slot */
     u32 gc;                   /* plays as a GameCube controller, not a Pro Controller */
     u64 buttons;
+#ifdef __PROSPERO__
+    u64 menu_buttons, game_buttons; /* overlay navigation, and physical pad input for nn::hid */
+#endif
     i32 lx, ly, rx, ry;
     i32 lt, rt;               /* (gc) the analog L and R triggers */
 } PadState;

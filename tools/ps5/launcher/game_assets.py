@@ -1,11 +1,12 @@
 """Read game resources from the original backup and update, verifying each requested block."""
 import os
+import re
 import struct
 from _thread import allocate_lock
 from contextlib import contextmanager
 
 from arc_header import ZSTD_TABLE, read_data_version
-from arc_index import ArcIndex, NRO_DIR, NRO_NAMES, hash40
+from arc_index import ArcIndex, LOW40, NRO_DIR, NRO_NAMES, hash40
 from game_version import DATA_ARC_VERSION
 from launch_io import ArchivedCardReader, native, report
 from nca import romfs_entries
@@ -139,7 +140,7 @@ class UpdatedFilesystem:
         return bytes(out)
 
 
-def resource_info(image, backend):
+def resource_span(image):
     _, header = filesystem_header(image, image.size)
     if max(header[4], header[8]) > 8 << 20:
         raise ValueError("Unexpected Smash filesystem directory size")
@@ -149,6 +150,11 @@ def resource_info(image, backend):
     start, length = entry
     if length < 512 or start + length > image.size:
         raise ValueError("The game resource archive extends outside the filesystem")
+    return start, length
+
+
+def resource_info(image, backend):
+    start, length = resource_span(image)
 
     def read(offset, size):
         if offset < 0 or size < 0 or offset + size > length:
@@ -161,8 +167,8 @@ def resource_info(image, backend):
     return {"offset": start, "size": length, "version": version, "header": backend.sha256(read(0, 512)).hex()}
 
 
-def fighter_index(image, info, backend):
-    """Locate the modules in this player's updated archive without copying their contents."""
+def _resource_index(image, info, backend):
+    """Use the same checked stock directory for fighter modules and motion lists."""
     def read(offset, size):
         if offset < 0 or size < 0 or offset + size > info["size"]:
             raise ValueError("Fighter directory extends outside data.arc")
@@ -182,6 +188,12 @@ def fighter_index(image, info, backend):
     index = ArcIndex(table, header[2])
     if index.version != DATA_ARC_VERSION:
         raise ValueError("The fighter directory is from a different update")
+    return index, frame
+
+
+def fighter_index(image, info, backend):
+    """Locate the modules in this player's updated archive without copying their contents."""
+    index, frame = _resource_index(image, info, backend)
     modules = {}
     for fighter in NRO_NAMES:
         name = "lua2cpp_" + fighter
@@ -194,6 +206,125 @@ def fighter_index(image, info, backend):
         modules[name] = {"offset": offset, "stored": stored, "size": raw, "compressed": compressed}
     return {"version": index.version, "archive_offset": info["offset"], "archive_size": info["size"],
             "table_sha256": backend.sha256(frame).hex(), "modules": modules}
+
+
+def _valid_motion_list(raw):
+    # Bound every variable-length record before handing these bytes to a plugin.
+    if len(raw) < 24:
+        return False
+    magic, _, count = struct.unpack_from("<3Q", raw)
+    if magic != hash40("motion") or not 0 < count <= (len(raw) - 24) // 24:
+        return False
+    pos = 24
+    for _ in range(count):
+        if pos + 24 > len(raw):
+            return False
+        animations, scripts = struct.unpack_from("<BI", raw, pos + 19)
+        if animations > 3 or scripts % 4:
+            return False
+        pos = ((pos + 24 + 9 * animations + 3) & ~3) + scripts
+    return pos == len(raw)
+
+
+def stock_motion_reader(image, info, backend):
+    """Only for an unmodified image when the mounted directory is unavailable."""
+    index, _ = _resource_index(image, info, backend)
+    keys = (hash40("fighter/%s/motion/body/c%02d/motion_list.bin" % (name, slot))
+            for name in (*NRO_NAMES, "ptrainer_low") for slot in range(8))
+    return _motion_reader(image, info["offset"], info["size"], backend, index, keys)
+
+
+def mounted_motion_reader(image, start, length, backend, index):
+    """Use the same paths, shared entries and winning files as the mounted game."""
+    if index.version != DATA_ARC_VERSION or start < 0 or length < 512 or start + length > image.size:
+        raise ValueError("Invalid mounted fighter directory")
+    # The mounted table includes custom fighter folders absent from NRO_NAMES.
+    # Path records store hash40s for the path, extension, parent and filename.
+    # Scan the filename column once. Keep only the lookup results, not the table.
+    offset, stride, count = index.tab["paths"]
+    if stride != 32 or offset < 0 or count < 0 or offset + count * stride > len(index.t):
+        raise ValueError("Invalid mounted fighter paths")
+    paths = memoryview(index.t)[offset:offset + count * stride]
+    leaf = hash40("motion_list.bin")
+    keys = (full & LOW40 for full, name in struct.iter_unpack("<Q16xQ", paths) if name & LOW40 == leaf)
+    return _motion_reader(image, start, length, backend, index, keys)
+
+
+def _motion_reader(image, start, length, backend, index, keys):
+    """Resolve exact fighter lists only. Never infer a share from a costume number.
+
+    The native file handles borrow the bytes returned here until RomFS unmounts.
+    Never replace or evict a cached value. Shared costume entries reuse one buffer.
+    """
+    entries = {}
+    for key in keys:
+        try:
+            where = index.locate_hash(key)
+        except struct.error:
+            entries[key] = None
+            continue
+        if not where:
+            continue
+        at, packed, size, compressed = where
+        if (0 < packed <= 262144 and 24 <= size <= 262144
+                and 0 <= at <= length - packed and (compressed or packed == size)):
+            entries[key] = where
+        else:
+            entries[key] = None
+    # Capture only the small directory above, never the full archive index.
+    cache = {}
+    lock = allocate_lock()
+    remaining = 8 << 20
+    successes, failures = set(), set()
+    known = set(NRO_NAMES) | {"ptrainer_low"}
+    body = re.compile(r"fighter/([a-z0-9_]{1,31})/motion/body/c([0-9]{2}|[1-9][0-9]{2})/motion_list\.bin")
+
+    def note(match, outcome, size=0):
+        # Only fixed game labels and canonical costume numbers can enter the log.
+        # Repeated reads and long runs cannot exhaust the miss diagnostics.
+        events = successes if outcome == "ready" else failures
+        key = (match[0], outcome)
+        if len(events) >= 64 or key in events:
+            return
+        events.add(key)
+        label = match[1] if match[1] in known else "custom"
+        report("Archive motion %s c%s %s bytes=%d" % (label, match[2], outcome, size))
+
+    def resolve(path):
+        nonlocal remaining
+        match = body.fullmatch(path)
+        if not match or int(match[2]) > 255:
+            return None
+        key = hash40(path)
+        with lock:
+            where = entries.get(key)
+            if where is None:
+                note(match, "invalid-entry" if key in entries else "missing")
+                return None
+            if where in cache:
+                note(match, "ready", len(cache[where]))
+                return cache[where]
+            at, packed, size, compressed = where
+            if size > remaining:
+                note(match, "budget")
+                return None
+            try:
+                buf = image.read(start + at, packed)
+                if len(buf) != packed:
+                    note(match, "short-read")
+                    return None
+                raw = backend.zstd_table(buf, size) if compressed else buf
+            except (Exception, SystemExit):
+                note(match, "read-error")
+                return None
+            if not isinstance(raw, bytes) or len(raw) != size or not _valid_motion_list(raw):
+                note(match, "invalid-data")
+                return None
+            cache[where] = raw
+            remaining -= size
+            note(match, "ready", size)
+            return raw
+    return resolve
 
 
 def updated_image(base, update, backend, cache=None):

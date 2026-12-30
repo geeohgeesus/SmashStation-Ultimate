@@ -51,6 +51,7 @@ export OPENSMASH_TEST_PS5_KIT="$KIT"
 export PYTHONPATH="$PWD/tests:$PYTHONPATH"
 python -m unittest \
   test_ps5_cache_compat test_ps5_link_window test_ps5_services test_ps5_mod_params \
+  test_ps5_prompts test_ps5_update_detection \
   test_ps5_launcher test_ps5_fighter_outline test_ps5_game_card test_ps5_revisions \
   test_mod_switch.Headers test_ps5_full_program test_ps5_unit_queue \
   test_ps5_standalone test_gpu_hotpaths test_ps5_texture_samples \
@@ -61,6 +62,14 @@ cc -std=c11 -Wall -Werror tests/test_stage_routes.c -o "$out/test_stage_routes"
 cc -std=c11 -Wall -Wextra -Werror tests/test_csk_roster.c -o "$out/test_csk_roster"
 "$out/test_csk_roster"
 ```
+
+## DualSense menu controls
+
+The player embeds `runtime/ps5/dualsense.ttf`. To rebuild the original symbols, run `python tools/ps5/prompt_font.py` with fontTools installed. A normal build uses the checked-in font. The two stock connection icons use the drawing code in `runtime/ps5/controller_help.h`.
+
+**Experimental → Cross to select** saves `ps5_cross_select` for the next launch. The active setting stays fixed for the session so the game font and navigation change together. This option changes menu input from a DualSense. Physical button labels in the Controls editor stay fixed. Match input, including in-match pause controls, retains the player's bindings.
+
+For a hardware check, try each layout after closing SSU from PS5 Home and reopening it. Test both controllers in Settings, the mod browser, fighter selection, a match and the results screen. Hold the selection button through the transition into a fight and check for an unintended move. Repeat with a custom layout.
 
 ## Match timing and mod builds
 
@@ -165,7 +174,9 @@ When a plugin or stage build lacks a numbered unit or intermediate link file, SS
 
 When the game requests a stock module, the PS5 loader validates its build ID, layout and relocation records, then fills the player's final buffer directly. This avoids several temporary copies during startup. The launcher test compares the result with OpenSmash's Python builder on generated modules. The compiler, stock player, fighter and console build IDs match 1.0.4. SSU reuses a valid stock build. Plugin builds have a separate ID.
 
-For a crash, check `PPSA96505/SSU Log/` or the fallback `/data/SSU Log/`. SSU 1.0.6 rotates the three session logs to `previous/` on launch. Match the run number to `faults.log` and the latest detailed report when available. If a signal occurred during shutdown, check `last-stopped.txt` for the original error. A hard stop can leave only the last completed milestone. In `launch.log`, compare module initialization, save recovery, DLC names and counts, heap use and periodic rendering statistics. Check `player.log` for frame timing and `player-stdout.log` for runtime events. Include whether the failure followed compilation or reused a saved build.
+For update detection, match the on-screen prompt with the `Update check` entry in `launch.log`. Setup, compilation and game mounting use the same selection rules. SSU checks the XML record first and reads the embedded patch metadata when necessary. The required Smash 13.0.5 program must be present. The filename and package size cannot verify the revision.
+
+For a crash, check `PPSA96505/SSU Log/` or the fallback `/data/SSU Log/`. SSU 1.0.6 and later rotate the three session logs to `previous/` on launch. Match the run number to `faults.log` and the latest detailed report when available. If a signal occurred during shutdown, check `last-stopped.txt` for the original error. A hard stop can leave only the last completed milestone. In `launch.log`, compare module initialization, save recovery, DLC names and counts, heap use and periodic rendering statistics. Check `player.log` for frame timing and `player-stdout.log` for runtime events. Include whether the failure followed compilation or reused a saved build.
 
 If the player fails to start after the build has finished, include the **Player loader** lines in `launch.log`. Supported memory setup calls report the step and numeric result. A refusal leaves the saved build in place.
 

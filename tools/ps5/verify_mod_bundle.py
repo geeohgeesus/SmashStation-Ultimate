@@ -50,7 +50,9 @@ class Frozen:
 sys.meta_path[:] = [bootstrap.BuiltinImporter, bootstrap.FrozenImporter, Frozen()]
 import arc, services, service_mods, mods, mod_compat, mod_params, mod_requirements, css_layout, csk, prc, msbt, paramconfig
 import mod_library, hdr_console, hdr_motion, hdr_release
-import mod_warnings
+import mod_warnings, mod_feedback, mod_packs
+assert mod_packs.Writer and mod_packs.Reader
+assert mod_feedback.saved_guide({"_idRow": 1}, {})["requirements"] == []
 assert mod_warnings.download({"_sDescription": "Not compatible with Squad Strike"})
 assert hdr_release.PIN["package"]["size"] < 2**31 and hdr_motion.hash40("motion") == hdr_motion.MAGIC
 assert hdr_motion.read(hdr_motion.write(1, {})) == (1, {})

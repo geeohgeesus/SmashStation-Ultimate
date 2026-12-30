@@ -18,9 +18,17 @@
 #ifdef __PROSPERO__
 #include "ps5/romfs.h"
 #include "ps5/frame_profile.h"
+#include "ps5/load_tasks.h"
+#include "ps5/match_camera.h"
+#include "ps5/effect_tracker.h"
+#ifdef SSU_TEST_FIGHT_PROFILE
+#include "ps5/dispatch_trace.h"
+static _Thread_local struct SsuDispatchTrace ps5_dispatch;
+#endif
 #include "ps5/session_log.h"
 static const char *ps5_log_dir;
 static SsuFaultLog ps5_fault_log = {.fd = -1};
+static SsuFaultWorkers ps5_fault_workers;
 static uint64_t ps5_exiting_thread;
 Ps5PrepareNro ps5_prepare_nro;
 void (*ps5_startup_note)(const char *message);
@@ -79,7 +87,7 @@ static struct Clone { char name[64]; u64 base, image_size, text_size; GuestFn **
 static u32 clone_count;
 static struct Native { GuestFn *fn; const char *name; } natives[8192];
 static u32 native_count;
-static __declspec(thread) u32 last_native;        /* which native slot the current thread just looked up */
+static __declspec(thread) u32 last_native;        /* native slot for this thread's lazy resolver */
 static const char *phase = "start-up";
 int rt_trace;
 static int status_every;   /* seconds between thread dumps, 0 for none */
@@ -1607,12 +1615,16 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     static volatile pid_t reporter;
     pid_t me = (pid_t)GetCurrentThreadId(), none = 0;
 #endif
-    if (reporter == me) _exit(6);   /* (a fault while reporting one) */
-    if (!__atomic_compare_exchange_n(&reporter, &none, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) for (;;) pause();   /* (one report at a time) */
 #ifdef __PROSPERO__
-    ssu_record_fault(&ps5_fault_log, sig, si->si_code, me, pc,
-                     (sig == SIGBUS || sig == SIGSEGV) ? addr : 0);
+    /* The first reporter can itself fault or block. Record each real fault
+     * before serializing the optional formatted report. Tracked writes and
+     * checked reads have already returned above. */
+    if (ssu_first_worker_fault(&ps5_fault_workers, (uint32_t)me))
+        ssu_record_fault(&ps5_fault_log, sig, si->si_code, me, pc,
+                         (sig == SIGBUS || sig == SIGSEGV) ? addr : 0);
 #endif
+    if (__atomic_load_n(&reporter, __ATOMIC_RELAXED) == me) _exit(6);   /* (a fault while reporting one) */
+    if (!__atomic_compare_exchange_n(&reporter, &none, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) for (;;) pause();   /* (one report at a time) */
     char name[96], report[MAX_PATH];
     fflush(stdout);
     report_open("crash", report, sizeof report);
@@ -1631,6 +1643,11 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     void *frames[64];
 #ifdef __APPLE__   /* (from the faulting context: a leaf function's caller is in the link register) */
     int n = walk_frames(pc, uc->uc_mcontext->__ss.__lr, uc->uc_mcontext->__ss.__fp, frames, 64), from = 0, from_pc = 1;
+#elif defined(__PROSPERO__)
+    /* Do not enter the generic unwinder on an interrupted guest stack. A
+     * fault there can truncate the report immediately after the header. */
+    frames[0] = (void *)(uintptr_t)pc;
+    int n = 1, from = 0, from_pc = 1;
 #else
     int n = backtrace(frames, 64), from = 0, from_pc = 0;
     for (int i = 0; i < n; i++) if ((u64)frames[i] == pc) { from = i; from_pc = 1; break; }   /* (the faulting frame onwards) */
@@ -1655,6 +1672,34 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
 #ifdef __PROSPERO__
     out("\nhost pc %#llx (thread %d)\n", pc, (int)me);
     if (rt_romfs_warning[0]) out("Game resource warning\n");
+    /* Fixed, already-published counters only. Do not walk an interrupted
+     * stack, consult game objects, or log input, names or account details. */
+#define ROUND_FIELD(f) __atomic_load_n(&ps5_match_mark.f, __ATOMIC_RELAXED)
+    out("Round %u active=%u frames=%u missed=%u after=%u steps=%u last_line=%u in_line=%u\n",
+        ROUND_FIELD(round), ROUND_FIELD(active), ROUND_FIELD(frames), ROUND_FIELD(missed),
+        ROUND_FIELD(after), ROUND_FIELD(roots), ROUND_FIELD(last_plugin), ROUND_FIELD(in_plugin));
+#undef ROUND_FIELD
+#ifdef SSU_TEST_FIGHT_PROFILE
+    unsigned depth = __atomic_load_n(&ps5_dispatch.depth, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < depth && i < SSU_CALL_DEPTH; ++i) {
+        unsigned slot = (depth - 1 - i) % SSU_CALL_DEPTH;
+        u64 target = __atomic_load_n(&ps5_dispatch.call[slot], __ATOMIC_RELAXED);
+        for (u32 m = 0; m < module_count; ++m) {
+            u64 offset = target - modules[m]->base;
+            if (offset >= modules[m]->text_size) continue;
+            out("Dispatch %u module %u+%#llx\n", i, m, (unsigned long long)offset);
+            break;
+        }
+    }
+#endif
+    for (unsigned i = 0; i < SSU_TASKS; ++i) {
+        SsuLoadTask *task = &ssu_load_tasks[i];
+        unsigned start = __atomic_load_n(&task->started, __ATOMIC_ACQUIRE);
+        if (!start) continue;
+        unsigned pick = __atomic_load_n(&task->pick, __ATOMIC_RELAXED);
+        out("Setup %u started=%u returned=%u kind=%u costume=%u\n", i+1, start,
+            __atomic_load_n(&task->returned, __ATOMIC_RELAXED), pick >> 8, pick & 255u);
+    }
 #else
     crash_blame(frames + from, n - from, from_pc, (sig == SIGSEGV || sig == SIGBUS) && !writing && low < 0x1000);
     out("\n");
@@ -1697,8 +1742,13 @@ static void install_signals(void) {
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
 #ifdef __PROSPERO__
-    if (sigaction(SIGSYS, &sa, NULL)) ps5_note("SIGSYS reporting unavailable");
     if (sigaction(SIGABRT, &sa, NULL)) ps5_note("SIGABRT reporting unavailable");
+    /* SIGSYS is always fatal here. The console can raise it inside _exit
+     * itself. Never re-enter on_fault to call the same failing exit again.
+     * Hand a subsequent SIGSYS back to the OS. The recoverable buffer and
+     * write-watch signal handlers above must remain installed. */
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    if (sigaction(SIGSYS, &sa, NULL)) ps5_note("SIGSYS reporting unavailable");
 #endif
 #ifdef __APPLE__   /* (arm64's traps - brk: __builtin_trap, the C++ library's checks - and abort: Metal's validation, a C++ terminate) */
     sigaction(SIGTRAP, &sa, NULL);
@@ -1749,7 +1799,9 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
 #else
     if (rt_romfs_warning[0]) out("%s\n", rt_romfs_warning);
 #endif
+#ifndef __PROSPERO__
     rt_backtrace();
+#endif
     report_close(report);
     fflush(stderr);
 #ifdef __PROSPERO__
@@ -1758,10 +1810,45 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     ExitProcess(3);
 }
 
+#ifdef __PROSPERO__
+/* Only identify executable code in a registered guest image. A dynamic
+ * branch target or the link register can hold unrelated data. */
+static void ps5_trap_site(u64 address, char *out, size_t size) {
+    for (u32 i = 0; i < module_count; ++i) {
+        const RtModule *m = modules[i];
+        if (address - m->base < m->text_size) {
+            snprintf(out, size, "module %u+0x%llx", i, (unsigned long long)(address - m->base));
+            return;
+        }
+    }
+    for (u32 i = 0; i < clone_count; ++i) {
+        if (address - clones[i].base < clones[i].text_size) {
+            snprintf(out, size, "clone %u+0x%llx", i, (unsigned long long)(address - clones[i].base));
+            return;
+        }
+    }
+    snprintf(out, size, "unknown");
+}
+#endif
+
 _Noreturn void rt_trap(Cpu *c, u64 pc, const char *why) {
+#ifdef __PROSPERO__
+    char site[48], link[48], detail[240];
+    ps5_trap_site(pc, site, sizeof site);
+    ps5_trap_site(c ? c->x[30] : 0, link, sizeof link);
+    snprintf(detail, sizeof detail, "Guest fault: reason=%s site=%s link=%s",
+             ssu_trap_reason(why), site, link);
+    ps5_note(detail);
+#ifndef OPENSMASH_PS5_STARTUP
+    extern void ps5_report_trap_worker(Cpu *);
+    ps5_report_trap_worker(c);
+#endif
+    rt_fatal("guest trap");
+#else
     char name[96];
     (void)c;
     rt_fatal("guest trap at %s: %s", rt_describe(pc, name, sizeof name), why);
+#endif
 }
 
 /* The original of a wrapped guest function (HLE_WRAP) no module of this build has (a made-up
@@ -1780,11 +1867,24 @@ static struct { volatile u64 key; GuestFn *volatile fn; } lookup_cache[LOOKUP_CA
 #define LOOKUP_MIX(fn) ((u64)(fn) * 0x9E3779B97F4A7C15ull)
 
 u64 rt_moved_in_13_0_5(u64 at);   /* (hle_skyline.c) a 13.0.4 main address that moved in 13.0.5 */
+static void unresolved(Cpu *c);
+
+#ifdef __PROSPERO__
+/* Hot virtual calls during battle should never need the module/error path's
+ * stack frame. Keep the cache shared with hook and clone invalidation. */
+static __attribute__((noinline)) GuestFn *lookup_uncached(u64 addr, u32 h);
+#endif
 GuestFn *rt_lookup(u64 addr) {
-    char name[96];
     u32 h = (u32)((addr >> 2) * 0xD6E8FEB86659FD93ull >> 51) & (LOOKUP_CACHE - 1);
     GuestFn *hit = lookup_cache[h].fn;
-    if ((lookup_cache[h].key ^ LOOKUP_MIX(hit)) == addr && hit) return hit;
+    if (hit && (lookup_cache[h].key ^ LOOKUP_MIX(hit)) == addr) return hit;
+#ifdef __PROSPERO__
+    return lookup_uncached(addr, h);
+}
+
+static __attribute__((noinline)) GuestFn *lookup_uncached(u64 addr, u32 h) {
+#endif
+    char name[96];
     u64 slot = (addr - SLOT_BASE) >> SLOT_SHIFT;
     u16 slot_m = slot < SLOT_COUNT ? __atomic_load_n(&slot_module[slot], __ATOMIC_ACQUIRE) : 0;   /* (map_module publishes it last) */
     if (slot_m & CLONE_FLAG) {
@@ -1823,13 +1923,17 @@ GuestFn *rt_lookup(u64 addr) {
     }
     u64 off = addr - NATIVE_BASE;
     if (off < (u64)__atomic_load_n(&native_count, __ATOMIC_ACQUIRE) * 16 && !(off & 15)) {
-        last_native = (u32)(off >> 4);
-        return natives[off >> 4].fn;
+        GuestFn *fn = natives[off >> 4].fn;
+#ifdef __PROSPERO__
+        /* Only the lazy resolver consults last_native. Ordinary plugin
+         * originals are immutable after the acquire of native_count. */
+        if (fn == unresolved)
+#endif
+            last_native = (u32)(off >> 4);
+        return fn;
     }
     rt_fatal("indirect call to %#llx, which is outside every module", addr);
 }
-
-static void unresolved(Cpu *c);
 
 GuestFn *rt_lookup_cached(u64 addr, RtCache *cache) {
     GuestFn *fn = rt_lookup(addr);
@@ -1841,8 +1945,14 @@ GuestFn *rt_lookup_cached(u64 addr, RtCache *cache) {
 }
 
 void rt_call(Cpu *c, u64 guest_addr) {
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    struct SsuDispatchScope scope = ssu_enter_call(&ps5_dispatch, guest_addr);
+#endif
     c->x[30] = 0;
     rt_lookup(guest_addr)(c);
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    ssu_leave_call(&ps5_dispatch, scope);
+#endif
 }
 
 u64 rt_symbol(const char *name);
@@ -1969,7 +2079,22 @@ static u32 by_host_cap;
 int kernel_rb_switch(void);                 /* (kernel.c: SSBU_RB, rollback netplay, on) */
 void rb_mem_note(u64 at, u64 size);         /* (kernel.c: memory a rollback savestate copies whole) */
 
+/* Validated by game_version_ok before the boot modules are loaded. */
+#define REQUIRED_VERSION "13.0.5"
+#define REQUIRED_MAIN_BUILD "21450C647B8C5940ED5B68218EA128FD3C5D597D"
+
 /* Map module m's image at its guest address and make its code reachable. */
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+/* Measure only SDK exception entries the loader already dispatches. Keep
+ * the original guest PC, LR, arguments and exception handlers untouched. */
+void ps5_throw_begin(void);
+static GuestFn *ps5_throw_target;
+static void ps5_timed_throw(Cpu *c) {
+    ps5_throw_begin();
+    ps5_throw_target(c);
+}
+#endif
+
 static void map_module(u32 m, const char *dir, u64 guest_image) {
     const RtModule *mod = modules[m];
     u64 size = (mod->image_size + 0xFFFF) & ~0xFFFFull, text = (mod->text_size + 0xFFF) & ~0xFFFull;
@@ -2024,9 +2149,34 @@ static void map_module(u32 m, const char *dir, u64 guest_image) {
         by_host_cap = (by_host_count + mod->func_count) * 2;
         by_host = realloc(by_host, sizeof *by_host * by_host_cap);
     }
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    u64 throw_entry = 0;
+    if (mod == &rt_module_sdk)
+        for (u32 k = 0; k < mod->export_count; ++k)
+            if (!strcmp(mod->exports[k].name, "__cxa_throw")) {
+                throw_entry = mod->exports[k].addr;
+                break;
+            }
+#endif
     for (u32 i = 0; i < mod->func_count; i++) {
-        code[m][(mod->funcs[i].addr - mod->base) >> 2] = mod->funcs[i].fn;
-        by_host[by_host_count++] = (struct HostFn){(u64)mod->funcs[i].fn, mod->funcs[i].addr};
+        const RtFunc *entry = &mod->funcs[i];
+        GuestFn *fn = entry->fn;
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+        if (throw_entry && entry->addr == throw_entry && fn && !rt_hook_slot(entry->addr)) {
+            ps5_throw_target = fn;
+            fn = ps5_timed_throw;
+        }
+#endif
+#ifdef __PROSPERO__
+        if (mod == &rt_module_main && entry->addr == SSU_CAMERA_QUERY) {
+            fn = ssu_camera_binding(mod, entry, REQUIRED_MAIN_BUILD, rt_hook_slot(entry->addr) != NULL);
+#ifdef SSU_TEST_FIGHT_PROFILE
+            ps5_note(fn == ssu_camera_mode ? "Match camera check active" : "Match camera check unchanged");
+#endif
+        }
+#endif
+        code[m][(entry->addr - mod->base) >> 2] = fn;
+        by_host[by_host_count++] = (struct HostFn){(u64)fn, entry->addr};
     }
     /* reachable last, its table filled: rt_lookup finds a module through its slots without the
      * loader's lock, on any thread (release, for a weakly ordered processor) */
@@ -2389,6 +2539,17 @@ u64 rt_module_export(u64 base, const char *symbol) {
  * else 0 - as nn::ro::LookupSymbol finds a name. */
 u64 rt_resolve_weak(const char *name) { return resolve(name, 1); }
 
+#ifdef __PROSPERO__
+SsuEffectTracker ps5_effect_tracker(u64 callback) {
+    u64 index = (callback - SLOT_BASE) >> SLOT_SHIFT;
+    if (index >= SLOT_COUNT) return (SsuEffectTracker){0};
+    u16 slot = __atomic_load_n(&slot_module[index], __ATOMIC_ACQUIRE);
+    if (!slot || (slot & CLONE_FLAG) || rt_hook_slot(callback))
+        return (SsuEffectTracker){0};
+    return ssu_effect_binding(modules[slot - 1], callback, code[slot - 1]);
+}
+#endif
+
 /* Whether a loaded module has a function entry at addr (hle_skyline.c: plugins built for another game version). */
 int rt_is_function(u64 addr) {
     u64 slot = (addr - SLOT_BASE) >> SLOT_SHIFT;
@@ -2518,11 +2679,17 @@ static void print_status(void) {
              (unsigned long long)gpu_stat_lists, (unsigned long long)frames);
     fprintf(stderr, "\n[status] %s\n", status);
     ps5_frame_profile_report(frames);
+#ifdef SSU_TEST_FIGHT_PROFILE
+    unsigned empty_cameras = __atomic_exchange_n(&ssu_empty_camera_queries, 0, __ATOMIC_RELAXED);
+    if (empty_cameras)
+        fprintf(stderr, "[ps5-perf] Match camera queries with no active camera: %u\n", empty_cameras);
+#endif
     extern int game_fight_on(void);
     char sample[512], gpu[216];
     ps5_vk_diagnostics(gpu, sizeof gpu);
     snprintf(sample, sizeof sample, "%s, fight=%d, %s", status, game_fight_on(), gpu);
     ps5_note(sample);
+    ssu_setup_report(ps5_note);
 #else
     fprintf(stderr, "\n[status] %.0f s into %s; GPU: %llu submissions, %llu command lists, %llu draws, %llu clears, %llu compute launches (%llu run, %llu GPU-resident buffers made, %llu given up); %llu frames presented\n",
             (double)rt_now_ns() / 1e9, phase, gpu_stat_batches, gpu_stat_lists, gpu_stat_draws, gfx_stat_clears, gpu_stat_dispatches,
@@ -2760,9 +2927,6 @@ static int game_open(int quiet) {
 /* The game is version 13.0.5: its main module's build id (tools/game_version.py MAIN_BUILD_ID, which
  * tests/test_game_version.py checks this against). The build refuses other versions; a game built
  * from one before that (or by hand) says so plainly and stops - not a crash report, not a bug. */
-#define REQUIRED_VERSION "13.0.5"
-#define REQUIRED_MAIN_BUILD "21450C647B8C5940ED5B68218EA128FD3C5D597D"
-
 static int game_version_ok(void) {
     const char *id = rt_module_main.build_id;
     if (id && !_stricmp(id, REQUIRED_MAIN_BUILD)) return 1;

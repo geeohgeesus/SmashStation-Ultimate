@@ -4,6 +4,7 @@ The caller provides the already checked standard releases, including OpenSmash's
 13.0.5 conversion of CSK 6.0.1. Never accept an executable by filename alone.
 Use a separate output directory so a failed experiment cannot replace a player.
 """
+import json
 import os
 import re
 import struct
@@ -16,7 +17,7 @@ from eh import landing_pads
 from fighter_build import build_fighter, source_groups
 from full_program import unit_text
 from funcs import functions, plugin_like
-from launch_io import reader, file_digest
+from launch_io import reader, file_digest, report
 from mod_compat import MAX_GUEST_IMAGE
 from nso import Module
 from startup_build import compile_cached, object_symbols, write_atomic
@@ -90,6 +91,38 @@ def _next_base(base, size):
     return (base + size + NRO_SLOT - 1) // NRO_SLOT * NRO_SLOT
 
 
+class _PluginLifter(lift.Lifter):
+    """Extra plugin instructions belong to the Skyline cache, independent of the base game."""
+
+    def simd_three_diff(self, w):
+        # PMULL / PMULL2 on one 64-bit lane. Neither input may be overwritten
+        # until both halves of the widened result have been computed.
+        if (w >> 29) & 1 or (w >> 22) & 3 != 3 or (w >> 12) & 15 != 14:
+            return super().simd_three_diff(w)
+        lane, rd, rn, rm = (w >> 30) & 1, w & 31, (w >> 5) & 31, (w >> 16) & 31
+        return (f"{{ u64 a_ = c->v[{rn}].d[{lane}], b_ = c->v[{rm}].d[{lane}]; "
+                "V128 r_ = {0}; r_.d[0] = (b_ & 1) ? a_ : 0; "
+                "for (int i_ = 1; i_ < 64; ++i_) if ((b_ >> i_) & 1) { "
+                "r_.d[0] ^= a_ << i_; r_.d[1] ^= a_ >> (64 - i_); } "
+                f"c->v[{rd}] = r_; }}")
+
+    def simd_three_same(self, w, scalar):
+        # UQSUB. Only the unsigned form clamps a negative result to zero.
+        q, unsigned, size, opcode = (w >> 30) & 1, (w >> 29) & 1, (w >> 22) & 3, (w >> 11) & 31
+        if opcode != 5 or not unsigned or (size == 3 and not (scalar or q)):
+            return super().simd_three_same(w, scalar)
+        rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+        field = ("b", "h", "s", "d")[size]
+        lanes = 1 if scalar else (8 << q) >> size
+        # Copy inputs before writing an aliased destination. Preserve the cumulative
+        # saturation flag and all other FPSR bits, including the saved NZCV flags.
+        return (f"{{ V128 a_ = c->v[{rn}], b_ = c->v[{rm}], r_ = {{0}}; "
+                f"for (int i_ = 0; i_ < {lanes}; i_++) {{ "
+                f"if (a_.{field}[i_] < b_.{field}[i_]) c->fpsr |= 1u << 27; "
+                f"else r_.{field}[i_] = a_.{field}[i_] - b_.{field}[i_]; "
+                f"}} c->v[{rd}] = r_; }}")
+
+
 def _prepare(name, raw, base):
     # Supply the original verified bytes throughout. Desktop recomp reopens
     # .nro paths to synthesize unwind tables. Here those tables stay in RAM.
@@ -105,8 +138,8 @@ def _prepare(name, raw, base):
     pads = landing_pads(mod)
     for address, sites in recomp.adr_landing_pads(mod, ranges).items():
         pads.setdefault(address, []).extend(sites)
-    translator = lift.Lifter(mod.image, set(found), base, forward, jumps, pads, callees, callers,
-                             recomp.hookables(base, jumps), recomp.code_patches(mod, name))
+    translator = _PluginLifter(mod.image, set(found), base, forward, jumps, pads, callees, callers,
+                               recomp.hookables(base, jumps), recomp.code_patches(mod, name))
     translator.xfer = True
     # The desktop compiler runs each plugin in its own process. In the embedded
     # interpreter this pass runs after the stock translation workers drain.
@@ -180,7 +213,28 @@ def _moveset_copy(name, raw, label, taken):
     return raw[:start] + struct.pack("<I", len(data)) + data.ljust(size, b"\0") + raw[start+4+size:]
 
 
-def build_dependencies(folder, output, native, abi, plugins=(), *, owners=None, legacy=False):
+def _plugin_size(work, name, raw, base, native, abi, path):
+    """Only reuse a verified object and image built together at this slot."""
+    from cache_compat import compatible
+    try:
+        with reader(os.path.join(work, name + ".json")) as stream:
+            record = json.loads(stream.read(2 << 20))
+        fingerprint = native.sha256(raw).hex()
+        # Same identity as build_fighter, including any moveset name edits.
+        identity = native.sha256(f"{name} {base:x} {fingerprint} skyline-v1".encode()).hex()
+        if (record["input"] == identity and record["base"] == base and
+                record["source_sha256"] == fingerprint and compatible(record["abi"], abi) and
+                "factory_offsets" in record and "entry_offsets_sha256" in record and
+                record["skyline_image"] == file_digest(path) and
+                record["object"] == file_digest(os.path.join(work, name + ".o"))):
+            return os.stat(path).st_size
+    except (KeyError, OSError, ValueError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def build_dependencies(folder, output, native, abi, plugins=(), *, owners=None, legacy=False, plugin_info=None):
+    from build_storage import save_image
     sources = []
     objects, images = [], {}
     taken = set(STOCK_MODULES) | set(RELEASES)
@@ -188,24 +242,39 @@ def build_dependencies(folder, output, native, abi, plugins=(), *, owners=None, 
     base = NRO_BASE + len(STOCK_MODULES) * NRO_SLOT
     for name, raw in _verified_modules(folder, native, plugins, legacy=legacy):
         sources.append(name)
+        title, source = (plugin_info or {}).get(name, (name, "built-in") if name in RELEASES else ("Local plugin", "local"))
+        count = f"{len(sources)}/{len(RELEASES) + len(plugins)}"
+        report(f"Skyline plugin {count} {source} preparing")
+        native.progress(f"Checking plugin {count}: {title}")
         if name not in RELEASES and owners:
             raw = _moveset_copy(name, raw, owners[name], taken)
-        native.progress("Compiling Skyline plugin " + name)
-        image, prepared = _prepare(name, raw, base)
-        following = _next_base(base, len(image))
         work = os.path.join(output, name)
-        result = build_fighter(name, raw, base, "skyline-v1", {}, work, native, abi, prepared=prepared)
         obj = os.path.join(work, name + ".o")
-        if file_digest(obj) != result["object"]:
-            raise ValueError("Skyline object changed: " + name)
-        objects.append(obj)
         path = os.path.join(output, name + ".reloc.bin")
-        write_atomic(path, image)
-        if file_digest(path) != native.sha256(image).hex():
-            raise ValueError("Skyline image changed: " + name)
+        size = _plugin_size(work, name, raw, base, native, abi, path)
+        if size is not None:
+            following = _next_base(base, size)
+            report(f"Skyline plugin {count} {source} reused")
+        else:
+            native.progress(f"Compiling plugin {count}: {title}")
+            image, prepared = _prepare(name, raw, base)
+            following = _next_base(base, len(image))
+            result = build_fighter(name, raw, base, "skyline-v1", {}, work, native, abi, prepared=prepared)
+            if file_digest(obj) != result["object"]:
+                raise ValueError("Skyline object changed: " + name)
+            sha = native.sha256(image).hex()
+            save_image(path, image, sha)
+            if file_digest(path) != sha:
+                raise ValueError("Skyline image changed: " + name)
+            if result.get("skyline_image") != sha:
+                write_atomic(os.path.join(work, name + ".json"),
+                             json.dumps(dict(result, skyline_image=sha), indent=2).encode())
+            del image, prepared
+        objects.append(obj)
         images[name] = path
+        report(f"Skyline plugin {count} {source} ready")
         base = following
-        del image, prepared, raw
+        del raw
     table = compile_cached(output, "skyline-registry", registry_source(sources), False, native, abi)
     defined, missing = object_symbols(table)
     expected = {"rt_module_" + name for name in (*STOCK_MODULES, *sources)}

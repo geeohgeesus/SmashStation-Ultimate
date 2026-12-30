@@ -203,7 +203,7 @@ static void mod_input(int press) {
     if (press & PS5_BACK) { answer = PS5_BACK; return; }
     int keys = view.kind == MOD_KEYBOARD;
     int grid = view.kind == MOD_CATALOG || view.kind == MOD_LIBRARY;
-    int cols = keys ? MOD_KEY_COLS : grid ? MOD_COLUMNS : 1;
+    int cols = keys ? MOD_KEY_COLS : grid ? MOD_COLUMNS : view.kind == MOD_TYPES ? MOD_TYPE_COLS : 1;
     int n = view.count, i = view.index;
     if (keys) {
         size_t len = strlen(view.query);
@@ -221,7 +221,20 @@ static void mod_input(int press) {
             return;
         }
     } else {
-        if ((grid || (view.kind == MOD_FILES && view.hint[0])) && (press & PS5_LIBRARY)) {
+        if ((press & PS5_FILTER) && (grid || view.kind == MOD_TYPES)) {
+            answer = grid ? PS5_FILTER : PS5_BACK;
+            return;
+        }
+        if ((view.kind == MOD_LIBRARY || (view.kind == MOD_MANAGE && view.cards[0].id && !view.query[0]))
+                && (press & PS5_DONE)) {
+            answer = PS5_DONE;
+            return;
+        }
+        if (ps5_mod_details(&view) && (press & (PS5_LEFT | PS5_RIGHT | PS5_LIBRARY))) {
+            answer = (press & PS5_LEFT) ? PS5_LEFT : PS5_RIGHT;
+            return;
+        }
+        if ((grid || view.kind == MOD_FILES || view.kind == MOD_MANAGE) && (press & PS5_LIBRARY)) {
             answer = PS5_LIBRARY;
             return;
         }

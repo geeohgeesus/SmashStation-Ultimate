@@ -7,7 +7,7 @@ import re
 import shutil
 import stat
 import time
-from mod_compat import entry_stat, active_folders, ordered_folders, plugin_entries, plugin_owners
+from mod_compat import entry_stat, active_folders, ordered_folders, plugin_entries, plugin_owners, plugin_files
 
 ROOT = "/data/opensmash/marketplace"
 MIB = 1 << 20
@@ -15,6 +15,8 @@ _mounted = ""
 _mounted_image = None
 _running = ()
 _at_boot = ()
+_results = {}
+_load_order = ()
 _net_selection = None
 _net_error = ""
 
@@ -75,14 +77,24 @@ def display_title(entry):
     return entry["title"]
 
 
-def snapshot(pending=None):
+def result(key, book):
+    import mod_feedback
+    return mod_feedback.status(key, book, _running, _results, _load_order)
+
+
+def snapshot(pending=None, *, details=False):
+    import mod_feedback
     book = state()
     rows = []
     for key, entry in book["installed"].items():
         changed = pending is not None and key in pending
         enabled = pending[key] is not None if changed else key in book["enabled"]
-        row = (display_title(entry), enabled, key in _running)
-        rows.append((*row, changed) if pending is not None else row)
+        code = result(key, book)[0] if details else 0
+        active = key in _running and _results.get(key, (0,))[0] not in (mod_feedback.SKIPPED, mod_feedback.FAILED)
+        row = (display_title(entry), enabled, active)
+        if pending is not None:
+            row += (changed,)
+        rows.append((*row, code) if details else row)
     return patches(book), rows
 
 
@@ -180,9 +192,31 @@ def _net_files(root):
                 raise ValueError("Unsupported online mod file: " + rel)
 
 
+def effects_only(book):
+    """Standard plugin support for an overlay with slot effects but no guest code."""
+    generation = book.get("generation", "")
+    return bool(book["enabled"] and generation and generation == book.get("effects_generation")
+                and re.fullmatch(r"set-[0-9]{1,20}", generation))
+
+
+def _slot_effects(roots):
+    import mods
+    for root in roots:
+        for folder, _, names in os.walk(os.path.join(root, "effect", "fighter")):
+            if any(mods.ONE_SLOT_EFFECT.match(os.path.relpath(os.path.join(folder, name), root))
+                   for name in names if name.lower().endswith(".eff")):
+                return True
+    return False
+
+
 def _check_player(book):
     generation = book["generation"]
     needs_plugins = any(plugin_entries(book["installed"][k]) for k in book["enabled"])
+    standard = effects_only(book)
+    if (standard and needs_plugins or
+            os.environ.get("SSU_EFFECTS_GENERATION") != (generation if standard else None)):
+        raise ValueError("Effect selection changed. Restart SSU to load the correct player.")
+    needs_plugins = needs_plugins or standard
     stages = stage_routes(book)
     if (os.environ.get("SSU_STAGE_GENERATION") != (generation if stages else None) or
             (os.environ.get("SSU_STAGE_ONLY") == "1") != (stages and not needs_plugins)):
@@ -244,7 +278,7 @@ def _online_selection(book):
         import csk
         import skyline_player
         plugins = tuple(name for name, _ in skyline_player.selected(book, ROOT))
-        if os.environ.get("SSU_SKYLINE_NAMES") != ",".join(plugins):
+        if os.environ.get("SSU_SKYLINE_NAMES", "") != ",".join(plugins):
             raise ValueError("The active plugins differ from the linked player. Restart SSU.")
         registrations = csk.load(folder)
         if registrations != skyline_player._entries(plugins):
@@ -282,6 +316,8 @@ def online_error():
 
 
 DESKTOP_LIBRARIES = (".dll", ".so", ".dylib")
+IMPORT_FORMATS = (".zip", ".7z", ".rar", ".nro")
+CONFIG_FILES = ("config_param.toml", "config_stage.toml")
 
 
 def archive_path(name, *, inspect_plugins=False, classify_desktop=False):
@@ -308,10 +344,11 @@ def _rar_plan(native, path):
 
 
 _UNPACK_BLOCK = 512 * 1024
+_UNPACK_WRITERS = 4
 
 
 class _ModOutput:
-    """One ordered output stream. Only the decoder touches the archive."""
+    """One decoder, independent file writers. Never split a member across writers."""
 
     def __init__(self, folder, progress, count, total, threaded):
         self.folder = folder
@@ -320,71 +357,98 @@ class _ModOutput:
         self.total = total
         self.threaded = threaded
         self.created = set()
-        self.pending = self.worker = self.error = self.file = None
+        self.pending = self.blocks = self.error = self.file = None
+        self.workers = []
+        self.can_expand = False
         self.written = self.files = self.left = self.next_update = 0
         self.wait = 0.
 
+    @property
+    def worker(self):
+        return self.workers[0] if self.workers else None
+
     def __enter__(self):
-        if self.threaded and self.total >= 8 * MIB:
+        if self.threaded and (self.total >= 8 * MIB or self.count >= 128):
             from queue import Queue
-            from threading import Thread
-            # At most 4 MiB queued, even when a single member is very large.
-            self.pending = Queue(8)
-            self.worker = Thread(target=self._run, name="SSU mod writer")
-            try:
-                self.worker.start()
-            except RuntimeError:
-                self.worker = self.pending = None
+            # Each pending file holds up to 1 MiB, whole or streamed. Up
+            # to four pending and four active files, regardless of mod size.
+            self.pending = Queue(4)
+            self._start_writers(1)
+            self.can_expand = bool(self.workers) and self.count >= 16
         return self
 
-    def _close(self):
+    def _start_writers(self, count):
+        from threading import Thread
+        for i in range(len(self.workers), count):
+            worker = Thread(target=self._run, name="SSU mod writer %d" % i)
+            try:
+                worker.start()
+            except (RuntimeError, OSError):
+                break  # Use the writers already running, or fall back to serial.
+            self.workers.append(worker)
+
+    def _finish(self):
+        if self.blocks is not None:
+            self._put(self.blocks, None)
+            self.blocks = None
         if self.file is not None:
             out, self.file = self.file, None
             out.close()
 
-    def _store(self, item):
-        if isinstance(item, tuple):
-            self._close()
-            parts, size = item
-            # Group short decoder blocks into large sequential writes. Don't
-            # allocate a multi-megabyte buffer for each small resource.
-            self.file = open(self.target(parts), "xb", buffering=max(8192, min(size, 2 * MIB)))
-        elif self.file.write(item) != len(item):
+    @staticmethod
+    def _open(path, size):
+        return open(path, "xb", buffering=max(8192, min(size, 2 * MIB)))
+
+    @staticmethod
+    def _store(out, data):
+        if out.write(data) != len(data):
             raise OSError("Short write while unpacking mod")
 
     def _run(self):
-        # Always drain to the sentinel. A full queue must never strand the
-        # decoder on a write failure or leave open files during cleanup.
-        while (item := self.pending.get()) is not None:
-            if self.error is None:
-                try:
-                    self._store(item)
-                except BaseException as exc:
+        while (job := self.pending.get()) is not None:
+            path, size, chunks = job
+            try:
+                if self.error is None:
+                    with self._open(path, size) as out:
+                        for data in chunks:
+                            self._store(out, data)
+            except BaseException as exc:
+                if self.error is None:
                     self.error = exc
-        try:
-            self._close()
-        except BaseException as exc:
-            if self.error is None:
-                self.error = exc
-
-    def _send(self, item):
-        if self.pending is None:
-            self._store(item)
-        else:
-            start = time.monotonic()
-            self.pending.put(item)
-            self.wait += time.monotonic() - start
+            # Drain the same iterator after open/write failure, or when a
+            # sibling failed. Never strand the decoder on a full stream.
             if self.error is not None:
-                raise self.error
+                for _ in chunks:
+                    pass
+
+    def _put(self, queue, item):
+        start = time.monotonic()
+        if self.can_expand and queue is self.pending:
+            # Only add writers if a full queue of independent files
+            # stalls the decoder. One big file cannot benefit from this.
+            from queue import Full
+            try:
+                queue.put(item, timeout=0.002)
+            except Full:
+                self.can_expand = False
+                self._start_writers(_UNPACK_WRITERS)
+                queue.put(item)
+        else:
+            queue.put(item)
+        self.wait += time.monotonic() - start
+
+    def _join(self):
+        start = time.monotonic()
+        for _ in self.workers:
+            self.pending.put(None)
+        for worker in self.workers:
+            worker.join()
+        self.wait += time.monotonic() - start
 
     def __exit__(self, kind, value, trace):
-        if self.worker is not None:
-            start = time.monotonic()
-            self.pending.put(None)
-            self.worker.join()
-            self.wait += time.monotonic() - start
-        else:
-            self._close()
+        self._finish()
+        if self.workers:
+            self._join()
         if kind is None:
             if self.error is not None:
                 raise self.error
@@ -398,15 +462,42 @@ class _ModOutput:
             self.created.add(parent)
         return os.path.join(self.folder, *parts)
 
-    def begin(self, parts, size, *, direct=False):
+    def copy(self, source, parts, size):
+        # Most textures, UI entries and animations can be dispatched in
+        # one shot. The extra byte detects a growing FTP file.
+        if self.workers and size <= MIB:
+            data = source.read(size + 1)
+            if len(data) != size:
+                raise ValueError("Unexpected mod member size")
+            self.begin(parts, size, complete=data)
+        else:
+            self.begin(parts, size)
+            shutil.copyfileobj(source, self, _UNPACK_BLOCK)
+
+    def begin(self, parts, size, *, direct=False, complete=None):
         if self.left:
             raise ValueError("Incomplete mod member")
+        self._finish()
+        if self.error is not None:
+            raise self.error
         self.left = size
         self.files += 1
         self._update()
+        # The decoder alone owns the directory cache, even for siblings
+        # being written concurrently.
+        path = self.target(parts)
         if direct:
-            return self.target(parts)
-        self._send((tuple(parts), size))
+            return path
+        if complete is not None:
+            self._put(self.pending, (path, size, iter((complete,))))
+            self.advance(len(complete))
+        elif self.workers:
+            from queue import Queue
+            blocks = Queue(8 if self.count == 1 else 2)
+            self._put(self.pending, (path, size, iter(blocks.get, None)))
+            self.blocks = blocks
+        else:
+            self.file = self._open(path, size)
         return self
 
     def _update(self):
@@ -418,7 +509,12 @@ class _ModOutput:
         n = len(data)
         if n > self.left or n > _UNPACK_BLOCK:
             raise ValueError("Unexpected mod member size")
-        self._send(data)
+        if self.blocks is None:
+            self._store(self.file, data)
+        else:
+            self._put(self.blocks, data)
+            if self.error is not None:
+                raise self.error
         self.advance(n)
         return n
 
@@ -463,7 +559,7 @@ def ftp_sources():
         if name.startswith(".") or name == "__MACOSX":
             continue
         mode = entry_stat(os.path.join(folder, name)).st_mode
-        if stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and name.lower().endswith((".zip", ".7z", ".rar"))):
+        if stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and name.lower().endswith(IMPORT_FORMATS)):
             sources.append(name)
     return sources
 
@@ -495,7 +591,7 @@ def _folder_members(path):
 
 
 def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=None, plugin=None,
-           confirm_plugins=None):
+           confirm_plugins=None, *, standalone=None):
     import zipfile
     import _opensmash_io as native
     import mod_compat
@@ -503,9 +599,23 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
     fmt = "ZIP"
     info_out = {}
     with ExitStack() as stack:
-        if stat.S_ISDIR(entry_stat(path).st_mode):
+        source_info = entry_stat(path)
+        if stat.S_ISDIR(source_info.st_mode):
             fmt = "folder"
             members = _folder_members(path)
+        elif standalone is not None:
+            # Feed a loose NRO through the same approval and guest validation
+            # as a plugin inside an archive. Never treat the label as a path.
+            parts = archive_path(standalone, inspect_plugins=True)
+            if (parts != [standalone] or standalone.startswith(".") or
+                    not standalone.lower().endswith(".nro") or not stat.S_ISREG(source_info.st_mode)):
+                raise ValueError("Choose a single .nro plugin file.")
+            if standalone.lower() in mod_compat.PROVIDED:
+                raise ValueError("SSU already manages this support plugin. Enable the mod that needs it.")
+            if not 0x80 <= source_info.st_size <= mod_compat.MAX_GUEST_IMAGE:
+                raise ValueError("Invalid or oversized Switch plugin.")
+            fmt = "NRO"
+            members = [(path, standalone, source_info.st_size)]
         elif zipfile.is_zipfile(path):
             archive = stack.enter_context(zipfile.ZipFile(path))
             info = archive.infolist()
@@ -523,7 +633,7 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
                 archive = native.mod_7z(path)
                 members = native.mod_members(archive)
             else:
-                raise ValueError("Choose a ZIP, 7z or RAR file.")
+                raise ValueError("Choose a ZIP, 7z, RAR or NRO file.")
         planned, names, total, plugins = [], set(), 0, []
         desktop_dirs = set()
         if len(members) > 16000:
@@ -584,6 +694,9 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
         if not planned and info_out.get("desktop_libraries"):
             raise ValueError("Only desktop libraries found. Choose a resource or Switch plugin download.")
         sizes = {m: size for m, _, size in members}
+        stage_settings = [parts[:-1] for _, parts in planned if parts[-1] == "config_stage.toml"]
+        if stage_settings:
+            info_out["stage_settings"] = stage_settings
         unpack_size = sum(sizes[m] for m, _ in planned)
         selected = time.monotonic()
         if progress:
@@ -597,11 +710,10 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
         with _ModOutput(folder, progress, len(planned), unpack_size, fmt != "7z") as output:
             if fmt == "RAR":
                 _rar_extract(native, path, output, members, planned)
-            elif fmt == "folder":
+            elif fmt in ("folder", "NRO"):
                 for m, parts in planned:
                     with open(m, "rb") as source:
-                        output.begin(parts, sizes[m])
-                        shutil.copyfileobj(source, output, _UNPACK_BLOCK)
+                        output.copy(source, parts, sizes[m])
                         if source.tell() != sizes[m]:
                             raise ValueError("FTP files changed during import. Finish copying and try again.")
             elif fmt == "7z":
@@ -614,19 +726,22 @@ def unpack(path, folder, confirm_costume=None, confirm_profile=None, progress=No
             else:
                 for m, parts in sorted(planned, key=lambda entry: entry[0].header_offset):
                     with archive.open(m) as source:
-                        output.begin(parts, sizes[m])
-                        shutil.copyfileobj(source, output, _UNPACK_BLOCK)
+                        output.copy(source, parts, sizes[m])
         if progress:
             elapsed = time.monotonic() - selected
             native.log("Mod extraction %s: %d bytes, %.2f s, %.2f MB/s, %s, %.2f s waiting for writes" %
                        (fmt, output.written, elapsed, output.written / max(elapsed, 0.000001) / 1e6,
-                        "pipelined" if output.worker else "serial", output.wait))
+                        ("pipelined x%d" % len(output.workers)) if output.workers else "serial", output.wait))
         if plugin:
             source = os.path.join(folder, *plugins[0][1])
             if native.file_sha256(source).hex() != mod_compat.PLUGINS[plugin]:
                 raise ValueError("Unsupported plugin version. No files were installed.")
         elif plugins and choice == "full":
             info_out["check_plugins"] = True
+            # Some authors put the moveset alongside the resource folder.
+            # Remember only code already approved by the full-install prompt.
+            info_out["plugin_paths"] = [parts for _, parts in plugins
+                                        if parts[-1].lower() not in mod_compat.PROVIDED]
         if progress:
             progress("Checking resource folders")
     return info_out
@@ -688,6 +803,115 @@ def _default_folders(pack, folders):
     return selected
 
 
+def _restore_fighter_ai(unpacked):
+    """Restore the missing fighter/ only for an unambiguous fighter AI tree."""
+    from paramconfig_kinds import FIGHTERS
+    for root, dirs, _ in os.walk(unpacked):
+        if os.path.basename(root).casefold() == "fighter":
+            dirs.clear()
+            continue
+        if any(d.casefold() == "fighter" for d in dirs):
+            continue
+        for fighter in sorted(set(dirs).intersection(FIGHTERS)):
+            folder = os.path.join(root, fighter)
+            if not os.path.isfile(os.path.join(folder, "ai", "param", "attack_list_param.prc")):
+                continue
+            if os.listdir(folder) != ["ai"]:
+                continue
+            target = os.path.join(root, "fighter")
+            os.makedirs(target, exist_ok=True)
+            os.rename(folder, os.path.join(target, fighter))
+            dirs.remove(fighter)
+
+
+def _restore_ui_directory(unpacked):
+    """Older spirit packs contain the contents of ui/ without the directory."""
+    for root, dirs, _ in os.walk(unpacked):
+        # Never wrap an existing UI tree or an unrelated param directory.
+        if os.path.basename(root).casefold() == "ui":
+            dirs.clear()
+            continue
+        if ("ui" in dirs or "param" not in dirs or "message" not in dirs or
+                not os.path.isfile(os.path.join(root, "message", "msg_spirits.msbt")) or
+                not os.path.isfile(os.path.join(root, "param", "database", "ui_spirit_db.prc"))):
+            continue
+        ui = os.path.join(root, "ui")
+        os.mkdir(ui)
+        for leaf in ("param", "param_patch", "message", "replace", "replace_patch"):
+            if leaf in dirs:
+                dirs.remove(leaf)
+                os.rename(os.path.join(root, leaf), os.path.join(ui, leaf))
+
+
+def _stage_roots(unpacked, roots, settings):
+    """Stage Config only reads the top of each enabled mod directory."""
+    if not settings:
+        return roots
+    found = dict.fromkeys(roots)
+    for parts in settings:
+        if any(p.casefold() in ("templates", "examples", "configs") for p in parts):
+            continue
+        path = os.path.join(unpacked, *parts)
+        if parts and parts[-1].casefold() == "stage":
+            # find_roots treats a wrapper called Stage as a resource folder.
+            # Avoid an extra empty parent and leave genuine sibling data alone.
+            parent = os.path.dirname(path)
+            if parent in found and os.listdir(parent) == [parts[-1]]:
+                del found[parent]
+        found[path] = None
+    # Preserve existing resource order. If settings wrap a resource root,
+    # move that wrapper ahead of its children so extraction stays inside-out.
+    result = {}
+    for path in found:
+        chain = []
+        while path and path not in result:
+            if path in found:
+                chain.append(path)
+            if path == unpacked or path == os.path.dirname(path):
+                break
+            path = os.path.dirname(path)
+        result.update(dict.fromkeys(reversed(chain)))
+    return list(result)
+
+
+def _sibling_plugins(unpacked, paths, pack, final, offset, folders, leaves):
+    """Keep approved code left outside resource roots selectable with the pack."""
+    import mods
+    remaining = [p for p in paths if os.path.isfile(os.path.join(unpacked, *p))]
+    if not remaining:
+        return set()
+    # An alternative is a separate choice. Never default to both copies
+    # of the same plugin just because the author used different wrappers.
+    taken = {os.path.basename(rel).casefold() for sub in folders
+             for rel in mods.plugins(os.path.join(pack, sub))}
+    optional = re.compile(r"(?:^|[^a-z0-9])(?:optional|alt|alternate|alternative|wi[-_ ]?fi)(?:$|[^a-z0-9])", re.I)
+    groups = {}
+    for parts in sorted(remaining, key=lambda p: "/".join(p).casefold()):
+        name = parts[-1].casefold()
+        variant = optional.search("/".join(parts)) or name in taken
+        if not variant:
+            taken.add(name)
+        group = tuple(parts[:-1]) if variant else None
+        groups.setdefault(group, []).append(parts)
+    off = set()
+    extra = offset + len(folders)
+    for group, entries in groups.items():
+        while os.path.exists(os.path.join(final, "%03d" % extra)):
+            extra += 1
+        sub = "%03d" % extra
+        extra += 1
+        for parts in entries:
+            dst = os.path.join(pack, sub, *parts)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.rename(os.path.join(unpacked, *parts), dst)
+        folders.append(sub)
+        leaves[sub] = "Shared plugins"
+        if group is not None:
+            off.add(sub)
+            leaves[sub] = "Optional - " + "/".join(entries[0])[-72:]
+    return off
+
+
 def _pack_plugins(pack, folders, plugin, builds):
     import mod_compat
     import mods
@@ -726,10 +950,22 @@ def ftp_key(name):
 
 
 def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=None, confirm_plugins=None,
-            retry_support=None, ftp_name=None):
+            retry_support=None, ftp_name=None, optional=None):
     import mods
     import mod_compat
-    if ftp_name is not None:
+    if optional is not None:
+        import mod_requirements as req
+        if optional not in req.OPTIONAL or ftp_name is not None or not mod_compat.plugin_build():
+            raise ValueError("Choose a supported plugin in a Skyline-capable SSU build.")
+        # Synthetic IDs stay separate from FTP imports and GameBanana.
+        selected = req.OPTIONAL[optional]
+        key = selected.key
+        mod = {"_idRow": 0, "_sName": selected.title, "_sVersion": selected.tag,
+               "_aSubmitter": {"_sName": selected.repo.split("/")[0]}, "_aRootCategory": {"_sName": "Skyline"},
+               "_sDescription": selected.purpose + " Enable with the mod and restart SSU."}
+        file = {"_sFile": selected.filename}
+        notices = ()
+    elif ftp_name is not None:
         if not ftp_name or ftp_name.startswith(".") or "/" in ftp_name or "\\" in ftp_name or "\0" in ftp_name:
             raise ValueError("Select a folder or archive under ultimate/mods.")
         archive = os.path.join(ftp_folder(), ftp_name)
@@ -746,6 +982,8 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         notices = file.get("_ssuWarnings")
         if notices is None:
             notices = mod_warnings.download(file, mod_warnings.profile(mod))
+    import mod_feedback
+    mod_feedback.forget_paths()
     book = state()
     if key in book.get("pending_delete", ()):
         raise ValueError("Restart SSU to finish deleting this mod before reinstalling.")
@@ -772,12 +1010,19 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         if ftp_name is None:
             archive = os.path.join(tmp, "download")
             start = time.monotonic()
-            download(file, archive, progress)
+            if optional is not None:
+                import skyline_deps
+                skyline_deps.optional_plugin(optional, archive)
+            else:
+                download(file, archive, progress)
             if progress:
                 native.log("Mod archive verified in %.2f s including redirects and transfer" % (time.monotonic() - start))
         unpacked = os.path.join(tmp, "unpacked")
         os.mkdir(unpacked)
-        info = unpack(archive, unpacked, confirm_costume, confirm_profile, progress, plugin, offer_plugins)
+        filename = selected.asset if optional is not None else (ftp_name or str(file.get("_sFile") or ""))
+        raw_plugin = filename.lower().endswith(".nro") and stat.S_ISREG(entry_stat(archive).st_mode)
+        info = unpack(archive, unpacked, confirm_costume, confirm_profile, progress, plugin, offer_plugins,
+                      standalone=filename if raw_plugin else None)
         if info is None:
             if progress:
                 native.log("Mod selection cancelled before extraction")
@@ -785,13 +1030,26 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
         if upgrade and info.get("costume_only"):
             return key
         check_plugins = info.pop("check_plugins", False) or bool(plugin)
-        roots = mods.find_roots(unpacked)
-        # Desktop treats code-only archives as one root, including wrapper folders.
+        plugin_paths = info.pop("plugin_paths", ())
+        _restore_ui_directory(unpacked)
+        _restore_fighter_ai(unpacked)
+        roots = _stage_roots(unpacked, mods.find_roots(unpacked), info.pop("stage_settings", ()))
+        # A code-only pack may ship two builds of the same filename in
+        # sibling option folders. Give each a switch, defaulting to one.
+        variants = False
         if not roots and check_plugins and mods.plugins(unpacked):
-            roots = [unpacked]
+            variants = (len(plugin_paths) > 1 and all(len(p) == 2 for p in plugin_paths)
+                        and len({p[-1].casefold() for p in plugin_paths}) == 1)
+            roots = ([os.path.join(unpacked, p[0]) for p in plugin_paths] if variants else [unpacked])
         if not roots:
             roots = [root for root, _, files in os.walk(unpacked) if "config_param.toml" in files]
-        if not roots or not (check_plugins or any(os.path.isfile(os.path.join(r, "config_param.toml")) or
+        if not roots and any("Cargo.toml" in files and os.path.isfile(os.path.join(root, "src", "lib.rs"))
+                             for root, _, files in os.walk(unpacked)):
+            raise ValueError("This is plugin source code. Choose the playable download containing a compiled .nro file.")
+        if not roots and any(re.fullmatch(r"0x[0-9a-f]{8}\.prc", f, re.I)
+                             for _, _, files in os.walk(unpacked) for f in files):
+            raise ValueError("This legacy parameter mod lacks the game folder and file path. Choose an ARCropolis version.")
+        if not roots or not (check_plugins or any(any(os.path.isfile(os.path.join(r, cfg)) for cfg in CONFIG_FILES) or
                                                    any(os.path.isdir(os.path.join(r, p)) for p in mods.PLUGIN_DATA) or
                                                    mods.mod_files(r) for r in roots)):
             raise ValueError("No compatible Smash resource folders in this file")
@@ -817,8 +1075,12 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
             os.rename(root, os.path.join(pack, folder))
             folders.append(folder)
         folders.reverse()
-        if len(folders) > 1:
-            info["selected_folders"] = _default_folders(pack, folders)
+        off = _sibling_plugins(unpacked, plugin_paths, pack, final, offset, folders, leaves)
+        if variants:
+            info["plugin_variants"] = True
+            info["selected_folders"] = folders[:1]
+        elif len(folders) > 1:
+            info["selected_folders"] = [s for s in _default_folders(pack, folders) if s not in off]
         if check_plugins:
             builds = {}
             records = _pack_plugins(pack, folders, plugin, builds)
@@ -827,6 +1089,15 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
                 info["plugin_files"] = records
                 if builds:
                     info["plugin_builds"] = builds
+        if raw_plugin:
+            from skyline_build import RELEASES
+            if len(info.get("plugin_files", ())) != 1:
+                raise ValueError("Expected one standalone Switch plugin.")
+            if any(info["skyline"] == "gb_" + digest for _, digest in RELEASES.values()):
+                raise ValueError("SSU already manages this support plugin. Enable the mod that needs it.")
+            info["standalone"] = True
+        if optional is not None and [row[0] for row in info.get("plugin_files", ())] != ["gb_" + selected.digest]:
+            raise ValueError(selected.title + " verification failed. No changes were made.")
         if info.get("skyline"):
             _support_files(progress, retry_support)
         if progress:
@@ -835,6 +1106,7 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
                                   "folders": folders, "leaves": leaves, **info}
         if ftp_name is None:
             book["installed"][key]["warnings"] = list(notices)
+            book["installed"][key]["guide"] = mod_feedback.saved_guide(mod, file)
         if ftp_name is None and str(file.get("_tsDateAdded") or "").isdecimal():
             book["installed"][key]["uploaded"] = int(file["_tsDateAdded"])
         book["installed"][key]["author"] = (mod.get("_aSubmitter") or {}).get("_sName") or ""
@@ -869,7 +1141,7 @@ def install(mod, file, *, confirm_costume=None, confirm_profile=None, progress=N
 
 
 def _managed_key(key):
-    return isinstance(key, str) and re.fullmatch(r"(?:[1-9][0-9]*-[0-9]+|0-1)-[0-9a-f]{32}", key)
+    return isinstance(key, str) and re.fullmatch(r"(?:[1-9][0-9]*-[0-9]+|0-[12])-[0-9a-f]{32}", key)
 
 
 def _remove_pack(path):
@@ -916,6 +1188,8 @@ def collect_deletes(book):
 
 
 def delete_mod(key, progress=None):
+    import mod_feedback
+    mod_feedback.forget_paths()
     book = state()
     if (not _managed_key(key) or key not in book["installed"] or book["installed"][key].get("hdr")
             or book.get("play_mode", "regular") != "regular"):
@@ -955,6 +1229,7 @@ class MenuTextImage:
     def __init__(self, image, patches):
         self.image, self.size = image, image.size
         self.stage_ranges = getattr(image, "stage_ranges", ())
+        self.mod_read_ranges = getattr(image, "mod_read_ranges", ())
         self.patches = sorted(patches)
         self.start = self.patches[0][0]
         self.end = self.patches[-1][0] + len(self.patches[-1][1])
@@ -971,10 +1246,59 @@ class MenuTextImage:
         return data
 
 
-def gamebanana_menu(image, native):
-    """Read only the player's table and two menu strings. Keep original offsets."""
+def _mod_read_ranges(folder, enabled, directory, root, size):
+    """Join this mount's applied entries to stored offsets, without reading their data.
+
+    The trace refers to the enabled position and a one-based entry in the
+    flattened 'added' lists. Neither a filename nor a library key reaches C.
+    """
+    if not enabled:
+        return ()
+    try:
+        import mods
+        with open(os.path.join(folder, "applied.json"), "rb") as f:
+            raw = f.read(2 * MIB + 1)
+        if len(raw) > 2 * MIB:
+            return ()
+        added = json.loads(raw).get("added", {})
+        positions = {key: index for index, key in enumerate(enabled, 1)}
+        spans, ordinal = [], 0
+        categories = ("fighter/", "effect/fighter/", "camera/fighter/", "sound/", "ui/", "stage/")
+        for pack, paths in added.items():
+            slot = positions.get(pack.partition("/")[0])
+            if not slot or not isinstance(paths, list) or ordinal + len(paths) > 16384:
+                return ()
+            for path in paths:
+                ordinal += 1
+                if not isinstance(path, str) or len(path) > 768 or path.startswith("stream:/"):
+                    continue
+                loc = directory.locate_hash(mods.path_hash(path))
+                if not loc:
+                    continue
+                offset, stored = loc[:2]
+                start = root + offset
+                if offset < 0 or not (0 < stored <= size - start):
+                    continue
+                kind = next((i for i, prefix in enumerate(categories, 1) if path.startswith(prefix)), 7)
+                spans.append((start, start + stored, slot, ordinal, kind))
+        result = []
+        for span in sorted(spans):
+            if result and result[-1][1] > span[0]:
+                # Shared bytes cannot reliably be credited to either mod.
+                last = result[-1]
+                result[-1] = (last[0], max(last[1], span[1]), 0, 0, 0)
+            else:
+                result.append(span)
+        return tuple(result)
+    except (Exception, SystemExit):
+        # Diagnostics must never prevent an otherwise valid mount.
+        return ()
+
+
+def player_directory(image):
+    """Open the mounted file table once for the menu and any motion consumer."""
     import arc
-    import msbt
+    from game_assets import resource_span
 
     class Menu(arc.Arc):
         first = None
@@ -983,10 +1307,41 @@ def gamebanana_menu(image, native):
                 self.first = index
             return super()._data(index)
 
-    root = arc.data_arc_offset(image)
-    directory = Menu(lambda at, n: image.read(root + at, n))
+    root, length = resource_span(image)
+
+    def read(at, n):
+        if at < 0 or n < 0 or at + n > length:
+            raise ValueError("Read outside the mounted archive")
+        return image.read(root + at, n)
+
+    return root, length, Menu(read)
+
+
+def _physical_button_labels(msg):
+    """Keep the Controls diagram on physical buttons when menu A/B swap.
+
+    Match only exact button labels, never a private-use character in a user's
+    message, another language's prose, or a custom layout.
+    """
+    changed = 0
+    for kind in ("nx", "gc"):
+        for button, old, icon in (("a", "\ue0e0", "\ue0fa"), ("b", "\ue0e1", "\ue0fb")):
+            label = "mnu_opt_btn_button_%s_%s" % (kind, button)
+            if label in msg.labels and msg.texts[msg.labels[label]] == (old + "\0").encode("utf-16-le"):
+                msg.set(label, icon)
+                changed += 1
+    return changed
+
+
+def gamebanana_menu(image, native, root, directory):
+    """Read only the player's menu strings. Keep original offsets."""
+    import msbt
+
     if not directory.locate("ui/message/msg_menu.msbt"):
         return image
+    if _mounted and _running and re.fullmatch(r"set-[0-9]+", _mounted):
+        image.mod_read_ranges = _mod_read_ranges(os.path.join(ROOT, _mounted), _running,
+                                                 directory, root, image.size)
     patches = {}
     for region in range(directory.regions):
         entry = directory._data(directory.first + region)
@@ -1001,6 +1356,10 @@ def gamebanana_menu(image, native):
             continue
         msg = msbt.Msbt(raw)
         text = raw
+        if _physical_button_labels(msg):
+            physical = msg.to_bytes()
+            if len(physical) == len(raw):
+                text = physical
         for label in ("mnu_top_tip_eshop", "mnu_top_help_eshop"):
             if label not in msg.labels:
                 continue
@@ -1036,11 +1395,17 @@ class ModImage:
         self.offsets = [e[0] for e in self.entries]
         if not self.offsets or self.offsets[0] != 0:
             raise ValueError("Invalid mod resource map")
+        self.packs = None
+        if any(source not in (0, 1, 0xffffffff) for _, source, _ in self.entries):
+            import mod_packs
+            self.packs = mod_packs.Reader(folder, self.entries, self.size)
         self.overlay = open(os.path.join(folder, "overlay.bin"), "rb")
         self.lock = _thread.allocate_lock()
 
     def close(self):
         self.overlay.close()
+        if self.packs:
+            self.packs.close()
 
     def read(self, at, size):
         if at < 0 or size < 0 or at + size > self.size:
@@ -1060,6 +1425,9 @@ class ModImage:
                     data = self.overlay.read(n)
             elif source == 0xffffffff:
                 data = bytes(n)
+            elif self.packs:
+                with self.lock:
+                    data = self.packs.read(source, offset, n)
             else:
                 raise ValueError("Unknown source in mod resource map")
             if len(data) != n:
@@ -1144,29 +1512,37 @@ def _repair_stage_textures(image, wanted, native):
 
 @contextmanager
 def mount(base):
-    global _mounted, _running, _at_boot, _mounted_image
+    global _mounted, _running, _at_boot, _mounted_image, _results, _load_order
+    import mod_feedback
+    _results, _load_order = {}, ()
     book = state()
     generation = book["generation"]
     for var in ("SSU_LOCAL_MOD_SET", "SSU_ONLINE_MOD_SET", "SSU_MATCHED_GAMEPLAY_SET", "SSU_MOD_RULES"):
         os.environ.pop(var, None)
     online = os.environ.get("OPENSMASH_SESSION_MODE") in ("online", "ready")
     if not online and os.environ.get("SSU_PLUGIN_RECOVERY") == "1":
-        yield base
+        _results = mod_feedback.recovery(book)
+        try:
+            yield base
+        finally:
+            _results = {}
         return
     needs_plugins, stages = _check_player(book)
     if online and _net_selection != _online_selection(book):
         raise ValueError("The mod selection changed during startup. Reopen SSU.")
     if not _mounted and os.path.isdir(ROOT):
         # The old process may have closed with its generation still mounted.
+        import mod_packs
         for name in os.listdir(ROOT):
             if name != generation and re.fullmatch(r"set-[0-9]+", name):
                 shutil.rmtree(os.path.join(ROOT, name), ignore_errors=True)
+        mod_packs.collect(ROOT, [generation])
     if not book["enabled"]:
         yield base
         return
     if not re.fullmatch(r"set-[0-9]+", generation):
         raise ValueError("Invalid mod library generation")
-    linked = os.environ.get("SSU_SKYLINE_NAMES", "").split(",") if needs_plugins else ()
+    linked = os.environ["SSU_SKYLINE_NAMES"].split(",") if needs_plugins and os.environ.get("SSU_SKYLINE_NAMES") else ()
     rule = _legacy_rule(book, linked)
     folder = os.path.join(ROOT, generation)
     image = ModImage(base, folder)
@@ -1180,6 +1556,14 @@ def mount(base):
         if legacy_textures:
             import _opensmash_io as native
             selected = _repair_stage_textures(image, legacy_textures, native)
+        # Only prepare the motion directory for a linked consumer. Inactive
+        # variants and older imports with only a digest cannot change priority.
+        selected.needs_motion_lists = any(
+            name in linked and (rel.rsplit("/", 1)[-1].lower() == "libingame_dev.nro"
+                                or name == "gb_144b1437f655ca1c2e6de5d4d254a6d031eeb918c1d563460f9c8e0c071976fc")
+            for key in _running for name, _, rel in plugin_files(book["installed"][key]))
+        _results = mod_feedback.mounted(book, folder)
+        _load_order = (generation, ordered_folders(book, _running))
         # Only the currently mounted generation supplies runtime rules.
         os.environ["SSU_ONLINE_MOD_SET" if online else "SSU_LOCAL_MOD_SET"] = generation
         if online and (needs_plugins or stages or rule):
@@ -1195,6 +1579,7 @@ def mount(base):
         _mounted, _running = "", ()
         _mounted_image = None
         _at_boot = ()
+        _results, _load_order = {}, ()
         image.close()
 
 
@@ -1211,7 +1596,7 @@ def _texture_paths(book):
             return None
         for sub in active_folders(info):
             folder = os.path.join(ROOT, "files", key, sub)
-            if any(os.path.isfile(os.path.join(folder, name)) for name in ("config_param.toml", "config.json")):
+            if any(os.path.isfile(os.path.join(folder, name)) for name in (*CONFIG_FILES, "config.json")):
                 return None
             items = mods.mod_files(folder)
             if not items:
@@ -1252,7 +1637,7 @@ def _textures(base, generation, paths):
 
 
 def _try_live(book, native, progress=None):
-    global _running
+    global _running, _results, _load_order
     if not _mounted or os.environ.get("OPENSMASH_SESSION_MODE") != "local":
         return False
     target = tuple(book["enabled"])
@@ -1282,6 +1667,9 @@ def _try_live(book, native, progress=None):
             return False
     if native.local_skins(pairs) is not True:
         return False
+    import mod_feedback
+    _results = mod_feedback.mounted(book, os.path.join(ROOT, book["generation"]))
+    _load_order = (book["generation"], ordered_folders(book, target))
     _running = target
     return True
 
@@ -1293,7 +1681,7 @@ def enable(key, turn_on, progress=None, folders=None):
     return apply_changes(book, {key: folders if turn_on else None}, progress)
 
 
-def apply_changes(book, changes, progress=None):
+def preview_changes(book, changes):
     """Build one selection from all switches. None disables a pack."""
     from mod_compat import library_folders
     # Keep the original snapshot usable for retries if a build fails.
@@ -1309,19 +1697,45 @@ def apply_changes(book, changes, progress=None):
             book["installed"][key] = entry
             enabled.append(key)
     enabled = list(dict.fromkeys(k for k, _ in ordered_folders(book, enabled)))
+    return book, enabled
+
+
+def apply_changes(book, changes, progress=None):
+    book, enabled = preview_changes(book, changes)
     return apply_enabled(book, enabled, progress)
 
 
 STAGE_LAYOUT = 3
 ROSTER_LAYOUT = 1
+RESOURCE_LAYOUT = 3
+STREAM_LAYOUT = 1
+ANNOUNCER_LAYOUT = 1
+
+
+def _skipped_music(generation):
+    """Avoid a slow rebuild if the active pack only replaced existing music."""
+    if not re.fullmatch(r"set-[0-9]{1,20}", generation):
+        return True
+    try:
+        with open(os.path.join(ROOT, generation, "applied.json"), "rb") as f:
+            report = f.read(2 * MIB + 1)
+        if len(report) <= 2 * MIB:
+            groups = json.loads(report)["skipped"]
+            return any(p.lower().startswith("stream:/sound/bgm/") for paths in groups.values() for p in paths)
+    except (OSError, AttributeError, ValueError, TypeError, KeyError):
+        pass
+    return True
 
 
 def refresh_stage_layout(native):
-    """Repack an older stage or roster selection once, before plugin setup."""
+    """Repack affected selections once, before plugin setup and online matching."""
     book = state()
     stages = book.get("stage_layout", 0) < STAGE_LAYOUT
     roster = book.get("roster_layout", 0) < ROSTER_LAYOUT
-    if not book["enabled"] or not (stages or roster):
+    resources = book.get("resource_layout", 0) < RESOURCE_LAYOUT
+    streams = book.get("stream_layout", 0) < STREAM_LAYOUT
+    voices = book.get("announcer_layout", 0) < ANNOUNCER_LAYOUT
+    if not book["enabled"] or not (stages or roster or resources or streams or voices):
         return
     if os.environ.get("OPENSMASH_SESSION_MODE") != "local":
         return
@@ -1331,16 +1745,33 @@ def refresh_stage_layout(native):
         folder = os.path.join(ROOT, "files", key, sub)
         stage = stages and os.path.isdir(folder) and any(name.lower() == "stage" for name in os.listdir(folder))
         database = os.path.join(folder, "ui", "param", "database")
-        if stage or (roster and os.path.isdir(database) and any(
-                name.lower() in ("ui_chara_db.prc", "ui_chara_db.prcx", "ui_chara_db.prcxml")
-                for name in os.listdir(database))):
-            native.progress("Updating stage files" if stage else "Updating character select layout")
+        layout = roster and os.path.isdir(database) and any(
+            name.lower() in ("ui_chara_db.prc", "ui_chara_db.prcx", "ui_chara_db.prcxml")
+            for name in os.listdir(database))
+        upgrade = resources and (os.path.isfile(os.path.join(folder, "config.json"))
+                                 or os.path.isdir(os.path.join(folder, "database"))
+                                 or os.path.isdir(os.path.join(folder, "fighter"))
+                                 or _slot_effects([folder]))
+        music = streams and os.path.isdir(os.path.join(folder, "stream;", "sound", "bgm"))
+        if music and not _skipped_music(book.get("generation", "")):
+            streams = music = False
+        calls = voices and any(
+            os.path.isdir(loc) and any(name.lower().startswith("vc_narration_characall_")
+                                       and name.lower().endswith(".idsp") for name in os.listdir(loc))
+            for loc in (os.path.join(folder, "sound", "bank", "narration"),
+                        os.path.join(folder, "vc_narration")))
+        if stage or layout or upgrade or music or calls:
+            native.progress("Updating stage files" if stage else
+                            "Updating character select layout" if layout else
+                            "Updating announcer calls" if calls else
+                            "Updating music streams" if music else "Updating mod resource links")
             apply_enabled(book, book["enabled"], at_start=True)
             return
 
 
 def apply_enabled(book, enabled, progress=None, *, at_start=False, callbacks=None):
     import mods
+    import mod_packs
     from launch_setup import player_filesystem
     from nca import write_layers
     import _opensmash_io as native
@@ -1360,25 +1791,36 @@ def apply_enabled(book, enabled, progress=None, *, at_start=False, callbacks=Non
         if not plugin_build():
             raise ValueError("This mod needs SSU with Skyline plugin support.")
     generation = ""
+    packs = None
+    standard = False
     if enabled:
         generation = "set-%d" % time.monotonic_ns()
         folder = os.path.join(ROOT, generation)
         os.mkdir(folder)
         try:
             tree = mods.Tree(folder)
+            packs = mod_packs.Writer(ROOT, generation, [previous, _mounted])
+            tree.packs = packs
             tree.mods = os.path.join(ROOT, "files")
             tree.work = tree.modules = folder
             tree.cfg = os.path.join(folder, "romfs.cfg")
             if plugins:
                 from skyline_player import copy_entries
+                import skyline_callbacks
                 copy_entries(plugins, folder)
+                skyline_callbacks.stage_roster(tree, plugins)
                 if callbacks:
-                    import skyline_callbacks
                     skyline_callbacks.stage(callbacks, folder)
             names = ["/".join(pair) for pair in ordered_folders(book, enabled)]
             if progress:
                 progress("Checking enabled mods")
             roots = [os.path.join(tree.mods, name) for name in names]
+            standard = not plugins and mode == "regular" and _slot_effects(roots)
+            if standard:
+                from mod_compat import plugin_build
+                if not plugin_build():
+                    raise ValueError("This pack needs One Slot Effects support.")
+                _support_files(progress, None)
             params = 0
             if any(os.path.isfile(os.path.join(p, "config_param.toml")) for p in roots):
                 import mod_params
@@ -1394,7 +1836,7 @@ def apply_enabled(book, enabled, progress=None, *, at_start=False, callbacks=Non
                 write_layers(base_map, base.size, [(0, 0, 0)])
                 previous_effects, previous_stages = mods.ONE_SLOT_PLUGIN, mods.STAGES
                 try:
-                    mods.ONE_SLOT_PLUGIN = bool(plugins) and mode != "hdr"
+                    mods.ONE_SLOT_PLUGIN = (bool(plugins) or standard) and mode != "hdr"
                     mods.STAGES = True
                     summary = mods._apply(tree, base, ["layered", base_map, "@backup"], {}, names,
                                           native.log, lambda _: ModImage(base, folder), progress=progress,
@@ -1408,6 +1850,8 @@ def apply_enabled(book, enabled, progress=None, *, at_start=False, callbacks=Non
             if type(summary.get("bytes")) is int:
                 native.log("Mod overlay written: %d bytes" % summary["bytes"])
         except BaseException as exc:
+            if packs is not None:
+                packs.discard()
             if isinstance(exc, OSError):
                 for filename in ("overlay.bin.tmp", "overlay.bin"):
                     try:
@@ -1421,16 +1865,22 @@ def apply_enabled(book, enabled, progress=None, *, at_start=False, callbacks=Non
     try:
         if progress:
             progress("Saving mod selection")
-        selection = dict(enabled=enabled, generation=generation, stage_layout=STAGE_LAYOUT,
+        selection = dict(enabled=enabled, generation=generation, effects_generation=generation if standard else "",
+                         resource_layout=RESOURCE_LAYOUT, stream_layout=STREAM_LAYOUT,
+                         announcer_layout=ANNOUNCER_LAYOUT,
+                         stage_layout=STAGE_LAYOUT,
                          roster_layout=ROSTER_LAYOUT)
         save(dict(book, **selection))
     except BaseException:
+        if packs is not None:
+            packs.discard()
         if generation:
             shutil.rmtree(folder, ignore_errors=True)
         raise
     book.update(selection)
     if previous != _mounted and re.fullmatch(r"set-[0-9]+", previous):
         shutil.rmtree(os.path.join(ROOT, previous), ignore_errors=True)
+    mod_packs.collect(ROOT, [generation, _mounted])
     if at_start:
         return False
     # Publication is optional. The durable selection has already succeeded.

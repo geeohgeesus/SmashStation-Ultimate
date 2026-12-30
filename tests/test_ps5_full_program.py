@@ -124,14 +124,38 @@ LAYOUT = {"main": {"functions": [0, 4, 8, 0x10], "calls": {0: [4, 0x100]}, "trie
 
 
 class FullProgramTests(unittest.TestCase):
-    def build(self, folder, compiler, layout=LAYOUT, hooks=None, inline=None, failure=None):
+    def build(self, folder, compiler, layout=LAYOUT, hooks=None, inline=None, failure=None, reuse_from=None):
         hooks, inline = hooks or {}, inline or {}
         with patch.object(full_program, "GameModule", game_modules(layout, failure)), \
                 patch.object(full_program.recomp, "hook_imports", lambda mods, graphs=None: set()), \
                 patch.object(full_program.recomp, "hookable", lambda name: hooks.get(name, [])), \
                 patch.object(full_program.recomp, "inline_points", lambda name: inline.get(name, [])), \
                 patch.object(full_program.recomp, "plugin_patches", lambda name: []):
-            return full_program.build_full_program(Archive(), folder, compiler, "abi-1", compiler.messages.append)
+            return full_program.build_full_program(Archive(), folder, compiler, "abi-1", compiler.messages.append,
+                                                  reuse_from=reuse_from)
+
+    def test_skyline_borrows_only_matching_verified_units(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(full_program, "UNIT_BUDGET", 1):
+            root = Path(folder)
+            stock = root / "base"
+            self.build(stock, FakeCompiler())
+            units = stock / "full/main"
+            # One damaged object and one new optimization marker must recompile.
+            damaged = units / "unit-0001.o"
+            damaged.write_bytes(b"damaged")
+            before = {p: p.read_bytes() for p in stock.rglob("*") if p.is_file()}
+            compiler = FakeCompiler()
+            with patch.object(full_program, "BATTLE_ROOTS", frozenset([8])):
+                sky = self.build(root / "plugin", compiler, reuse_from=stock)
+            changed = [text for text, _, compact in compiler.compiled if compact]
+            self.assertEqual(len(changed), 2)
+            self.assertEqual(sum(s.startswith(full_program.BATTLE_PREFIX) for s in changed), 1)
+            self.assertEqual(before, {p: p.read_bytes() for p in stock.rglob("*") if p.is_file()})
+            self.assertFalse((root / "plugin/full/main/unit-0000.o").exists())
+            self.assertTrue((root / "plugin/full/main/unit-0001.o").exists())
+            self.assertTrue((root / "plugin/full/main/unit-0002.o").exists())
+            self.assertTrue(any("Reused 2 verified main" in line for line in compiler.messages))
+            self.assertTrue(all(Path(path).exists() for path in sky.values()))
 
     def test_returns_each_module_as_a_verified_relocatable_object(self):
         compiler = FakeCompiler()

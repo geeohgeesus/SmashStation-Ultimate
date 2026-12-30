@@ -20,6 +20,10 @@
 #include <string.h>
 
 #include "host.h"
+#ifdef __PROSPERO__
+#include "ps5/prompt_controls.h"
+#include "ps5_prompt_font.h"
+#endif
 
 /* By nn::pl::SharedFontType: the firmware's <name>.bfttf, the open <name>.ttf. */
 static const char *const names[] = {
@@ -133,7 +137,7 @@ static u32 write_cmap(u8 *t, const u16 *glyph) {
 /* U+25A1 added to the font at `p` (n bytes, room for `room`) when its character map lacks it: a new
  * cmap table after the font, of its characters and U+25A1, which the table directory then names
  * (the old one stays, unused). The font's size now: n when nothing changed. */
-static long add_alt_char(u8 *p, long n, size_t room) {
+static long add_alt_char(u8 *p, long n, size_t room, int cross) {
     u8 *entry = NULL;
     for (u32 i = 0; i < be16(p + 4) && 12 + 16 * ((long)i + 1) <= n; i++)
         if (!memcmp(p + 12 + 16 * i, "cmap", 4)) entry = p + 12 + 16 * i;
@@ -156,6 +160,15 @@ static long add_alt_char(u8 *p, long n, size_t room) {
     if (best_rank == 2) read_format12(best, end, glyph);
     else read_format4(best, end, glyph);
     glyph[0xFFFF] = 0;
+    /* Only the SSU symbol face uses this map. Preserve the separate physical
+     * control editor symbols at E0FA/E0FB and all normal text fonts. */
+    if (cross) {
+        for (unsigned code = 0xe0a0; code <= 0xe0e0; code += 0x40) {
+            u16 a = glyph[code];
+            glyph[code] = glyph[code+1];
+            glyph[code+1] = a;
+        }
+    }
     u16 stand_in = glyph[0xFFFD] ? glyph[0xFFFD] : glyph[0x25CA] ? glyph[0x25CA] : glyph[0x20];
     size_t start = ((size_t)n + 3) & ~(size_t)3;
     u32 size;
@@ -194,11 +207,23 @@ static long open_font(const char *path, u8 *at, size_t room, const char **why) {
     long n = read_file(path, at + 8, room - 8, why);
     if (n < 0) return -1;
     if (n < 12 || !truetype(at + 8)) { *why = "is no TrueType font"; return -1; }
-    n = add_alt_char(at + 8, n, room - 8);
+    n = add_alt_char(at + 8, n, room - 8, 0);
     put32(at, DECODED_MAGIC);
     put32(at + 4, (u32)n ^ FILE_KEY);
     return n + 8;
 }
+
+#ifdef __PROSPERO__
+static long dualsense_symbols(u8 *at, size_t room, int cross) {
+    if (room < sizeof ps5_prompt_font + 8) return -1;
+    memcpy(at + 8, ps5_prompt_font, sizeof ps5_prompt_font);
+    long n = add_alt_char(at + 8, sizeof ps5_prompt_font, room - 8, cross);
+    if (n <= (long)sizeof ps5_prompt_font) return -1; /* retain the normal fallback on failure */
+    put32(at, DECODED_MAGIC);
+    put32(at + 4, (u32)n ^ FILE_KEY);
+    return n + 8;
+}
+#endif
 
 /* The fonts back to back from `area` (guest address `base`, `room` bytes): each type the firmware's
  * from the folder `firmware`, else the open one from `open_dir`, else none; font[] says where. */
@@ -208,8 +233,16 @@ static void pack_fonts(u8 *area, u64 base, size_t room, const char *firmware, co
         char path[1024], open_path[1024];
         const char *why, *open_why;
         snprintf(path, sizeof path, "%s/%s.bfttf", firmware, names[i]);
-        long n = firmware_font(path, area + used, room - used, &why);
-        font[i].from = FIRMWARE;
+        long n = -1;
+#ifdef __PROSPERO__
+        if (i == FONTS - 1) {
+            int cross = ps5_cross_select();
+            n = dualsense_symbols(area + used, room - used, cross);
+            if (n > 0) fprintf(stderr, "[pl] DualSense prompts ready, select=%s\n", cross ? "Cross" : "Circle");
+        }
+#endif
+        font[i].from = n > 0 ? OPEN : FIRMWARE;
+        if (n < 0) n = firmware_font(path, area + used, room - used, &why);
         if (n < 0) {
             snprintf(open_path, sizeof open_path, "%s/%s.ttf", open_dir, names[i]);
             n = open_font(open_path, area + used, room - used, &open_why);

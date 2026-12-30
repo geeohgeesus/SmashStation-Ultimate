@@ -24,13 +24,12 @@ def location(library, root="/app0"):
     return cache if os.path.isdir(cache) else os.path.join(root, "skyline", "plugins")
 
 
-def _fetch(name, filename, digest, path, native):
-    import zipfile
-    url, size, expected, prefix = DOWNLOADS[name]
+def _download(name, url, size, expected, path, native):
+    gamebanana = urlsplit(url).hostname == "gamebanana.com"
     for _ in range(6):
         parsed = urlsplit(url)
         host = parsed.hostname or ""
-        trusted = (host == "gamebanana.com" or host.endswith(".gamebanana.com")) if prefix else (
+        trusted = (host == "gamebanana.com" or host.endswith(".gamebanana.com")) if gamebanana else (
             host in ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"))
         if (not trusted or parsed.scheme != "https" or parsed.port not in (None, 443)
                 or "@" in parsed.netloc or "\\" in url or any(ord(c) < 32 for c in url)):
@@ -41,11 +40,25 @@ def _fetch(name, filename, digest, path, native):
             continue
         if status != 200 or received != size:
             raise OSError("Incomplete support file download")
-        if native.file_sha256(path).hex() != (expected or digest):
+        if native.file_sha256(path).hex() != expected:
             raise ValueError("Support file verification failed for " + name)
         break
     else:
         raise ValueError("Too many plugin redirects")
+
+
+def optional_plugin(target, path):
+    """Fetch a pinned author release only on explicit request."""
+    import _opensmash_io as native
+    from mod_requirements import OPTIONAL
+    selected = OPTIONAL[target]
+    _download(selected.title, selected.url, selected.size, selected.checksum, path, native)
+
+
+def _fetch(name, filename, digest, path, native):
+    import zipfile
+    url, size, expected, prefix = DOWNLOADS[name]
+    _download(name, url, size, expected or digest, path, native)
     if prefix:
         with zipfile.ZipFile(path) as archive:
             data = archive.read(prefix + filename)

@@ -44,6 +44,7 @@ enum { OBJ_FREE, OBJ_THREAD, OBJ_EVENT, OBJ_SESSION, OBJ_MEMORY };
 #if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
 #include "ps5/romfs.h"
 #include "ps5/worker_history.h"
+#include "ps5/load_tasks.h"
 #endif
 
 #define WAITERS 0x40000000u          /* "has waiters" bit of a userspace mutex word */
@@ -91,6 +92,15 @@ typedef struct KThread {
     SsuWorkerHistory history;
 #endif
 } KThread;
+
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+/* A guest trap, like svcBreak, still runs on the owning worker. Never walk
+ * the scheduler's thread list or take its lock from the failure path. */
+void ps5_report_trap_worker(Cpu *c) {
+    KThread *me = c ? c->thread : NULL;
+    if (me) ssu_worker_report(&me->history, ps5_note);
+}
+#endif
 
 /* refs: handles open on it; waits: WaitSynchronization calls holding it; gen: how often its slot
  * was used, in the handle's upper bits (these three for recycling: see new_handle); first, last:
@@ -1487,6 +1497,12 @@ static void system_call(Cpu *c, u32 n) {
     KThread *me = c->thread;
     KObject *o;
     u64 *x = c->x;
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    if (n == 0x0b || n == 0x18 || n == 0x1a || n == 0x1c || n == 0x34) {
+        extern void ps5_battle_wait(int yield_request);
+        ps5_battle_wait(n == 0x0b && (i64)x[0] <= 0);
+    }
+#endif
     if (rt_trace) fprintf(stderr, "[svc %#04x] thread %llu x0=%#llx x1=%#llx x2=%#llx x3=%#llx\n", n, me->id, x[0], x[1], x[2], x[3]);
 
     void skyline_note_sleep(void);
@@ -1520,8 +1536,15 @@ static void system_call(Cpu *c, u32 n) {
 #if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
         if (me) ssu_worker_report(&me->history, ps5_note);
 #endif
-        if (x[2] == 4 && x[1])   /* the info is a failed result */
-            rt_fatal("the guest aborted on result %#x (module %u, description %u)", ld32(x[1]), ld32(x[1]) & 0x1FF, (ld32(x[1]) >> 9) & 0x1FFF);
+        if (x[2] == 4 && x[1]) {   /* the info is a failed result */
+            u32 code = ld32(x[1]);
+#ifdef __PROSPERO__
+            rt_fatal("the guest aborted on result %#x (module %u, description %u), guest thread %llu, priority %d, caller %#llx",
+                     code, code & 0x1FF, (code >> 9) & 0x1FFF, me ? me->id : 0, me ? me->priority : 0, x[30]);
+#else
+            rt_fatal("the guest aborted on result %#x (module %u, description %u)", code, code & 0x1FF, (code >> 9) & 0x1FFF);
+#endif
+        }
 #ifdef __PROSPERO__
         rt_fatal("the guest called svcBreak (reason %#llx, size %#llx), guest thread %llu, priority %d, caller %#llx",
                  x[0], x[2], me ? me->id : 0, me ? me->priority : 0, x[30]);
@@ -1750,8 +1773,12 @@ void rt_svc(Cpu *c, u32 n) {
     static int start_on = -1;   /* (SSBU_RB_IO_START=0: a start not waited for, as before) */
     if (start_on < 0 && kernel_rb_io_enter) { const char *e = getenv("SSBU_RB_IO_START"); start_on = !(e && *e == '0'); }
     int io = (n == 0x08 || (n == 0x09 && start_on > 0)) && kernel_rb_io_enter ? kernel_rb_io_enter(c->thread, n == 0x08 ? "a guest thread made" : "a guest thread started") : 0;
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+    unsigned *loading_wait = ssu_setup_wait(n);
+#endif
     system_call(c, n);
 #if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+    if (loading_wait) __atomic_sub_fetch(loading_wait, 1, __ATOMIC_RELAXED);
     if (n != 0x1e && c->thread)
         ssu_worker_record(&((KThread *)c->thread)->history, n, c->x[0]);
 #endif

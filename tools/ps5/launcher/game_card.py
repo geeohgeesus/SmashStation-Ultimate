@@ -84,7 +84,7 @@ def open_card(paths):
             continue
         try:
             stream = reader(path)
-        except FileNotFoundError:
+        except (OSError, ValueError):
             continue
         with stream:
             stream.seek(0x100)

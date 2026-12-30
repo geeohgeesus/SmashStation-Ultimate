@@ -125,8 +125,16 @@ static int serve(const char *page, int arg) {
         v.kind=MOD_KEYBOARD; v.index=10; v.card_count=0;
         assert(ps5_mod_choose(&v)==PS5_DONE && !strcmp(v.query,"Q W"));
         v.kind=MOD_CATALOG; v.card_count=0;
+        assert(ps5_mod_choose(&v)==PS5_FILTER && v.index==0);
+        v.kind=MOD_TYPES; v.count=15;
+        assert(ps5_mod_choose(&v)==PS5_ACCEPT && v.index==4);
+        v.kind=MOD_CATALOG;
         assert(ps5_mod_choose(&v)==PS5_LIBRARY);
         v.kind=MOD_LIBRARY; v.card_count=1;
+        assert(ps5_mod_choose(&v)==PS5_FILTER);
+        v.kind=MOD_TYPES; v.count=15; v.index=4;
+        assert(ps5_mod_choose(&v)==PS5_BACK && v.index==1);
+        v.kind=MOD_LIBRARY;
         assert(ps5_mod_choose(&v)==PS5_NEXT);
         return 1;
     }
@@ -246,7 +254,15 @@ int main(void) {
     tap(PS5_ACCEPT); tap(PS5_SEARCH); tap(PS5_ACCEPT); tap(PS5_LIBRARY);
     tap(PS5_RIGHT); tap(PS5_ACCEPT); tap(PS5_DONE);
     wait_for(MOD_CATALOG);
+    tap(PS5_FILTER);
+    wait_for(MOD_TYPES);
+    tap(PS5_RIGHT); tap(PS5_DOWN); tap(PS5_ACCEPT);
+    wait_for(MOD_CATALOG);
     tap(PS5_LIBRARY);
+    wait_for(MOD_LIBRARY);
+    tap(PS5_FILTER);
+    wait_for(MOD_TYPES);
+    tap(PS5_UP); tap(PS5_FILTER);
     wait_for(MOD_LIBRARY);
     tap(PS5_NEXT);
     settle();

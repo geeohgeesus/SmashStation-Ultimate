@@ -16,6 +16,7 @@
  * SSBU_SKYLINE_LOG=0 quiets the log of each call. */
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,9 +25,18 @@
 #include "host.h"
 #ifdef __PROSPERO__
 #include "ps5/romfs.h"
+#include "ps5/session_log.h"
+#include "ps5/load_tasks.h"
+#include "ps5/frame_profile.h"
+#include "ps5/effect_tracker.h"
+SsuLoadTask ssu_load_tasks[SSU_TASKS];
+_Thread_local SsuLoadTask *ssu_current_load;
 #endif
 
 u64 rt_wrap_symbol(const char *name, GuestFn *fn);   /* (host.c) */
+#ifdef __PROSPERO__
+#include "ps5/plugin_touch.h"
+#endif
 void fs_mount_sd(void);                              /* (hle_fs.c) */
 
 #define MAIN_BASE 0x7100000000ull
@@ -161,17 +171,57 @@ HLE(A64HookFunction) {
 typedef void InlineNative(Cpu *c, u64 arg);
 static struct { u64 at, callback; InlineNative *native; u64 arg; } inline_hooks[4096];   /* (HewDraw Remix and its plugins: about 600) */
 static u32 inline_n;
+#ifdef __PROSPERO__
+/* Multiple plugins can register at one instruction. Keep their order, even
+ * across hash collisions. Publish only complete entries, and let recursive
+ * registration affect the next dispatch, never the current snapshot. */
+static SRWLOCK inline_registration = SRWLOCK_INIT;
+static u32 inline_head[2048], inline_tail[2048], inline_next[4096];
+static unsigned char inline_kind[4096];
+enum { INLINE_UNKNOWN, INLINE_OTHER, INLINE_CSK, INLINE_EFFECT };
+static SsuEffectTracker effect_tracker[4096];
+static int csk_place(const char *described);
+static u32 inline_bin(u64 at) {
+    return (u32)((at >> 2) * 0x9e3779b97f4a7c15ull >> 53);
+}
+static void index_inline(u32 i, u64 at, u64 callback) {
+    char who[96];
+    /* A module stays mapped once registered. Defer unresolved targets. */
+    if (callback && strchr(rt_describe(callback, who, sizeof who), '+'))
+        inline_kind[i] = csk_place(who) ? INLINE_CSK : INLINE_OTHER;
+    if (inline_kind[i] == INLINE_OTHER) {
+        effect_tracker[i] = ps5_effect_tracker(callback);
+        if (effect_tracker[i].entry) inline_kind[i] = INLINE_EFFECT;
+    }
+    u32 b = inline_bin(at), prev = inline_tail[b];
+    u32 *link = prev ? &inline_next[prev-1] : &inline_head[b];
+    inline_tail[b] = i+1;
+    __atomic_store_n(link, i+1, __ATOMIC_RELEASE);
+}
+#endif
 static void note_inline_point(u64 at);
 static u64 cave_site(u64 at);
 
 static void add_inline_hook(u64 at, u64 callback, InlineNative *native, u64 arg) {
-    if (inline_n < sizeof inline_hooks / sizeof *inline_hooks) {
-        inline_hooks[inline_n].at = at; inline_hooks[inline_n].callback = callback;
-        inline_hooks[inline_n].native = native; inline_hooks[inline_n].arg = arg;
-        __atomic_store_n(&inline_n, inline_n + 1, __ATOMIC_RELEASE);
-    } else {
+#ifdef __PROSPERO__
+    AcquireSRWLockExclusive(&inline_registration);
+#endif
+    u32 i = __atomic_load_n(&inline_n, __ATOMIC_RELAXED);
+    int room = i < sizeof inline_hooks / sizeof *inline_hooks;
+    if (room) {
+        inline_hooks[i].at = at; inline_hooks[i].callback = callback;
+        inline_hooks[i].native = native; inline_hooks[i].arg = arg;
+#ifdef __PROSPERO__
+        index_inline(i, at, callback);
+#endif
+        __atomic_store_n(&inline_n, i + 1, __ATOMIC_RELEASE);
+    }
+#ifdef __PROSPERO__
+    ReleaseSRWLockExclusive(&inline_registration);
+#endif
+    if (!room) {
         char a[96];
-        LOG("inline hook table full (%u): the hook at %s is DROPPED", inline_n, rt_describe(at, a, sizeof a));
+        LOG("inline hook table full (%u): the hook at %s is DROPPED", i, rt_describe(at, a, sizeof a));
     }
     note_inline_point(at);
 }
@@ -302,27 +352,59 @@ void skyline_mods_gate(const char *what) {
 void rt_inline_hook(Cpu *c, u64 at) {
     debug_at(c, at);
     u32 n = __atomic_load_n(&inline_n, __ATOMIC_ACQUIRE);
+#ifdef __PROSPERO__
+    for (u32 i = __atomic_load_n(&inline_head[inline_bin(at)], __ATOMIC_ACQUIRE)-1u;
+         i < n; i = __atomic_load_n(&inline_next[i], __ATOMIC_ACQUIRE)-1u) {
+#else
     for (u32 i = 0; i < n; i++) {
+#endif
         if (inline_hooks[i].at != at) continue;
         if (inline_hooks[i].native) { inline_hooks[i].native(c, inline_hooks[i].arg); continue; }
         {
             char who[96];
+#ifdef __PROSPERO__
+            unsigned kind = __atomic_load_n(&inline_kind[i], __ATOMIC_RELAXED);
+            if (kind == INLINE_EFFECT && ssu_effect_apply(c, &effect_tracker[i])) continue;
+            if (kind == INLINE_UNKNOWN && strchr(rt_describe(inline_hooks[i].callback, who, sizeof who), '+')) {
+                kind = csk_place(who) ? INLINE_CSK : INLINE_OTHER;
+                __atomic_store_n(&inline_kind[i], kind, __ATOMIC_RELAXED);
+            }
+            if (kind == INLINE_CSK) {
+#else
             if (csk_place(rt_describe(inline_hooks[i].callback, who, sizeof who))) {
+#endif
                 csk_trace_hook(at, inline_hooks[i].callback);
                 if (__atomic_load_n(&mods_gate, __ATOMIC_ACQUIRE) == 1) skyline_mods_gate("a CSK Collection hook");
             }
         }
-        Cpu saved = *c;
         u64 ctx = (c->sp - 0x400) & ~15ull;
+#ifdef __PROSPERO__
+        /* The inline context already stores x, sp and v. Only sp and the
+         * private tail are restored from the caller, even on nested hooks. */
+        _Static_assert(offsetof(Cpu, sp) == 0xf8 && offsetof(Cpu, v) == 0x100
+                       && offsetof(Cpu, fpcr) == 0x300, "Skyline context layout");
+        u64 old_sp = c->sp;
+        u8 saved_tail[sizeof(Cpu) - offsetof(Cpu, fpcr)];
+        memcpy(saved_tail, (u8 *)c + offsetof(Cpu, fpcr), sizeof saved_tail);
+        memcpy(P(void, ctx), c, offsetof(Cpu, fpcr));
+#else
+        Cpu saved = *c;
         for (int r = 0; r < 31; r++) *P(u64, ctx + 8ull * r) = c->x[r];
         *P(u64, ctx + 0xF8) = c->sp;
         memcpy(P(void, ctx + 0x100), c->v, 0x200);
+#endif
         c->sp = ctx - 0x100;
         c->x[0] = ctx;
         rt_call(c, inline_hooks[i].callback);
+#ifdef __PROSPERO__
+        memcpy(c, P(void, ctx), offsetof(Cpu, fpcr));
+        c->sp = old_sp;
+        memcpy((u8 *)c + offsetof(Cpu, fpcr), saved_tail, sizeof saved_tail);
+#else
         *c = saved;
         for (int r = 0; r < 31; r++) c->x[r] = *P(u64, ctx + 8ull * r);
         memcpy(c->v, P(void, ctx + 0x100), 0x200);
+#endif
     }
 }
 
@@ -382,8 +464,13 @@ HLE(sky_memcpy) {
 }
 
 HLE(skyline_tcp_send_raw) {   /* (data, size): the plugin's println! */
+#ifndef __PROSPERO__
     fwrite(G2H(c->x[0]), 1, c->x[1], stderr);
     fflush(stderr);
+#endif
+    /* The PS5 launcher discards raw plugin messages. A background poll
+     * should not take a shared stdio lock just to flush that discard sink.
+     * Errors from the separate error-dialog path are still classified. */
     c->x[0] = 0;
 }
 
@@ -410,8 +497,12 @@ static void pseudo_device_id(Cpu *c) {
  * that aren't here: their dispatch entries get these when plugins load (plugin_shims). */
 static void show_application_error(Cpu *c) {   /* (ApplicationErrorArg: SDK getters return text at 0x14 and 0x814) */
     u64 arg = c->x[0];   /* (on the console the player closes it and the game goes on: a panic aborts by itself after) */
+#ifdef __PROSPERO__
+    if (arg) ps5_note(ssu_plugin_error(P(char, arg + 0x14), P(char, arg + 0x814)));
+#else
     fprintf(stderr, "[skyline] a plugin showed an error: %.1000s\n  %.1500s\n", P(char, arg + 0x14), P(char, arg + 0x814));
     fflush(stderr);
+#endif
 }
 static void exit_application(Cpu *c) { (void)c; fprintf(stderr, "[skyline] a plugin exited the game\n"); fflush(stderr); ExitProcess(0); }
 static void nothing(Cpu *c) { c->x[0] = 0; }
@@ -460,6 +551,9 @@ static void sha256_hash(Cpu *c) {   /* (out, out size, data, size) */
 }
 static void unavailable(Cpu *c) { c->x[0] = RESULT(123, 1); }   /* (nn::ssl: no SSL here - update checks give up) */
 static void plugin_shims(void) {
+#ifdef __PROSPERO__
+    ssu_plugin_input_init();
+#endif
     static const struct { const char *name; GuestFn *fn; } SHIMS[] = {
         {"_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE", display_version},
         {"_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", pseudo_device_id},
@@ -547,10 +641,18 @@ static const char *const CATEGORY[] = {"game", "effect", "sound", "expression"};
 enum { LINE_MAIN = 1, SET_STATUS_SCRIPTS = 9 };   /* (smashline StatusLine; L2CFighterBase's virtual function) */
 static u64 FIGHTER_HASH, WEAPON_HASH;             /* Hash40("fighter"), ("weapon"): scripts for every one */
 
+#ifdef __PROSPERO__
+static u64 script_version;
+#define SCRIPTS_CHANGED() ((void)__atomic_add_fetch(&script_version, 1, __ATOMIC_RELEASE))
+#else
+#define SCRIPTS_CHANGED() ((void)0)
+#endif
+
 #define PUSH(arr, n, cap, ...) do { \
     AcquireSRWLockExclusive(&scripts_lock); \
     if (n == cap) arr = realloc(arr, sizeof *arr * (cap = cap * 2 + 64)); \
     arr[n++] = (__VA_ARGS__); \
+    SCRIPTS_CHANGED(); \
     ReleaseSRWLockExclusive(&scripts_lock); \
 } while (0)
 
@@ -726,7 +828,9 @@ static void ssu_stage_requested(Cpu *c, u64 unused) {
     (void)unused;
     u64 slot = c->x[0];
     u32 index = (u32)c->x[1];
+    SsuLoadTask *outer = ssu_setup_begin(SSU_STAGE_ROUTE, 0, 0);
     int change = ssu_stage_load(&ssu_stages, P(SsuStageRow, MAIN_BASE + SSU_STAGE_TABLE), slot, index);
+    ssu_setup_end(outer);
     if (change)
         fprintf(stderr, "[stages] slot %u, row %u, UI %llx: %s\n", (unsigned)slot, index,
                 (unsigned long long)ssu_stages.picks[slot], change > 0 ? "redirected" : "stock restored");
@@ -1328,6 +1432,9 @@ void bench_fighter_frame(const char *name, int slot);
 void bench_note(const char *event);
 static u64 line_status_original;
 
+#ifdef __PROSPERO__
+#include "ps5/line_plan.h"
+#endif
 static void line_status(Cpu *c) {
     u64 fighter = c->x[0];
     rt_call(c, line_status_original);
@@ -1336,6 +1443,21 @@ static void line_status(Cpu *c) {
     if (!a.hash) return;
     if (!a.weapon) bench_fighter_frame(a.name, a.slot);
     u64 common = a.weapon ? WEAPON_HASH : FIGHTER_HASH;
+#ifdef __PROSPERO__
+    Ps5LinePlan plan = ps5_lines_for(a.hash, a.slot, common);
+    for (;;) {
+        for (u32 i = 0; i < plan.count; ++i) {
+            c->x[0] = fighter;
+            unsigned previous_line = ps5_profile_plugin_begin(plan.call[i].index + 1);
+            rt_call(c, plan.call[i].function);
+            ps5_profile_plugin_end(previous_line);
+        }
+        if (plan.next == plan.limit) break;
+        AcquireSRWLockShared(&scripts_lock);
+        ps5_fill_lines(&plan);
+        ReleaseSRWLockShared(&scripts_lock);
+    }
+#else
     u32 n = line_n;
     int is_claimed = -1;
     for (u32 i = 0; i < n; i++) {
@@ -1351,6 +1473,7 @@ static void line_status(Cpu *c) {
             LOG("line callback %s ran for the first time (%s, c%02d)", rt_describe(lines[i].function, d, sizeof d), a.name, a.slot);
         }
     }
+#endif
     c->x[0] = result;
 }
 
@@ -1803,7 +1926,13 @@ static void scan_for(const char *what, u64 at, u64 size) {
 static void pre_battle(Cpu *c) {
     u64 setup = *P(u64, c->x[0] + 0x28);
     bench_note("pre-battle set-up");
+#ifdef __PROSPERO__
+    SsuLoadTask *outer = ssu_setup_begin(SSU_PRE_BATTLE, 0, 0);
+#endif
     rt_call(c, pre_battle_original);
+#ifdef __PROSPERO__
+    ssu_setup_end(outer);
+#endif
     if (!redirect_n || !setup) return;
     u64 list = *P(u64, setup + 0x1010);
     int n = list ? *P(i32, list) : 0;
@@ -1983,7 +2112,14 @@ static void fighter_setup(Cpu *c) {
     } else if (getenv("SSBU_REDIRECT_PROBE")) {
         LOG("fighter set-up: entry %d kind %d costume %u: no redirect", entry, *P(i8, rec + 8), *P(u8, rec + 0x19));
     }
+#ifdef __PROSPERO__
+    SsuLoadTask *outer = ssu_setup_begin(entry < 8 ? (unsigned)entry : SSU_OTHER_SLOT,
+                                        *P(u8, rec + 8), *P(u8, rec + 0x19));
+#endif
     rt_call(c, fighter_setup_original);
+#ifdef __PROSPERO__
+    ssu_setup_end(outer);
+#endif
 }
 
 /* ---- loading ----------------------------------------------------------------------- */
@@ -2101,6 +2237,12 @@ void skyline_load_plugins(Cpu *c) {
 #ifdef __PROSPERO__
     for (int i = 0; i < plugin_count; i++) {
         const char *name = plugin_list[i];
+        if (ssu_local_comparison(name)) {
+            char note[112];
+            snprintf(note, sizeof note, "Offline comparison: omitted plugin %d of %d for this build", i - 3, plugin_count - 4);
+            ps5_note(note);
+            continue;
+        }
         /* Keep the verified module in the cached player, but let OpenSmash's
          * native CSK imports handle registration before the next overlay build.
          * Loading the guest module publishes its exports even without main,

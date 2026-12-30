@@ -9,7 +9,7 @@ from game_card import secure_files
 from game_version import MAIN_BUILD_ID, UPDATE_TITLE_VERSION
 from launch_io import dlc_label, file_digest, native, reader, report
 from nca import Nca, addon_line, addon_record, pfs0_entries
-from patch_metadata import TITLE, package_entries
+from patch_metadata import TITLE, embedded_records, package_entries
 from startup_build import write_atomic
 from unlock_all import LAYOUTS, SAVE, unlock, validate_fighter_save
 
@@ -134,22 +134,7 @@ def package_addons(path, keys, payload=None):
             if not name.lower().endswith(".cnmt.nca"):
                 continue
             nca = Nca(path, offset=off, stream=stream, prod=keys, title_keys=tickets)
-            section = nca.section(1)
-            if (nca.content_type != 1 or not 0xc00 <= nca.size <= size or section is None
-                    or not 0xc00 <= section.start < section.end <= nca.size
-                    or not 16 <= section.data_size <= section.end - section.start - section.data_off):
-                raise ValueError("Invalid content metadata container")
-            header = section.read(0, 16)
-            if len(header) != 16 or header[:4] != b"PFS0":
-                raise ValueError("Invalid content metadata directory")
-            count, strings = struct.unpack_from("<II", header, 4)
-            if 16 + 24 * count + strings > min(4 << 20, section.data_size):
-                raise ValueError("Content metadata directory exceeds its section")
-            for filename, at, length in pfs0_entries(section):
-                if not filename.lower().endswith(".cnmt"):
-                    continue
-                if length < 0x20 or at + length > section.data_size:
-                    raise ValueError("Truncated content metadata entry")
+            for section, at, length in embedded_records(nca, size, pfs0_entries):
                 record = addon_record(section.read(at, min(length, 0x2c)))
                 if record and record[0] == TITLE:
                     owner, index, version, required = record

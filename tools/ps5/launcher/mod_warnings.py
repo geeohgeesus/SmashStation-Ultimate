@@ -165,8 +165,15 @@ def combine(*groups):
     return tuple(result)
 
 
+def setup_notes(mid):
+    if str(mid) == "626194":
+        return ("Cut Stages Restored is a patch. Install the original stages you want, rename their files and "
+                "copy the matching configs as described by the author. Stage Config alone is insufficient.",)
+    return ()
+
+
 def profile(mod):
-    notes = combine(_collect(mod))
+    notes = combine(setup_notes(mod.get("_idRow")), _collect(mod))
     return tuple(sorted(notes, key=lambda x: not re.search(r"freeze|crash|soft.?lock|corrupt|seizure|unsafe", x, re.I)))
 
 
@@ -187,6 +194,8 @@ def preview(notes):
 
 def download(file, common=()):
     status = []
+    if re.search(r"(?:^|[._ -])source(?:[._ -]*code)?\.(?:zip|rar|7z)$", str(file.get("_sFile")), re.I):
+        status.append("This looks like source code. Choose the playable archive with game files or a compiled plugin.")
     if file.get("_ssuRank") == "Unavailable" or file.get("_sAvResult") not in ("clean", "", None):
         status.append("GameBanana has not cleared this file for download.")
     if file.get("_ssuRank") == "Older":

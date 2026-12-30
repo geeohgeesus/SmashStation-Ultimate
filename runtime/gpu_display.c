@@ -44,6 +44,10 @@
 
 #include "config_folder.h"
 #include "display.h"
+#ifdef __PROSPERO__
+#include "ps5/prompt_controls.h"
+static int menu_cross;
+#endif
 #include "gpu_menu.h"
 #include "host.h"
 #include "testrun.h"
@@ -357,6 +361,9 @@ static BOOL CALLBACK load_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         else if (!_stricmp(key, "timer")) parse_timer(value, path);
         else if (!_stricmp(key, "volume")) {}   /* (the master volume: ipc_audio.c's audio_master_volume reads it) */
         else if (!_stricmp(key, "language")) {}   /* (the game's language: hle_env.c reads it) */
+#ifdef __PROSPERO__
+        else if (!_stricmp(key, "ps5_cross_select")) menu_cross = !strcmp(value, "1");
+#endif
         else if (!_stricmp(key, "experimental_ultrawide_online")) cfg.uw_online = atoi(value) != 0;
         else fprintf(stderr, "[display] %s: unknown setting '%s'\n", path, key);
     }
@@ -400,6 +407,10 @@ static void load(void) {
     InitOnceExecuteOnce(&once, load_once, NULL, NULL);
 }
 
+#ifdef __PROSPERO__
+/* Input and shared fonts latch the same value for the whole run. */
+int ps5_cross_select(void) { load(); return menu_cross; }
+#endif
 int display_latency(void) { load(); return cfg.latency; }
 int display_low_latency(void) { load(); return cfg.low_latency; }
 /* run-ahead's frames (display.ini; hle_rb_core.c reads it at each fight frame, SSBU_RUNAHEAD over it) */

@@ -62,11 +62,19 @@ fallback:
 static uintptr_t player_frame(uintptr_t pc) {
     size_t lo = 0, hi = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
     if (hi && ranges[0].start <= pc && pc < ranges[hi-1].end) {
+        /* Both phases of the unwinder visit the same call sites. The table is
+         * permanent once published. Cache an index only and check the actual
+         * interval on every hit, including collisions between worker threads. */
+        static uint32_t recent[1024];
+        size_t slot = ((pc >> 4) ^ (pc >> 14)) & 1023;
+        uint32_t i = __atomic_load_n(recent + slot, __ATOMIC_RELAXED);
+        if (i < hi && ranges[i].start <= pc && pc < ranges[i].end) return ranges[i].fde;
         while (lo < hi) {
             size_t mid = lo + (hi-lo)/2;
             if (pc < ranges[mid].start) hi = mid;
             else if (pc >= ranges[mid].end) lo = mid+1;
             else {
+                __atomic_store_n(recent + slot, (uint32_t)mid, __ATOMIC_RELAXED);
                 return ranges[mid].fde;
             }
         }

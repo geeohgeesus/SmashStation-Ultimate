@@ -29,12 +29,53 @@ enum { INVALID_COLOR = -2 };
 
 typedef struct {
     i32 kind, slot, type;
+#ifdef __PROSPERO__
+    u32 next;
+#endif
     u64 param, sub;
     union { i32 i; float f; } v;
 } Entry;
 
 static Entry *entries;
 static u32 entry_n;
+#ifdef __PROSPERO__
+/* A config is immutable while its hooks are installed. A parameter miss must
+ * still run the original getter, but needs no guest object or costume calls.
+ * One-based links preserve the dump's first-match order, including wildcards. */
+static u32 param_heads[2][1024];
+/* A folded slot bit is a rejection filter only. A collision always goes on
+ * to the full kind/slot check. One wildcard opens its entire bucket. */
+static u64 param_slots[2][1024];
+static u32 param_bucket(u64 param, u64 sub) {
+    u64 h = param ^ (sub * 0x9e3779b97f4a7c15ull);
+    return (u32)((h ^ (h >> 32) ^ (h >> 15)) & 1023);
+}
+static void param_index_build(void) {
+    memset(param_heads, 0, sizeof param_heads);
+    memset(param_slots, 0, sizeof param_slots);
+    for (u32 i = entry_n; i; --i) {
+        Entry *e = &entries[i - 1];
+        int fp = e->type == T_FLOAT || e->type == T_ATTR_MUL;
+        u32 bucket = param_bucket(e->param, e->sub);
+        param_slots[fp][bucket] |= e->slot == -1 ? ~0ull : 1ull << ((u32)e->slot & 63);
+        u32 *head = &param_heads[fp][bucket];
+        e->next = *head;
+        *head = i;
+    }
+}
+static int param_candidate(int fp, u64 param, u64 sub) {
+    u32 link = param_heads[fp][param_bucket(param, sub)];
+    for (; link; link = entries[link - 1].next) {
+        const Entry *e = &entries[link - 1];
+        if (e->param == param && e->sub == sub) break;
+    }
+#ifdef SSU_TEST_FIGHT_PROFILE
+    extern void ps5_parameter_read(int candidate);
+    ps5_parameter_read(link != 0);
+#endif
+    return link != 0;
+}
+#endif
 static u64 orig_int, orig_int64, orig_float;
 static int color_work = 0x1000000b;   /* FIGHTER_INSTANCE_WORK_ID_INT_COLOR fallback */
 static int color_ready;
@@ -118,10 +159,11 @@ static u64 boma_of(u64 module) {
     return module ? *P(u64, module + 8) : 0;
 }
 
-static int costume_slot(Cpu *c, u64 boma) {
+static int costume_slot(Cpu *c, u64 boma, int *category) {
     if (!boma) return INVALID_COLOR;
     resolve_color_work(c);
-    if (get_category(c, boma) == CAT_WEAPON) {
+    *category = get_category(c, boma);
+    if (*category == CAT_WEAPON) {
         /* WEAPON_INSTANCE_WORK_ID_INT_ACTIVATE_FOUNDER_ID: resolve once if exported as a name */
         static int founder = -1;
         if (founder < 0) {
@@ -147,38 +189,53 @@ static int costume_slot(Cpu *c, u64 boma) {
     return work_int(c, boma, color_work);
 }
 
-static int lookup_int(i32 kind, i32 slot, u64 param, u64 sub, i32 *out) {
+static const Entry *lookup_entry(i32 kind, i32 slot, u64 param, u64 sub, int type) {
+#ifdef __PROSPERO__
+    int fp = type == T_FLOAT || type == T_ATTR_MUL;
+    for (u32 i = param_heads[fp][param_bucket(param, sub)]; i; i = entries[i - 1].next) {
+        const Entry *e = &entries[i - 1];
+#else
     for (u32 i = 0; i < entry_n; i++) {
-        Entry *e = &entries[i];
-        if (e->type != T_INT || e->kind != kind || e->param != param || e->sub != sub) continue;
+        const Entry *e = &entries[i];
+#endif
+        if (e->type != type || e->kind != kind || e->param != param || e->sub != sub) continue;
         if (e->slot != -1 && e->slot != slot) continue;
-        *out = e->v.i;
-        return 1;
+        return e;
     }
-    return 0;
+    return NULL;
+}
+static int lookup_int(i32 kind, i32 slot, u64 param, u64 sub, i32 *out) {
+    const Entry *e = lookup_entry(kind, slot, param, sub, T_INT);
+    if (e) *out = e->v.i;
+    return e != NULL;
 }
 
 static int lookup_float(i32 kind, i32 slot, u64 param, u64 sub, int type, float *out) {
-    for (u32 i = 0; i < entry_n; i++) {
-        Entry *e = &entries[i];
-        if (e->type != type || e->kind != kind || e->param != param || e->sub != sub) continue;
-        if (e->slot != -1 && e->slot != slot) continue;
-        *out = e->v.f;
-        return 1;
-    }
-    return 0;
+    const Entry *e = lookup_entry(kind, slot, param, sub, type);
+    if (e) *out = e->v.f;
+    return e != NULL;
 }
 
 static int lookup_mul(i32 kind, i32 slot, u64 param, u64 sub, int type, float *out) {
     return lookup_float(kind, slot, param, sub, type, out);
 }
 
-static int prepare(Cpu *c, u64 module, i32 *kind, i32 *slot) {
+static int prepare(Cpu *c, u64 module, i32 *kind, i32 *slot, int fp, u64 param, u64 sub) {
+#ifdef __PROSPERO__
+    if (!param_candidate(fp, param, sub)) return 0;
+#else
+    (void)fp; (void)param; (void)sub;
+#endif
     u64 boma = boma_of(module);
     if (!boma) return 0;
-    *slot = costume_slot(c, boma);
+    int cat = 0;
+    *slot = costume_slot(c, boma, &cat);
     if (*slot == INVALID_COLOR) return 0;
-    int cat = get_category(c, boma);
+#ifdef __PROSPERO__
+    if (!(param_slots[fp][param_bucket(param, sub)] & (1ull << ((u32)*slot & 63)))) return 0;
+#else
+    cat = get_category(c, boma);
+#endif
     *kind = get_kind(c, boma);
     if (cat == CAT_WEAPON) *kind = -*kind;
     return 1;
@@ -190,7 +247,7 @@ static void hook_int(Cpu *c) {
     i32 original = (i32)c->x[0];
     if (!entry_n) return;
     i32 kind, slot;
-    if (!prepare(c, module, &kind, &slot)) { c->x[0] = (u64)(u32)original; return; }
+    if (!prepare(c, module, &kind, &slot, 0, param, sub)) { c->x[0] = (u64)(u32)original; return; }
     float mul;
     if (lookup_mul(kind, slot, param, sub, T_INT_MUL, &mul)) {
         c->x[0] = (u64)(u32)(i32)((float)original * mul);
@@ -210,7 +267,7 @@ static void hook_int64(Cpu *c) {
     i64 original = (i64)c->x[0];
     if (!entry_n) return;
     i32 kind, slot;
-    if (!prepare(c, module, &kind, &slot)) { c->x[0] = (u64)original; return; }
+    if (!prepare(c, module, &kind, &slot, 0, param, sub)) { c->x[0] = (u64)original; return; }
     float mul;
     if (lookup_mul(kind, slot, param, sub, T_INT_MUL, &mul)) {
         c->x[0] = (u64)(i64)((float)original * mul);
@@ -231,7 +288,7 @@ static void hook_float(Cpu *c) {
     memcpy(&original, &c->v[0], 4);
     if (!entry_n) return;
     i32 kind, slot;
-    if (!prepare(c, module, &kind, &slot)) {
+    if (!prepare(c, module, &kind, &slot, 1, param, sub)) {
         memcpy(&c->v[0], &original, 4);
         return;
     }
@@ -321,6 +378,9 @@ static void load_dump(void) {
     free(js);
     entries = list;
     entry_n = n;
+#ifdef __PROSPERO__
+    param_index_build();
+#endif
     if (n) fprintf(stderr, "[paramconfig] %u override(s) from dump/skyline/paramconfig.json\n", n);
 }
 
