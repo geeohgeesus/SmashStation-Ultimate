@@ -298,15 +298,16 @@ Some plugins register file changes or character data on their first launch. Reop
 
 ### Average gameplay FPS
 
-**1.0.7 gameplay test · Base PS5 · Firmware 13.60**
+**Base PS5 · Firmware 13.60 · Eight fighters · 25 mods enabled**
 
-Three eight-fighter matches averaged **58.10 FPS** with **25 mods enabled**, including Better Photo Mode. The average covers 8 minutes 39 seconds of sampled gameplay. The lowest rolling second was 33.7 FPS. A fourth match averaged 58.93 FPS separately.
-
-| Match | Average FPS | Lowest one-second FPS |
+| SSU version | Average FPS | Lowest one-second FPS |
 | --- | ---: | ---: |
-| 1 | 58.72 | 33.7 |
-| 2 | 56.73 | 41.7 |
-| 3 | 58.84 | 50.4 |
+| [1.0.7](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7) | 58.10 | 33.7 |
+| **1.0.8** (in testing) | **59.73** | **50.7** |
+
+**Huge shout out to [@DrFedarov](https://github.com/DrFedarov) for tracking down and fixing a source of stutter in busy fights!** His 1.0.8 fix in [PR #9](https://github.com/geeohgeesus/SmashStation-Ultimate/pull/9) lets SSU reuse memory for game tasks, so the CPU spends less time allocating and freeing it during a match.
+
+Each average covers gameplay across three matches, excluding menus and loading screens. Results can vary with the stage, fighters and mods.
 
 **Earlier endurance tests**
 
@@ -372,6 +373,7 @@ SSU adds the on-console compiler and resume path, PS5 display and audio integrat
 | Contributors | What SSU uses |
 | --- | --- |
 | [@geeohgeesus](https://github.com/geeohgeesus) · [BRPS64](https://github.com/geeohgeesus/BRPS64) | PS5 port and integration. BRPS64 supplies the embedded Python toolchain, compiler support and game-library loader. Its display and audio work informed the PS5 output paths. |
+| [@DrFedarov](https://github.com/DrFedarov) | [PS5 fiber stack reuse](https://github.com/geeohgeesus/SmashStation-Ultimate/pull/9) to reduce CPU spikes during fights in SSU 1.0.8. |
 | [FontTools contributors](https://github.com/fonttools/fonttools) | SSU’s [font generator](tools/ps5/prompt_font.py) uses FontTools to build the original DualSense button symbols. SSU draws the [controller diagram](runtime/ps5/controller_help.h) in the game. |
 | [@exploitizm](https://github.com/exploitizm), [Pit Stop contributors](https://github.com/exploitizm/mkw-pit-stop/tree/e8981af888beb625ccd93f9aa3b579444aff2521/ps5build) and Adrià ([@adriadam10](https://github.com/adriadam10)) | The in-memory Clang and LLD bridge used to compile and link on PS5. [MIT notice](tools/ps5/launcher/PIT-STOP-LICENSE.txt) |
 | [@Cloudiny](https://github.com/Cloudiny) | Packaged the [PS5 build kit](https://github.com/Cloudiny/dkb-ps5-recomp/releases/tag/ps5-kit-v1) used for the toolchain and platform libraries. |
