@@ -4,12 +4,12 @@
 
 <h1 align="center">SmashStation Ultimate (SSU)</h1>
 
-<p align="center"><strong>V1.0.7</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
+<p align="center"><strong>V1.0.8</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
 
 SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Open SSU from Home to build the game from your own backup and 13.0.5 update. The PS5 compiles the game and saves the result. After that, the same tile starts the game.
 
 <p align="center">
-  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7"><strong>SSU 1.0.7 release</strong></a> ·
+  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8"><strong>SSU 1.0.8 release</strong></a> ·
   <a href="#install-and-play">Install and play</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#debug-menu">Debug menu</a> ·
@@ -20,26 +20,21 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
   <a href="#credits-and-license">Credits</a>
 </p>
 
-## What's new in 1.0.7
+## What's new in 1.0.8
 
-**Smoother eight-player battles.** SSU averaged **58.10 FPS** on a base PS5 across three matches with 25 mods enabled, including Better Photo Mode. [See the test results](#average-gameplay-fps).
+**Smoother eight-fighter matches.** SSU averaged **59.73 FPS** across three matches on a base PS5 with 25 mods enabled. The lowest one-second reading rose from **33.7 FPS** in 1.0.7 to **50.7 FPS** in 1.0.8. [Compare the results](#average-gameplay-fps).
 
-- **First setup** recognizes 13.0.5 updates with embedded metadata. Keep the original filename. If setup stops, the screen explains what to check.
-- **DualSense prompts** show PlayStation buttons in the game and SSU menus. [Cross to select](#controls) lets players switch Select and Back without changing fight controls.
-- **Mod browser** adds **R3 → Categories**, including **Plugins**. File requirements, warnings and installation details appear beside the downloads.
-- **Installed → Options** opens **Mod tools**. Check for updates and conflicts, preview a suggested load order or arrange folders manually. Auto-sort keeps every enabled mod and selected variant.
-- **Mod status** explains which changes need a restart and why files were skipped or only partly loaded. SSU reuses unchanged resources when applying a new selection.
-- **Custom fighters** get fixes for loading, costume conflicts and missing announcer calls. Stage and camera plugin fixes also improve stability during battles and between matches.
+[@DrFedarov](https://github.com/DrFedarov) found that repeatedly allocating and freeing memory during fights was slowing down the game. [PR #9](https://github.com/geeohgeesus/SmashStation-Ultimate/pull/9) lets SSU reuse that memory.
 
-[All changes since 1.0.6](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7) · [Update an existing installation](#update-an-existing-installation) · [Troubleshoot first setup](#if-setup-cannot-verify-the-update)
+[1.0.8 release notes](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8) · [Update an existing installation](#update-an-existing-installation) · [Troubleshoot first setup](#if-setup-cannot-verify-the-update)
 
 ## What you need
 
 | Requirement | Details |
 | --- | --- |
-| Console | A PS5 that can launch folder-based homebrew. Gameplay for 1.0.7 was tested on a **base PS5 running 13.60**. See [PS5 Pro results for 1.0.5](#average-gameplay-fps). |
+| Console | A PS5 that can launch folder-based homebrew. Gameplay for 1.0.8 was tested on a **base PS5 running 13.60**. See [PS5 Pro results for 1.0.5](#average-gameplay-fps). |
 | Required launcher | Run **ShadowMount** to register the Home tile and mount the app. See [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus). |
-| Player | Open **Assets** on the [SSU 1.0.7 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7) for `PPSA96505.zip` and its checksum, `SHA256SUMS.txt`. |
+| Player | Open **Assets** on the [SSU 1.0.8 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8) for `PPSA96505.zip` and its checksum, `SHA256SUMS.txt`. |
 | Game | Your own extracted **`.xci`** game card backup and **one 13.0.5 update `.nsp`**. A 13.0.4 backup works with the separate 13.0.5 update. Keep the program and original metadata inside the update package. SSU reads either `.cnmt.xml` or embedded `.cnmt.nca` metadata. |
 | Encrypted files | Your own Switch’s **`prod.keys`** if the game, update or DLC is encrypted. Extracting a ZIP or 7z archive can still leave encrypted game files inside. |
 | Optional DLC | Extracted packages (`.nsp` or `.nsz`), ZIP archives or 7z archives. |
@@ -51,15 +46,15 @@ The download contains the PS5 app and build tools. You supply the game, update, 
 
 ### Update an existing installation
 
-1. Close SSU from PS5 Home. Open the [1.0.7 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7), expand **Assets** and download `PPSA96505.zip`. Extract it once.
+1. Close SSU from PS5 Home. Open the [1.0.8 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8), expand **Assets** and download `PPSA96505.zip`. Extract it once.
 2. **Merge** the contents of the extracted `PPSA96505` folder into `/data/homebrew/PPSA96505/`. Overwrite matching app files. Keep your game files, DLC, keys and everything under `/data/opensmash/`, including saves, settings, mods and the compiled game.
-3. Open the same Home tile. **Allow extra time on the first launch.** SSU rebuilds changed game code and links a new player. It reuses compatible files. Keep SSU open while it prepares your mods, especially large packs and plugins.
+3. Launch SSU from the same Home tile. SSU reuses compatible builds from 1.0.7. Keep the app open while it checks your files and prepares any changed mods or plugins.
 
 Your existing DLC can stay beside `eboot.bin`. Use the included `dlc/` folder for new packs and keep just one copy of each file.
 
 ### New installation
 
-1. Start **ShadowMount**. Open the [1.0.7 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7), expand **Assets** and download `PPSA96505.zip`. Extract it once. The ZIP already contains the `PPSA96505` folder.
+1. Start **ShadowMount**. Open the [1.0.8 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8), expand **Assets** and download `PPSA96505.zip`. Extract it once. The ZIP already contains the `PPSA96505` folder.
 2. Open that folder and find **`eboot.bin`**. Put your extracted `.xci`, the extracted 13.0.5 update `.nsp` and any required `prod.keys` **right beside it**. Drop optional DLC into the included **`dlc/`** folder. Keep all the app files from the ZIP.
 3. Copy the whole **`PPSA96505`** folder to **`/data/homebrew/`** on the PS5. If the app is already there, copy only your own files into `/data/homebrew/PPSA96505/`.
 4. Open **SmashStation Ultimate** from Home. SSU checks the update, scans the supplied DLC and starts compiling automatically. Leave the app open through the final link and verification. The game starts automatically when the build passes.
@@ -179,7 +174,7 @@ For an unmodded room, choose **Vanilla** in [Manage mod library](#manage-mod-lib
 
 **Check the file you choose.** A single GameBanana page can offer both a costume and a version with custom moves. The browser lists files for other platforms too.
 
-| Mod type | Support in 1.0.7 |
+| Mod type | Support in 1.0.8 |
 | --- | --- |
 | Skins, costumes and portraits | Compatible replacements use the fighter and color listed by the author. A mod marked **Costume only** changes the appearance and leaves the original moveset in place. |
 | Effects, UI, sound and music | SSU can replace existing resources. Some costume-specific effects require [One Slot Effects](#plugin-support). |
@@ -302,8 +297,8 @@ Some plugins register file changes or character data on their first launch. Reop
 
 | SSU version | Average FPS | Lowest one-second FPS |
 | --- | ---: | ---: |
-| [1.0.7](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7) | 58.10 | 33.7 |
-| **1.0.8** (in testing) | **59.73** | **50.7** |
+| 1.0.7 | 58.10 | 33.7 |
+| **1.0.8** | **59.73** | **50.7** |
 
 **Huge shout out to [@DrFedarov](https://github.com/DrFedarov) for tracking down and fixing a source of stutter in busy fights!** His 1.0.8 fix in [PR #9](https://github.com/geeohgeesus/SmashStation-Ultimate/pull/9) lets SSU reuse memory for game tasks, so the CPU spends less time allocating and freeing it during a match.
 
