@@ -17,11 +17,13 @@
 
 Your PS5 compiles the game on first launch. After that, play from the same Home tile. **No game files are included.**
 
+We tested SSU on a **base PS5 running firmware 13.60** and a **PS5 Pro running firmware 14.42**. [See the benchmarks](#benchmarks).
+
 ## Gameplay on PS5 Pro
 
 **PS5 Pro · Firmware 14.42 · 1080p at 59.94 fps**
 
-We captured these 28 seconds of an eight-fighter CPU match during a **14-hour stress test**. The counter in the upper left shows the game’s frame rate over the last second.
+This 28-second clip shows eight CPU fighters in one arena during an overnight stress test. We estimate the match ran for **about 14 hours**. The counter in the upper left shows the game’s frame rate over the last second.
 
 https://github.com/user-attachments/assets/e4f7050e-3f3f-469a-a6ef-329341306f55
 
@@ -62,6 +64,14 @@ Each build ran three matches. The low is the slowest one-second reading during c
 | --- | ---: | ---: |
 | [1.0.7](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7) | 58.10 | 33.7 |
 | [1.0.8](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8) | **59.73** | **50.7** |
+
+### PS5 Pro gameplay sample
+
+**PS5 Pro · Firmware 14.42 · 25 mods enabled**
+
+A diagnostic build based on SSU 1.0.8 (`1.0.9-test.1` in the logs) averaged **59.96 FPS** over **2 h 19 m 42 s** of recorded gameplay. The lowest one-second reading, **41.9 FPS**, came in the first minute of the sample.
+
+SSU displayed 502,576 frames in that time. We measured the frame rate at roughly five-second intervals. **1,655 of 1,672 intervals (99.0%) averaged at least 59 FPS.** The saved logs cover only part of the [overnight test](#gameplay-on-ps5-pro).
 
 ### Endurance tests
 
