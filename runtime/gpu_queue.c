@@ -22,6 +22,7 @@
 #include "input_seq.h"
 #ifdef __PROSPERO__
 #include "ps5/frame_profile.h"
+#include "ps5/romfs.h"
 #endif
 
 #define JOBS 4096        /* submissions queued at most (the submitter waits beyond) */
@@ -147,15 +148,38 @@ int gpu_rb_written_at(u64 i, u64 *lo, u64 *hi) {
 }
 
 static DWORD WINAPI gpu_thread(LPVOID unused) {
+#ifdef SSU_MATCH_WATCH
+    fz_register(FZ_COMMAND,GetCurrentThreadId());
+#endif
+
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"gpu");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     rbw_mine = 1;
+#ifdef __PROSPERO__
+    if (ps5_loading_screen) ps5_prepare_renderer();
+#endif
+
+#ifdef SSU_MATCH_WATCH
+    fz_phase(FZ_IDLE);
+#endif
     for (;;) {
         AcquireSRWLockExclusive(&lock);
+
+#ifdef SSU_MATCH_WATCH
+        fz_phase(FZ_GET_JOB); fz_wait(FZ_JOB_SLEEP,0);
+#endif
         while (done == queued) SleepConditionVariableSRW(&work, &lock, INFINITE, 0);
+
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RUN,0); fz_phase(FZ_JOB);
+#endif
         Job *j = &jobs[done % JOBS];
         u64 number = done;
+
+#ifdef SSU_MATCH_WATCH
+        FZ_W(ssu_fz.entered,number+1);
+#endif
         ReleaseSRWLockExclusive(&lock);
         {   void interp_probe_job_done(u64 jobs_done);   /* (SSBU_INTERP_PROBE: the pictures whose submissions have all run) */
             interp_probe_job_done(number);
@@ -168,7 +192,15 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         gpu_job_hidden = j->hide;
         gpu_lat_job_tick = j->tick;   /* (SSBU_LAT_TRACE: the logic frame it was submitted in, gpu.c) */
         if (j->hide) gpu_hidden_since_present = 1;
+
+#ifdef SSU_MATCH_WATCH
+        fz_phase(FZ_SUBMIT);
+#endif
         gpu_submit(j->channel, j->entries, j->count);   /* (the job stays put until `done` passes it) */
+
+#ifdef SSU_MATCH_WATCH
+        FZ_W(ssu_fz.returned,number+1); fz_phase(FZ_RETIRE);
+#endif
         gpu_job_hidden = 0;
         rbw_publish();   /* (before `done` passes it: a save that waited for this submission finds its writes) */
         u64 elapsed = rt_now_ns() - q0;
@@ -193,7 +225,15 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         LARGE_INTEGER done_at; QueryPerformanceCounter(&done_at);
         done_qpc[done % JOBS] = (i64)done_at.QuadPart;
         done++;
+
+#ifdef SSU_MATCH_WATCH
+        FZ_W(ssu_fz.finished,done); fz_phase(FZ_NOTIFY);
+#endif
         WakeAllConditionVariable(&progress);
+
+#ifdef SSU_MATCH_WATCH
+        fz_phase(FZ_IDLE);
+#endif
         ReleaseSRWLockExclusive(&lock);
     }
 }
@@ -218,8 +258,20 @@ int gpu_threaded(void) {
 }
 
 void gpu_queue_submit(u32 channel, const u64 *entries, u32 count, u32 syncpoint, u32 fence) {
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_QUEUE_LOCK,0);
+#endif
+
     AcquireSRWLockExclusive(&lock);
+
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_SPACE,queued);
+#endif
     while (queued - done >= JOBS) SleepConditionVariableSRW(&progress, &lock, INFINITE, 0);
+
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_RUN,0);
+#endif
     Job *j = &jobs[queued % JOBS];
     j->channel = channel;
     j->count = count;
@@ -232,7 +284,19 @@ void gpu_queue_submit(u32 channel, const u64 *entries, u32 count, u32 syncpoint,
     if (!j->entries) { j->entries = j->inline_entries; j->count = count = 0; }
     memcpy(j->entries, entries, sizeof *entries * count);   /* (the driver reuses its array) */
     queued++;
+
+#ifdef SSU_MATCH_WATCH
+    FZ_W(ssu_fz.queued,queued);
+#endif
+
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_WAKE,queued);
+#endif
     WakeConditionVariable(&work);
+
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_RUN,0);
+#endif
     ReleaseSRWLockExclusive(&lock);
 }
 
@@ -246,7 +310,15 @@ u64 gpu_queue_mark(void) {
 void gpu_queue_wait(u64 mark) {
     if (enabled != 1) return;
     AcquireSRWLockExclusive(&lock);
+
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_QUEUE,mark);
+#endif
     while ((i64)(mark - done) > 0) SleepConditionVariableSRW(&progress, &lock, INFINITE, 0);
+
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_RUN,0);
+#endif
     ReleaseSRWLockExclusive(&lock);
 }
 

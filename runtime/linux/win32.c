@@ -888,16 +888,31 @@ static pthread_mutex_t fiber_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { void *stack; size_t bytes; } fiber_pool[FIBER_POOL];
 static int fiber_pooled;
 static void *pooled_fiber_stack(size_t bytes) {
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_STACK_POOL,0);
+#endif
+
     void *p = NULL;
     pthread_mutex_lock(&fiber_pool_lock);
     for (int i = 0; i < fiber_pooled; i++)
         if (fiber_pool[i].bytes == bytes) { p = fiber_pool[i].stack; fiber_pool[i] = fiber_pool[--fiber_pooled]; break; }
+#ifdef SSU_MATCH_WATCH
+    if (p) FZ_BUMP(ssu_fz.hits); else FZ_BUMP(ssu_fz.misses);
+    FZ_W(ssu_fz.pooled,fiber_pooled);
+#endif
     pthread_mutex_unlock(&fiber_pool_lock);
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_RUN,0);
+#endif
     return p;
 }
 #endif
 
 static void free_fiber_stack(void *stack, size_t bytes) {
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_STACK_POOL,0);
+#endif
+
 #ifdef __PROSPERO__
     pthread_mutex_lock(&fiber_pool_lock);
     if (fiber_pooled < FIBER_POOL) {
@@ -905,7 +920,14 @@ static void free_fiber_stack(void *stack, size_t bytes) {
         fiber_pool[fiber_pooled++].bytes = bytes;
         stack = NULL;
     }
+#ifdef SSU_MATCH_WATCH
+    if (stack) FZ_BUMP(ssu_fz.discharges);
+    FZ_W(ssu_fz.pooled,fiber_pooled);
+#endif
     pthread_mutex_unlock(&fiber_pool_lock);
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_RUN,0);
+#endif
     if (stack) ps5_vrange_release(stack, bytes);
 #else
     munmap(stack, bytes);

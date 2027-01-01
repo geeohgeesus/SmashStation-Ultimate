@@ -19,6 +19,9 @@ typedef int (*Ps5PrepareNro)(void *image, const char *name, const char *build_id
 extern Ps5PrepareNro ps5_prepare_nro;
 /* Persist infrequent startup milestones even before the first status flush. */
 extern void (*ps5_startup_note)(const char *message);
+/* While the guest starts, the launcher pumps its last screen on the waiting
+ * thread. The renderer synchronously releases it before probing VideoOut. */
+extern int (*ps5_loading_screen)(int release);
 int ps5_begin_reports(const char *folder, uint64_t run);
 static inline void ps5_note(const char *message) {
     if (ps5_startup_note) ps5_startup_note(message);

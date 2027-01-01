@@ -17,6 +17,16 @@ int main(int argc, char **argv) {
     const char *setting = argv[3];
     char saved[256];
     assert(settings_line_read(server, saved, sizeof saved));
+    if (!strcmp(argv[2], "protocol")) {
+        /* The menu shows the saved value. Launch-only overrides must not replace it. */
+        assert(strlen(setting) == 2 && !strcmp(saved, "auto"));
+        assert(net_protocol_setting() == setting[0] - '0');
+        configure();
+        assert(configured && !hosting && !lan_mode && official_relay());
+        assert(net_protocol_wanted() == setting[1] - '0');
+        assert(proto == net_protocol_wanted());
+        return 0;
+    }
     if (!strcmp(argv[2], "save")) {
         if (!strcmp(setting, "auto Squad")) assert(!strcmp(saved, "auto"));
         assert(net_region_save(1));

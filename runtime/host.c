@@ -17,6 +17,7 @@
 #include "host.h"
 #ifdef __PROSPERO__
 #include "ps5/romfs.h"
+#include "gpu.h"
 #include "ps5/frame_profile.h"
 #include "ps5/load_tasks.h"
 #include "ps5/match_camera.h"
@@ -26,12 +27,17 @@
 static _Thread_local struct SsuDispatchTrace ps5_dispatch;
 #endif
 #include "ps5/session_log.h"
+#ifdef SSU_MATCH_WATCH
+#include "ps5/freeze_report.h"
+#endif
+
 static const char *ps5_log_dir;
 static SsuFaultLog ps5_fault_log = {.fd = -1};
 static SsuFaultWorkers ps5_fault_workers;
 static uint64_t ps5_exiting_thread;
 Ps5PrepareNro ps5_prepare_nro;
 void (*ps5_startup_note)(const char *message);
+int (*ps5_loading_screen)(int release);
 int (*ps5_mod_files)(int finished);
 #endif
 char rt_romfs_warning[320];   /* (hle_fs.c fills it: unconfirmed game data, for crash reports) */   /* (every platform) */
@@ -2038,6 +2044,9 @@ static void wrap_main(Cpu *c) {
     fflush(stdout);
 #ifdef __PROSPERO__
     ps5_note("Game main entered");
+    /* Load the renderer's cache on the ordinary GPU worker while the game's
+     * main thread initializes. A disabled worker still uses lazy startup. */
+    if (ps5_loading_screen) (void)gpu_threaded();
 #endif
     rt_call(c, real_main);
     printf("[boot] nnMain returned\n");
@@ -2666,6 +2675,28 @@ static DWORD WINAPI guest_main(LPVOID unused) {
     return 0;
 }
 
+
+#ifdef SSU_MATCH_WATCH
+/* Only the status thread handles disk I/O. No stack walk, waits or guest reads. */
+static void ps5_check_fight_progress(void) {
+    static FzClock c;
+    extern int game_fight_on(void);
+    extern DWORD gfx_lock_owner(void), nv_lock_owner(void), kernel_lock_owner(void);
+    extern DWORD present_queue_holder(u64 *);
+    uint64_t now = rt_now_ns()/1000000, frames=present_frames(), since=c.changed;
+    unsigned round=FZ_R(ps5_match_mark.round), frame=FZ_R(ps5_match_mark.frames);
+    int shot=fz_poll(&c,now,frames,round,game_fight_on());
+    if (!shot) return;
+    u64 vi_since=0;
+    FzOwners o={gfx_lock_owner(),kernel_lock_owner(),nv_lock_owner(),present_queue_holder(&vi_since)};
+    int ok=fz_record(ps5_log_dir,ps5_fault_log.run,shot,now,now-since,frames,round,frame,o);
+    char msg[144];
+    snprintf(msg,sizeof msg,"Match watch sample=%d round=%u frame=%u elapsed_ms=%llu saved=%d",
+        shot,round,frame,(unsigned long long)(now-since),ok);
+    ps5_note(msg);
+}
+
+#endif
 static void print_status(void) {
 #ifdef __PROSPERO__
     /* Walking the guest stacks holds the scheduler lock. A periodic report
@@ -3092,7 +3123,7 @@ int main(int argc, char **argv) {
 #endif
     /* Guest call depth becomes host call depth, so the guest runs on a thread with a large stack. */
 #ifdef __PROSPERO__
-    /* VideoOut belongs to the Vulkan renderer. Only the guest needs a separate call stack. */
+    /* The launcher keeps VideoOut until Vulkan needs a display. */
     HANDLE t = CreateThread(NULL, 32u << 20, guest_main, NULL, 0, NULL);
     if (!t) { fprintf(stderr, "[boot] Could not start the game thread (%lu)\n", (unsigned long)GetLastError()); return 1; }
 #else
@@ -3111,9 +3142,23 @@ int main(int argc, char **argv) {
 #elif defined(__PROSPERO__)
     DWORD wait;
     uint64_t next_report = rt_now_ns() + (uint64_t)status_every * 1000000000;
+    uint64_t next_poll = rt_now_ns() + 1000000000;
+    int loading = ps5_loading_screen != NULL;
     do {
-        wait = WaitForSingleObject(t, status_every > 0 ? 1000 : INFINITE);
+        /* Use this existing wait loop for the animation. After handoff there
+         * are no extra wakeups, no extra thread and no activity per frame. */
+        wait = WaitForSingleObject(t, loading ? 45 : (status_every > 0 ? 1000 : INFINITE));
         if (wait == WAIT_TIMEOUT) {
+            if (loading) {
+                loading = ps5_loading_screen(0);
+                uint64_t now = rt_now_ns();
+                if (now < next_poll) continue;
+                next_poll = now + 1000000000;
+            }
+
+#ifdef SSU_MATCH_WATCH
+            ps5_check_fight_progress();
+#endif
             /* Drain early failures on the waiting thread. No I/O in the frame loop. */
             fflush(stderr);
             fflush(stdout);

@@ -420,6 +420,12 @@ static void startup_note(const char *message) {
         ssu_load_sample(message, rt_now_ns(), opensmash_log);
     /* Only reviewed player milestones come here. Free-form guest output
      * and the launcher's status display are deliberately separate. */
+    if (!strncmp(message, "Match watch sample=", sizeof("Match watch sample=")-1)) {
+        struct ssu_wait w=ssu_read_wait();
+        opensmash_log("Match IO active=%u reading=%u age_ms=%llu overflow=%u", (unsigned)w.count,
+                      (unsigned)w.reading, (unsigned long long)(w.start?ssu_age_ms(rt_now_ns(),w.start):0),
+                      (unsigned)w.overflow);
+    }
     FILE *log = strstr(message, "frames presented") ? player_metrics : player_events;
     fprintf(log, "[status] %s\n", message);
     fflush(player_metrics);
@@ -454,9 +460,7 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
 #endif
             Py_BEGIN_ALLOW_THREADS
 #ifdef OPENSMASH_GAME_PLAYER
-            /* Release the setup application's VideoOut buffers before Vulkan
-             * creates the game's swapchain on the same display. */
-            close_screen();
+            ps5_loading_screen = player_loading_screen;
             ps5_prepare_nro = prepare_game_nro;
             ps5_startup_note = startup_note;
             ps5_mod_files = prepare_mod_files;
@@ -469,6 +473,7 @@ static const char *run_mounted_player(PyObject *setup, const char **program) {
             char *args[] = {"OpenSmash", player_dir, "--status", "5",
                             online_play ? "--online" : NULL, NULL};
             int rc = opensmash_player_main(online_play ? 5 : 4, args);
+            ps5_loading_screen = NULL;
             ps5_startup_note = NULL;
             opensmash_log("OpenSmash player returned %d", rc);
             open_screen();

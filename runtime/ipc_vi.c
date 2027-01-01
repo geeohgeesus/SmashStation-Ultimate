@@ -724,6 +724,10 @@ static void ll_wait_until(LONG64 at) {
 }
 
 static DWORD WINAPI vsync_thread(LPVOID unused) {
+#ifdef SSU_MATCH_WATCH
+    fz_register(FZ_DISPLAY,GetCurrentThreadId());
+#endif
+
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"vsync");
     timeBeginPeriod(1);
@@ -736,6 +740,10 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
         LONG64 refresh_at = 0;   /* (low_latency: the release is timed from the refresh, not from after SSBU_VI_READY's wait and the take) */
         if (!fast) {
             display_wait_tick();   /* the next refresh (display.ini's pacing and frame_rate) */
+
+#ifdef SSU_MATCH_WATCH
+            fz_phase(FZ_PICK); FZ_BUMP(ssu_fz.flips);
+#endif
             refresh_at = qpc_now();
             gft_refreshed(refresh_at);
             if (lat_tf) lat_tick_ms = lat_ms();
@@ -748,6 +756,12 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
         int hold = d > 0 && ll_hold_on();
         queue_lock();
         int oldest = not_drawn ? -1 : take_oldest_held(hold);
+
+#ifdef SSU_MATCH_WATCH
+        if (not_drawn) FZ_BUMP(ssu_fz.pending);
+        else if (oldest < 0) FZ_BUMP(ssu_fz.empty);
+        else fz_phase(FZ_SHOW);
+#endif
         u64 draw_mark = !fast && oldest >= 0 ? ready_mark[oldest] : 0;
         /* (rollback, fast and nothing queued: wait for the game's next frame - up to 2 ms, then a refresh
          * all the same - rather than signal refreshes in a spin: thousands of them, each through the
@@ -991,6 +1005,10 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
         break;
     }
     case DEQUEUE_BUFFER: {   /* never blocks: "would block" sends the client back to the event */
+
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_GET_BUFFER,0);
+#endif
         int slot = -1;
         u64 freemask = 0;
         if (vi_reacq >= 0 && rb_fast <= 0) {   /* (the first real frame after a catch-up: see vi_rb_load) */
@@ -1032,6 +1050,12 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
             slot = vi_turn_pick(freemask, slot);
         }
         if (slot >= 0) slot = rb_dequeue_pick(freemask, slot);   /* (a catch-up's frame: its first pass's slot) */
+
+#ifdef SSU_MATCH_WATCH
+        if (slot < 0) FZ_BUMP(ssu_fz.blocked);
+        else FZ_BUMP(ssu_fz.taken);
+        fz_wait(FZ_RUN,0);
+#endif
         if (slot >= 0) { vi_prev_dq = vi_last_dq; vi_last_dq = slot; }
         {   /* (the rollback bench: the game waits for a buffer from the first "would block" to the next buffer handed out) */
             extern void (*kernel_pace_hook)(int phase);
@@ -1067,6 +1091,10 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
             }
 #endif
             queue.slots[slot].state = QUEUED;
+
+#ifdef SSU_MATCH_WATCH
+            FZ_BUMP(ssu_fz.issued);
+#endif
             queue.slots[slot].queued_at = rt_now_ns();
             ll_queued();
             if (lat_tf && rb_fast <= 0) { int game_fight_on(void); extern volatile int lat_draw_entry;   /* (hle_latency.c) */

@@ -6,6 +6,10 @@
 
 The GameBanana installer uses the RAR and RAR5 readers from [libarchive 3.8.11](https://github.com/libarchive/libarchive/releases/tag/v3.8.11). The PS5 package includes the upstream distribution license and the individual reader and dependency notices in `licenses/libarchive.txt`. The [build helper](tools/ps5/launcher/rar_build.py) identifies the source archive and the compiled files.
 
+## Online compatibility
+
+This PS5 build incorporates networking and floating-point changes from [OpenSmash-Ultimate v0.6.4](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/releases/tag/v0.6.4) at commit 7ddc7d110e2f418abd320f94665fa43af32fc99d. The upstream authors credit AlephZeroChill’s osu-dragoon for the write-tracking helpers in runtime/rt_marks.h. SSU uses the pass-through implementation for delay-based play.
+
 ## OpenSmash-Ultimate's own source
 
 OpenSmash-Ultimate is licensed under the GNU General Public License, version 3 or (at your option) any later version: **GPL-3.0-or-later**. [`LICENSE`](LICENSE) holds the license text. This covers both projects it brings together:

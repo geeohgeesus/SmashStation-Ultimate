@@ -140,6 +140,50 @@ class ModMatching(unittest.TestCase):
                         server.terminate()
                         server.communicate(timeout=3)
 
+    def test_guest_rounding_restored(self):
+        subprocess.run([self.exe, "fp"], check=True, timeout=5)
+
+    def test_join_versions_and_lobby_notices(self):
+        # Use a local test responder, no account, external lobby, or player data.
+        root, args, _ = self.fixture([], patches=0, result="room")
+        for override in (None, "2", "3", "3oops"):
+            protocol = 3 if override == "3" else 2
+            for reason, words, expected in [
+                    (8, b"Install the current release", b"Update SSU"),
+                    (6, b"update OpenSmash to 0.6.4", b"Update SSU"),
+                    (7, b"Invalid login", b"Sign in again"),
+                    (6, b"Mods differ", b"OTHER")]:
+                with self.subTest(override=override, reason=reason, words=words), \
+                        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    sock.settimeout(4)
+                    env = {"LC_ALL": "C", "SSBU_NET_BIND": "127.0.0.1",
+                           "SSBU_NET_RELAY": "127.0.0.1:" + str(sock.getsockname()[1]),
+                           "SSU_TEST_NOTICE": "1",
+                           "SSBU_NET_UPNP": "0", "SSBU_NET_LAN": "0", "SSBU_NET_DIRECT": "0"}
+                    if override is not None:
+                        env["SSBU_NET_PROTOCOL"] = override
+                    with subprocess.Popen([self.exe, *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                        try:
+                            join, sender = sock.recvfrom(4096)
+                            self.assertEqual(join[:4], b"SN" + bytes([protocol, 1]))
+                            start = 116 if protocol == 3 else 118
+                            if protocol == 2:
+                                self.assertEqual(join[116:118], b"WS")
+                            self.assertEqual(int.from_bytes(join[start:start+4], "big"), 5)
+                            self.assertEqual(join[-4:], b"CV\x00\x03")
+                            sock.sendto(join[:3] + b"\x03" + join[4:12] + bytes([reason])
+                                        + words.ljust(64, bytes(1)), sender)
+                            out, err = client.communicate(timeout=4)
+                            self.assertEqual(client.returncode, 2, (out, err))
+                            self.assertIn(expected, out)
+                            self.assertNotIn(words, out)
+                        finally:
+                            if client.poll() is None:
+                                client.terminate()
+                                client.communicate(timeout=3)
+
     def test_crossplay_loopback_in_both_directions(self):
         for desktop_hosts in (True, False):
             for vanilla in (True, False):
@@ -151,6 +195,42 @@ class ModMatching(unittest.TestCase):
             for mismatch in ("resource", "plugin", "patches"):
                 with self.subTest(desktop_hosts=desktop_hosts, mismatch=mismatch):
                     self.room(desktop_hosts, mismatch)
+
+    def check_protocol(self, saved, menu, launch, **extra):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            user = root / "player"
+            plugin = user / "skyline/dump/modules"
+            plugin.mkdir(parents=True)
+            config = user / "config/online_protocol.txt"
+            # A stale desktop/legacy preference must not override SSU's shared config.
+            (user / "online_protocol.txt").write_text("3")
+            if saved is not None:
+                config.parent.mkdir()
+                config.write_bytes(saved)
+            for player in (user, plugin):
+                env = {"LC_ALL": "C", "SSU_CONFIG_ROOT": str(user), "SSU_PLAYER_DIR": str(player),
+                       "SSBU_REGION_TEST_PINGS": "eu=200,na-east=100,sa=50", **extra}
+                subprocess.run([self.settings, player, "protocol", f"{menu}{launch}"],
+                               cwd=root, check=True, timeout=10, env=env)
+                self.assertEqual(config.read_bytes() if config.exists() else None, saved)
+                self.assertFalse((plugin / "config").exists())
+
+    def test_netplay_defaults_to_two(self):
+        for saved in (None, b"", b"# preference only\n", b"invalid", b"3oops", b"0", b"4"):
+            with self.subTest(saved=saved):
+                self.check_protocol(saved, 2, 2)
+
+    def test_netplay_upgrade_keeps_explicit_selection(self):
+        for saved, expected in [(b"2", 2), (b"3", 3), (b"# comment\r\n  3  \r\n", 3)]:
+            with self.subTest(saved=saved):
+                self.check_protocol(saved, expected, expected)
+
+    def test_netplay_overrides_do_not_rewrite_preferences(self):
+        self.check_protocol(b"3", 3, 2, SSBU_NET_PROTOCOL="2")
+        self.check_protocol(b"2", 2, 3, SSBU_NET_PROTOCOL="3")
+        self.check_protocol(b"3", 3, 3, SSBU_NET_PROTOCOL="oops")
+        self.check_protocol(b"3", 3, 2, SSU_HDR_MODE="1")
 
     def test_lobby_settings_survive_player_switch_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -5,6 +5,7 @@
 #include "module.h"
 
 #include "guest_address.h"
+#include "rt_marks.h"
 
 /* ---- native implementations of guest functions -------------------------------------
  * `HLE(name) { ... }` in any runtime source replaces the guest function exported under
@@ -26,6 +27,8 @@
 int rt_checked_guest_buffer(void *local, const void *guest, size_t size, int compare, uint64_t *fault);
 int rt_checked_texture_samples(uint64_t *hash, const void *const *words, size_t size, uint64_t *fault);
 #endif
+#define G2V(addr) RT_HOST(addr)
+#define G2W(addr, bytes) rt_writing((addr), (bytes))
 #define G2H(addr) RT_HOST(addr)                              /* guest address -> host pointer (void *) */
 #ifndef H2G
 #define H2G(ptr) ((u64)(uintptr_t)(ptr) - RT_MEMBASE)        /* host pointer -> guest address */

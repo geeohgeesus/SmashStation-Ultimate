@@ -82,6 +82,21 @@ static void track_at(int y, unsigned done, unsigned total, int steps) {
     }
 }
 
+/* Indeterminate progress during the game handoff. Never imply a completed
+ * load just because all of the launcher's checks finished. */
+enum { LoadingY = 523, LoadingH = 12 };
+static void loading_track(unsigned tick) {
+    const unsigned phase = tick % 64;
+    const int length = 114;
+    int pos = (int)(phase > 32 ? 64 - phase : phase) * (Track-length) / 32;
+    for (int j = 0; j < LoadingH; ++j) {
+        int x = Left + (LoadingH-1-j)/2;
+        rectangle(x, LoadingY+j, Track, 1, 0xff27334b);
+        rectangle(x+pos, LoadingY+j, length, 1, j < 3 ? 0xffffdf82 : 0xffffac30);
+        rectangle(x+pos+(phase < 32 ? length-6 : 0), LoadingY+j, 6, 1, 0xfffff1c5);
+    }
+}
+
 static void paint_boot(enum boot_stage stage, const char *detail) {
     memcpy(canvas, backdrop, sizeof(canvas));
     int building = stage == BOOT_BUILD;
@@ -105,8 +120,10 @@ static void paint_boot(enum boot_stage stage, const char *detail) {
             text_at(x, 451, percent, 0xffc557);
         }
     }
-    if (!building)
-        track_at(523, stage == BOOT_PLAY ? 5 : (unsigned)stage+1, 5, 5);
+    if (stage == BOOT_PLAY)
+        loading_track(0);
+    else if (!building)
+        track_at(523, (unsigned)stage+1, 5, 5);
     else if (total)
         track_at(523, done, total, 1);
     else {

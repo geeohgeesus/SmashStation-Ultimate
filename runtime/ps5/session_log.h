@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define SSU_RELEASE "1.0.8"
+#define SSU_RELEASE "1.0.9"
 
 /* Lifted code and plugins supply the reason. Never forward their strings
  * to a log, even if the beginning looks like a known message. */

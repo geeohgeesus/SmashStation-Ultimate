@@ -18,6 +18,7 @@
 #include <stdlib.h>
 
 #include "host.h"
+#include "fp_mode.h"
 #include "guest_info.h"
 #include "gpu.h"   /* (gpu_memory_unmapping) */
 #include "kernel_watch.h"   /* (the write watch shared with the rollback ring) */
@@ -170,6 +171,9 @@ volatile u64 rb_main_wait_ns, rb_main_waits;
 /* (rollback, hle_rb_core.c's barrier) when the main guest thread went into its current kernel wait, 0: not in one */
 static volatile u64 rb_main_wait_since;
 double kernel_rb_main_wait_ms(void) { u64 t = rb_main_wait_since; return t ? (now_ns() - t) / 1e6 : 0; }
+#ifdef SSU_MATCH_WATCH
+static unsigned fz_wait_group(KThread *me);
+#endif
 static int kwait(KThread *me, u64 deadline) {
 #ifdef OPENSMASH_PS5_STARTUP
     /* The private startup run can end while another guest is asleep. */
@@ -186,7 +190,18 @@ static int kwait(KThread *me, u64 deadline) {
     me->rb_state = 1;
     if ((void *)me == rb_main_kthread) rb_main_wait_since = now_ns();
     u64 w0 = rb_fast > 0 && (void *)me == rb_main_kthread ? now_ns() : 0;
+
+#ifdef SSU_MATCH_WATCH
+    if (ssu_fz_self) {
+        FZ_W(ssu_fz_self->group,fz_wait_group(me));
+        fz_wait(me->wait ? (unsigned)me->wait : FZ_SLEEP,0);
+    }
+#endif
     SleepConditionVariableCS(&me->woken, &klock, ms);
+
+#ifdef SSU_MATCH_WATCH
+    if (ssu_fz_self) { FZ_W(ssu_fz_self->group,0); fz_wait(FZ_RUN,0); }
+#endif
     if (w0) { rb_main_wait_ns += now_ns() - w0; rb_main_waits++; }   /* (the profile of re-run frames: the main thread's waits) */
     me->rb_state = 0;
     if ((void *)me == rb_main_kthread) rb_main_wait_since = 0;
@@ -218,6 +233,13 @@ static void kwake(KThread *t) { t->wakes++; WakeConditionVariable(&t->woken); }
 #define QUEUES 1024   /* (a waiting thread is in one at most) */
 typedef struct WaitQueue { struct WaitQueue *next; KThread *first, *last; u64 key; u32 count; int kind; } WaitQueue;
 static WaitQueue queue_pool[QUEUES], *spare_queues, *queues[QUEUES];
+
+#ifdef SSU_MATCH_WATCH
+static unsigned fz_wait_group(KThread *me) {
+    /* Opaque short-lived wait-queue ordinal. Never copy its key or a game handle. */
+    return me->wait>=WAIT_MUTEX && me->queue ? 1u+(unsigned)(me->queue-queue_pool) : 0;
+}
+#endif
 static u32 queues_made;
 
 static WaitQueue **queue_slot(int kind, u64 key) {
@@ -1275,6 +1297,10 @@ static _Noreturn void exit_thread(KThread *t) {
     sleep_thread_cleanup();
     EnterCriticalSection(&klock);
     t->exited = 1;
+
+#ifdef SSU_MATCH_WATCH
+    fz_leave();
+#endif
     objects[index_of(t->handle)].signaled = 1;
     notify(&objects[index_of(t->handle)]);
     if (recycle) release(index_of(t->handle));   /* (freed now if its handle was closed already) */
@@ -1287,6 +1313,10 @@ static _Noreturn void exit_thread(KThread *t) {
 }
 
 static DWORD WINAPI thread_main(LPVOID param) {
+#ifdef SSU_MATCH_WATCH
+    fz_register(FZ_HELPER,GetCurrentThreadId());
+#endif
+
     KThread *t = param;
     char where[96];
     WCHAR desc[128];   /* for the profiler and debuggers */
@@ -1304,11 +1334,16 @@ static DWORD WINAPI thread_main(LPVOID param) {
     exit_point = &out;
     if (RT_SETJMP(out)) return 0;
 #endif
+    fp_mode_check(1);
     rt_call(t->cpu, t->entry);
     exit_thread(t);
 }
 
 Cpu *kernel_main_thread(u32 *handle) {
+#ifdef SSU_MATCH_WATCH
+    fz_register(FZ_GAME,GetCurrentThreadId());
+#endif
+
     u64 top = STACK_BASE + STACK_SIZE - 0x10000;
     commit(top - MAIN_STACK, MAIN_STACK, "the main stack");
     EnterCriticalSection(&klock);
@@ -1319,6 +1354,7 @@ Cpu *kernel_main_thread(u32 *handle) {
     LeaveCriticalSection(&klock);
     if (host_priorities) follow_priority(t);
     *handle = t->handle;
+    fp_mode_check(1);
     return t->cpu;
 }
 
@@ -1769,21 +1805,39 @@ void kernel_rb_nap(void *kthread, u32 ms) {
 int (*kernel_rb_io_enter)(void *kthread, const char *what);
 void (*kernel_rb_io_leave)(int token);
 void rt_svc(Cpu *c, u32 n) {
+    fp_mode_check(1);
     /* (a thread made, 0x08, or started, 0x09: review of #498 - a start changes what a state holds of the threads too) */
     static int start_on = -1;   /* (SSBU_RB_IO_START=0: a start not waited for, as before) */
     if (start_on < 0 && kernel_rb_io_enter) { const char *e = getenv("SSBU_RB_IO_START"); start_on = !(e && *e == '0'); }
     int io = (n == 0x08 || (n == 0x09 && start_on > 0)) && kernel_rb_io_enter ? kernel_rb_io_enter(c->thread, n == 0x08 ? "a guest thread made" : "a guest thread started") : 0;
 #if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
     unsigned *loading_wait = ssu_setup_wait(n);
+
+#ifdef SSU_MATCH_WATCH
+    if (n!=0x1e && ssu_fz_self) {
+        FzWorker *w=ssu_fz_self;
+        /* Only identify a caller verified to be inside a known executable module. */
+        u64 pc=c->x[30];
+        unsigned code = pc-rt_module_main.base<rt_module_main.text_size ? (unsigned)(pc-rt_module_main.base) :
+          pc-rt_module_sdk.base<rt_module_sdk.text_size ? 0x80000000u | (unsigned)(pc-rt_module_sdk.base) :
+          pc-rt_module_subsdk0.base<rt_module_subsdk0.text_size ? 0x40000000u | (unsigned)(pc-rt_module_subsdk0.base) : 0;
+        FZ_W(w->caller,code); FZ_W(w->call,n); FZ_BUMP(w->calls);
+    }
+#endif
 #endif
     system_call(c, n);
 #if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
     if (loading_wait) __atomic_sub_fetch(loading_wait, 1, __ATOMIC_RELAXED);
+
+#ifdef SSU_MATCH_WATCH
+    if (n!=0x1e && ssu_fz_self) { FZ_W(ssu_fz_self->last,n); FZ_W(ssu_fz_self->call,0); }
+#endif
     if (n != 0x1e && c->thread)
         ssu_worker_record(&((KThread *)c->thread)->history, n, c->x[0]);
 #endif
     if (io && kernel_rb_io_leave) kernel_rb_io_leave(io);
     if (host_priorities) follow_priority(c->thread);   /* (a priority changed during the call, its own or by another thread) */
+    fp_mode_check(1);
 }
 
 /* For diagnosis: where is every guest thread right now? */

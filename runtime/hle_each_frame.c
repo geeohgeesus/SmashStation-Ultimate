@@ -57,6 +57,13 @@ static void run(const FrameHooks *l, Cpu *c, GuestFn *orig, int point) {
     for (int i = 0; i < l->n; i++)
         if (l->hook[i].before) l->hook[i].before(c, args, l->hook[i].ctx);
 #ifdef __PROSPERO__
+
+#ifdef SSU_MATCH_WATCH
+    if (point==FRAME_HOOK_LINE) {
+        fz_phase(FZ_FIGHTER);
+        __atomic_add_fetch(&ssu_fz.fighters,1,__ATOMIC_RELAXED);
+    }
+#endif
     if (point == FRAME_HOOK_LINE)
         ps5_time_fight_work(PS5_FIGHTER_CONTROL, c, orig);
     else

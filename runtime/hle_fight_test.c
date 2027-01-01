@@ -105,6 +105,14 @@ int rb_ra_predicting(void);   /* (hle_rb_core.c: a run-ahead frame, thrown away 
 static void fight_flag_hook(Cpu *c, const u64 args[8], void *unused) {
     (void)c; (void)args; (void)unused;
 #ifdef __PROSPERO__
+
+#ifdef SSU_MATCH_WATCH
+    fz_phase(FZ_FRAME);
+    if (ssu_fz_self) {
+        FZ_W(ssu_fz.game,FZ_R(ssu_fz_self->serial)); FZ_BUMP(ssu_fz.game_frames);
+        FZ_BUMP(ssu_fz_self->frames); FZ_W(ssu_fz_self->callback,0); FZ_W(ssu_fz_self->task,0);
+    }
+#endif
     ps5_frame_profile_sample(PS5_GAME_THREAD, 0);
 #endif
     LONG on = ready_go(), was = InterlockedExchange(&fight_flag, on);

@@ -30,7 +30,17 @@ int rb_on, rb_log;
 int rb_lite_skip(Cpu *c, int group) { (void)c; (void)group; return 0; }
 int rb_vi_catchup(void) { return 0; }
 int rb_dequeue_pick(u64 freemask, int dflt) { (void)freemask; return dflt; }
-void rb_job_kick(Cpu *c, GuestFn *orig) { orig(c); }
+void rb_job_kick(Cpu *c, GuestFn *orig) {
+#ifdef SSU_MATCH_WATCH
+    fz_phase(FZ_KICK);
+    __atomic_add_fetch(&ssu_fz.kick_start,1,__ATOMIC_RELAXED);
+#endif
+    orig(c);
+#ifdef SSU_MATCH_WATCH
+    __atomic_add_fetch(&ssu_fz.kick_end,1,__ATOMIC_RELAXED);
+    fz_phase(FZ_NONE);
+#endif
+}
 #ifdef __PROSPERO__
 #include "ps5/frame_profile.h"
 #ifdef SSU_TEST_FIGHT_PROFILE
@@ -58,7 +68,21 @@ uint32_t ps5_battle_class(struct Cpu *c) {
     return off < rt_module_main.image_size && off <= UINT32_MAX ? (uint32_t)off : 0;
 }
 #endif
-void rb_tree_node(Cpu *c, GuestFn *orig) { ps5_time_fight_work(PS5_BATTLE_TASKS, c, orig); }
+void rb_tree_node(Cpu *c, GuestFn *orig) {
+#ifdef SSU_MATCH_WATCH
+    fz_phase(FZ_TREE);
+    if (ssu_fz_self) {
+        uint64_t off=c->x[30]-rt_module_main.base;
+        FZ_W(ssu_fz_self->task,off<rt_module_main.text_size?(unsigned)off:0);
+    }
+    __atomic_add_fetch(&ssu_fz.tree_start,1,__ATOMIC_RELAXED);
+#endif
+    ps5_time_fight_work(PS5_BATTLE_TASKS, c, orig);
+#ifdef SSU_MATCH_WATCH
+    __atomic_add_fetch(&ssu_fz.tree_end,1,__ATOMIC_RELAXED);
+    fz_phase(FZ_NONE);
+#endif
+}
 #else
 void rb_tree_node(Cpu *c, GuestFn *orig) { orig(c); }
 #endif
@@ -84,6 +108,7 @@ int rb_net_fight_now(void) { return 0; }      /* (ipc_vi.c: low_latency's hold) 
 #include "net_ping.h"
 int rb_net_ping_view(NetPingView *v) { memset(v, 0, sizeof *v); return 0; }   /* (gpu_overlay.c: no online rollback fight here) */
 int rb_sd_hold_now(void) { return 0; }        /* (hle_online_delay.c) */
+int rb_online_arena_decided(void) { return 0; }   /* PS5 uses the game delay path. */
 int rb_online_match_reported(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_online_self_cut(void) { return 0; }    /* (hle_online_delay.c) */
 int rb_mastery_take(MatchMastery *out, int me) { (void)me; memset(out, 0, sizeof *out); return 0; }   /* (hle_online_delay.c: no fight read here) */

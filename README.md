@@ -4,12 +4,12 @@
 
 <h1 align="center">SmashStation Ultimate (SSU)</h1>
 
-<p align="center"><strong>V1.0.8</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
+<p align="center"><strong>V1.0.9</strong> · A PS5 recompiler for the Nintendo Switch version of <em>Super Smash Bros. Ultimate</em>.</p>
 
 SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) to PlayStation 5. Open SSU from Home to build the game from your own backup and 13.0.5 update. The PS5 compiles the game and saves the result. After that, the same tile starts the game.
 
 <p align="center">
-  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8"><strong>SSU 1.0.8 release</strong></a> ·
+  <a href="https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.9"><strong>SSU 1.0.9 release</strong></a> ·
   <a href="#install-and-play">Install and play</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#debug-menu">Debug menu</a> ·
@@ -20,13 +20,15 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
   <a href="#credits-and-license">Credits</a>
 </p>
 
-## What's new in 1.0.8
+## What's new in 1.0.9
 
-**Smoother eight-fighter matches.** SSU averaged **59.73 FPS** across three matches on a base PS5 with 25 mods enabled. The lowest one-second reading rose from **33.7 FPS** in 1.0.7 to **50.7 FPS** in 1.0.8. [Compare the results](#average-gameplay-fps).
+**Online play is back.** SSU fixes the OpenSmash version error that could leave **Online** unresponsive after sign-in. **Local Wireless** opens the OpenSmash sign-in page when needed and lists compatible rooms over the internet.
 
-[@DrFedarov](https://github.com/DrFedarov) found that repeatedly allocating and freeing memory during fights was slowing down the game. [PR #9](https://github.com/geeohgeesus/SmashStation-Ultimate/pull/9) lets SSU reuse that memory.
+**Playing with friends?** Choose the same region and netplay version. Version **2** is the default. Updates preserve your saved choice. If you only see yourself online, check **Settings → Online → Now** on both systems. One player chooses **Local Wireless → Create a Room** and the others select **Rooms List**. [See the online guide](#online).
 
-[1.0.8 release notes](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8) · [Update an existing installation](#update-an-existing-installation) · [Troubleshoot first setup](#if-setup-cannot-verify-the-update)
+**Startup is easier to follow.** An animated loading screen stays visible while SSU hands off to the game. If a match freezes, include `freeze.log` when available with your [bug report](#report-a-bug).
+
+[1.0.9 release notes](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.9) · [Update an existing installation](#update-an-existing-installation) · [Troubleshoot first setup](#if-setup-cannot-verify-the-update)
 
 ## What you need
 
@@ -34,7 +36,7 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
 | --- | --- |
 | Console | A PS5 that can launch folder-based homebrew. Gameplay for 1.0.8 was tested on a **base PS5 running 13.60**. See [PS5 Pro results for 1.0.5](#average-gameplay-fps). |
 | Required launcher | Run **ShadowMount** to register the Home tile and mount the app. See [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus). |
-| Player | Open **Assets** on the [SSU 1.0.8 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8) for `PPSA96505.zip` and its checksum, `SHA256SUMS.txt`. |
+| Player | Open **Assets** on the [SSU 1.0.9 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.9) for `PPSA96505.zip` and its checksum, `SHA256SUMS.txt`. |
 | Game | Your own extracted **`.xci`** game card backup and **one 13.0.5 update `.nsp`**. A 13.0.4 backup works with the separate 13.0.5 update. Keep the program and original metadata inside the update package. SSU reads either `.cnmt.xml` or embedded `.cnmt.nca` metadata. |
 | Encrypted files | Your own Switch’s **`prod.keys`** if the game, update or DLC is encrypted. Extracting a ZIP or 7z archive can still leave encrypted game files inside. |
 | Optional DLC | Extracted packages (`.nsp` or `.nsz`), ZIP archives or 7z archives. |
@@ -46,15 +48,15 @@ The download contains the PS5 app and build tools. You supply the game, update, 
 
 ### Update an existing installation
 
-1. Close SSU from PS5 Home. Open the [1.0.8 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8), expand **Assets** and download `PPSA96505.zip`. Extract it once.
+1. Close SSU from PS5 Home. Open the [1.0.9 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.9), expand **Assets** and download `PPSA96505.zip`. Extract it once.
 2. **Merge** the contents of the extracted `PPSA96505` folder into `/data/homebrew/PPSA96505/`. Overwrite matching app files. Keep your game files, DLC, keys and everything under `/data/opensmash/`, including saves, settings, mods and the compiled game.
-3. Launch SSU from the same Home tile. SSU reuses compatible builds from 1.0.7. Keep the app open while it checks your files and prepares any changed mods or plugins.
+3. Launch SSU from the same Home tile. SSU reuses compatible builds from 1.0.7 and 1.0.8. Keep the app open while it checks your files and prepares any changed mods or plugins.
 
 Your existing DLC can stay beside `eboot.bin`. Use the included `dlc/` folder for new packs and keep just one copy of each file.
 
 ### New installation
 
-1. Start **ShadowMount**. Open the [1.0.8 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8), expand **Assets** and download `PPSA96505.zip`. Extract it once. The ZIP already contains the `PPSA96505` folder.
+1. Start **ShadowMount**. Open the [1.0.9 release page](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.9), expand **Assets** and download `PPSA96505.zip`. Extract it once. The ZIP already contains the `PPSA96505` folder.
 2. Open that folder and find **`eboot.bin`**. Put your extracted `.xci`, the extracted 13.0.5 update `.nsp` and any required `prod.keys` **right beside it**. Drop optional DLC into the included **`dlc/`** folder. Keep all the app files from the ZIP.
 3. Copy the whole **`PPSA96505`** folder to **`/data/homebrew/`** on the PS5. If the app is already there, copy only your own files into `/data/homebrew/PPSA96505/`.
 4. Open **SmashStation Ultimate** from Home. SSU checks the update, scans the supplied DLC and starts compiling automatically. Leave the app open through the final link and verification. The game starts automatically when the build passes.
@@ -148,10 +150,11 @@ Hold **R1** and click the **touchpad**. Use **L1 / R1** to reach **Game**, then 
 
 ## Online
 
-Choose **Online** on the game’s main menu. SSU uses the same OpenSmash account and lobby service as the PC release. An existing valid session goes straight through. If you’re signed out, the game opens the [OpenSmash account page](https://account.opensmashultimate.com/). Let the verification check finish before entering your details. Complete sign-in and return to the game.
+Choose **Online** or **Local Wireless** on the game’s main menu. SSU uses the same OpenSmash account and lobby service as the PC release. An existing valid session goes straight through. If you’re signed out, the game opens the [OpenSmash account page](https://account.opensmashultimate.com/). Let the verification check finish before entering your details. Complete sign-in and return to the game.
 
-- **Battle Arenas** opens the arena list. A private PS5-to-PC 1v1 worked in testing. Each player needs a separate account.
-- **Local Wireless** also shows rooms through OpenSmash. The PS5 test confirmed room discovery.
+- **Battle Arenas** opens the arena list. Each player needs a separate account.
+- **Local Wireless → Rooms List** shows compatible OpenSmash rooms in your lobby over the internet. Choose **Create a Room** to host. To play with friends, set the same region and netplay version. For a private lobby, select **Settings → Online → Play online in → Private lobby** and use the same code, then close and reopen SSU.
+- **Settings → Online → Netplay version** defaults to **2**, the standard OpenSmash setting. Updates keep your saved choice. **Now** shows the active version once you join the lobby. Version 3 has a separate room browser and its own rooms. If you see few players, check that everyone uses the same region and version. Close SSU from PS5 Home and reopen it after changing versions.
 - **Settings → Online** saves your lobby, private code and region for the next launch. The regular and plugin players share those settings. Sign-out takes effect on the next launch.
 
 ### Playing with the same mods
@@ -160,9 +163,9 @@ PS5 and PC use the same OpenSmash rooms and mod matching rules. This includes co
 
 1. Install the **same downloads** and enable the same mods and variants in the same order on both systems. Include reskins. Leave **ARCropolis code patches** on **Auto** unless a mod requires another setting. The active patch state must match.
 2. Close SSU from PS5 Home and reopen it. PC players should also restart after changes. **Settings → Mods → Running now** shows what the current session is using. Changes for the next launch leave the current online session unchanged.
-3. Check **Settings → Lobby → Rooms** for missing or different mods. A costume-only install can differ from a full plugin install. Compare file IDs if the names look identical. OpenSmash uses file paths and sizes for matching, so different releases of the same size can look alike.
+3. With netplay version 3, use **Settings → Lobby → Rooms** to check for missing or different mods. On version 2, compare your active mods with the host. A costume-only install can differ from a full plugin install. Compare file IDs if the names look identical. OpenSmash uses file paths and sizes for matching, so different releases of the same size can look alike.
 
-OpenSmash [excludes desktop libraries from mod matching](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/blob/v0.6.3/runtime/net_relay.c#L1833-L1844). SSU skips `.dll`, `.so` and `.dylib` files in mixed packs and keeps compatible resources and Switch plugins. A PC-only extension that changes gameplay can still cause a desync. Use the same compatible `.nro` on both systems when available.
+OpenSmash [excludes desktop libraries from mod matching](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/blob/v0.6.4/runtime/net_relay.c#L1966-L1998). SSU skips `.dll`, `.so` and `.dylib` files in mixed packs and keeps compatible resources and Switch plugins. A PC-only extension that changes gameplay can still cause a desync. Use the same compatible `.nro` on both systems when available.
 
 If a plugin fails to build, check `SSU Log/launch.log`. SSU keeps the regular player available for local play while you repair the installation. The launcher only advertises a mod selection it can load.
 
@@ -174,7 +177,7 @@ For an unmodded room, choose **Vanilla** in [Manage mod library](#manage-mod-lib
 
 **Check the file you choose.** A single GameBanana page can offer both a costume and a version with custom moves. The browser lists files for other platforms too.
 
-| Mod type | Support in 1.0.8 |
+| Mod type | Support in 1.0.9 |
 | --- | --- |
 | Skins, costumes and portraits | Compatible replacements use the fighter and color listed by the author. A mod marked **Costume only** changes the appearance and leaves the original moveset in place. |
 | Effects, UI, sound and music | SSU can replace existing resources. Some costume-specific effects require [One Slot Effects](#plugin-support). |
@@ -347,6 +350,7 @@ Look for **Filtered diagnostics** at the top of `launch.log`. These logs keep DL
 | --- | --- |
 | Setup, game build, DLC detection, mod install or launch | `launch.log`. For an update prompt, include the **Update check** line and the on-screen message. |
 | Intro crash, in-game crash, freeze, graphics or performance | `player.log` and any relevant lines from `player-stdout.log` |
+| Match freezes while the picture or sound continues | Include `freeze.log` if present, the stage, the fighters and the round number. |
 | Crash in 1.0.6 or later | Match the run number in `launch.log` to `faults.log` and `last-crash.txt` or `last-stopped.txt`, when present. Include the final status lines and the console error message. |
 
 If the app folder is read-only, check `/data/SSU Log/`. Versions through 1.0.4 wrote logs under `/data/opensmash/`. Keep that folder for your saves and compiled game.

@@ -437,7 +437,13 @@ HLE(_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_) { memcpy(P(void, c->x[0]), P(void, c-
 void watchdog_pause(int on);   /* debug_watchdog.c */
 void *gfx_window_handle(void);
 void menu_toast(const char *text);   /* gpu_menu.h */
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+int menu_lobby_refused(void);
+#endif
 static void error_dialog(u32 category, u32 number) {
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+    if ((category == 2124 || category == 2306) && menu_lobby_refused()) return;
+#endif
     /* (2306: the game's online service - most often its login at the start, when the lobby's game server does not
      * answer. Players saw "Error Code: 2306-0103" as a box over the game at every start while offline play went on
      * fine (#195, a player's report 2026-11-11): a message at the bottom of the picture instead, the game not held.) */

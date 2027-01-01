@@ -44,8 +44,10 @@
 #ifdef __PROSPERO__
 #include "ps5/roster.h"
 #include "ps5/services.h"
+#include "ps5/online_settings.h"
 #include "ps5/settings_view.h"
 #include "ps5/prompt_controls.h"
+#include "ps5/online_notice.h"
 #define SELECT_TO "Select to "
 #define SELECT_HINT "Select for "
 static int saved_cross = -1;
@@ -368,13 +370,20 @@ enum { NET_PUBLIC, NET_PRIVATE, NET_CUSTOM, NET_OFFLINE, NET_LAN, NET_HOST, NET_
 /* (the first choice is the official lobby: relay only, one server a region - net_region.c. OpenSmash 0.5.0: Epic Online
  * Services are gone, and an "eos" line in online_server.txt reads as the official lobby, net_relay.c) */
 static const char *const NET_MODES[NET_MODE_COUNT] = {"official lobby (relay only, EU / NA East / SA)", "private lobby (a code)", "your own server", "offline",
+#ifdef __PROSPERO__
+                                                      NULL, "host a room (this PS5)"};
+#else
                                                       "this network (LAN)", "host a room (this PC)"};
+#endif
 
 static void net_load(void)
 {
     char line[256] = "", host[128] = "", code[40] = "";
     settings_line_read(config_path(CONFIG_ONLINE_SERVER), line, sizeof line);
     sscanf(line, "%127s %39s", host, code);
+#ifdef __PROSPERO__
+    ssu_lobby_selection(host, code);
+#endif
     memset(&net, 0, sizeof net);
     snprintf(net.code, sizeof net.code, "%s", code);
     if (!host[0] || !_stricmp(host, "off"))
@@ -399,9 +408,7 @@ static void net_load(void)
     net.direct = !(settings_line_read(config_path(CONFIG_ONLINE_DIRECT), direct, sizeof direct) && !_strnicmp(direct, "off", 3));
     char rollback[16] = "";   /* (net_relay.c's net_rollback_default reads it the same way) */
     net.rollback = !(settings_line_read(config_path(CONFIG_ONLINE_ROLLBACK), rollback, sizeof rollback) && !_strnicmp(rollback, "off", 3));   /* (on by default: net_relay.c) */
-    char protocol[16] = "";   /* (net_relay.c reads it the same way) */
-    int v = settings_line_read(config_path(CONFIG_ONLINE_PROTOCOL), protocol, sizeof protocol) ? atoi(protocol) : 0;
-    net.protocol = v == NET_PROTOCOL || v == NET_PROTOCOL_V3 ? v : NET_PROTOCOL_DEFAULT;
+    net.protocol = net_protocol_setting();
 }
 
 static void net_save_server(void)
@@ -637,13 +644,28 @@ static void lan_row(int looking)
     }
 }
 
+#ifdef __PROSPERO__
+static const char *const PROTOCOL_HELP =
+    "Use 2 for standard OpenSmash play. Version 3 adds a room browser and uses separate rooms. "
+    "Choose the same version as your friends. Close and reopen SSU after changing it.";
+#else
 static const char *const PROTOCOL_HELP = "3: the online lobby's room browser and matchmaking (the Lobby page), being tried out. A "
                                          "lobby or private room of version 2 still works: the game joins it in 2. 2: as before.";
+#endif
 
 static void add_protocol_row(void)
 {
     Row *r = add(R_NET_PROTOCOL, K_CHOICE, W_RESTART, "Netplay version", PROTOCOL_HELP);
+#ifdef __PROSPERO__
+    snprintf(r->value, sizeof r->value, "%s", net.protocol == NET_PROTOCOL_V3 ? "3 (experimental)" : "2 (default)");
+    const char *hdr = getenv("SSU_HDR_MODE");
+    if (hdr && !strcmp(hdr, "1"))
+        snprintf(r->note, sizeof r->note, "HDR uses 2");
+    else if (net.protocol == NET_PROTOCOL_V3)
+        snprintf(r->note, sizeof r->note, "Separate rooms");
+#else
     snprintf(r->value, sizeof r->value, "%s", net.protocol == NET_PROTOCOL_V3 ? "3 (being tried out)" : "2");
+#endif
     if (net_on_lan())
         snprintf(r->note, sizeof r->note, "this network: 2");
     else if (net_configured() && !net_relay_address())
@@ -973,8 +995,13 @@ static void build_lobby(int fresh)
     {
     case LB_OFFLINE:
         snprintf(r->value, sizeof r->value, "offline");
+#ifdef __PROSPERO__
+        r->help = "Choose the official lobby in Settings > Online, then close and reopen SSU. "
+                  "Keep netplay version 2 for standard play.";
+#else
         r->help = "The online lobby's room browser and matchmaking. You're offline: choose a lobby in Online > Play online in, set "
                   "Netplay version to 3 (below), then restart the game.";
+#endif
         break;
     case LB_HOSTING:
         snprintf(r->value, sizeof r->value, "hosting a private room");
@@ -998,11 +1025,18 @@ static void build_lobby(int fresh)
         break;
     }
     case LB_NEEDS_V3:
+#ifdef __PROSPERO__
+        snprintf(r->label, sizeof r->label, "Netplay 2");
+        snprintf(r->value, sizeof r->value, "Use Online > Battle Arenas");
+        r->help = "Find rooms in Battle Arenas or Local Wireless. The optional browser here uses version 3, "
+                  "which has separate rooms. Check Settings > Online > Now for your connection.";
+#else
         snprintf(r->label, sizeof r->label, "Room browser");
         snprintf(r->value, sizeof r->value, "off: set Netplay version to 3 below");
         r->help = "The lobby's room browser and matchmaking are off, because they need Netplay version 3 (being tried out). To turn "
                   "them on, set Netplay version to 3 (the row below, or on the Online page) and restart the game, or start it with "
                   "SSBU_NET_PROTOCOL=3.";
+#endif
         break;
     case LB_CONNECTING:
         snprintf(r->value, sizeof r->value, "%s", net_unreachable() ? "no answer from the lobby" : "connecting...");
@@ -1529,6 +1563,12 @@ static void build(void)
             *nl = 0;
             help_set(r, "What the game is connected to.\n%s", nl + 1);
         } /* (a refusal's what-differs, the room's players) */
+#ifdef __PROSPERO__
+        /* Now is read-only. Show the active version directly, even with a pending change. */
+        int active_protocol = ps5_authenticated() && net_lobby() ? net_protocol_spoken() : 0;
+        if (active_protocol)
+            snprintf(r->label, sizeof r->label, "Now (Netplay %d)", active_protocol);
+#endif
         snprintf(r->value, sizeof r->value, "%.110s", status[0] ? status : net_configured() ? "connecting..."
                                                                                             : "offline");
 #ifdef _WIN32
@@ -1549,12 +1589,26 @@ static void build(void)
         r = add(R_NET_MODE, K_CHOICE, W_RESTART, "Play online in",
                 "Official lobby: everyone's rooms on your region's server (EU / NA East / SA); every match is relayed, so no player's address reaches another. "
                 "Private: only players with the same code. Your own server: host:port. "
+#ifdef __PROSPERO__
+                "Offline: no netplay. Local Wireless uses your selected OpenSmash lobby.");
+#else
                 "Offline: no netplay. This network: a private room hosted on your local network, found by itself.");
+#endif
         snprintf(r->value, sizeof r->value, "%s", ui_text(NET_MODES[net.mode]));
+#ifdef __PROSPERO__
+        if (net.mode == NET_PUBLIC)
+            r->help = active_protocol == NET_PROTOCOL_V3
+                ? "Netplay 3 uses separate rooms. To use the standard lobby, set Netplay version to 2 below and reopen SSU."
+                : "The count covers your lobby. Use the same region and netplay version as your friends. The official lobby relays your matches.";
+#endif
         if (net.mode == NET_HOST)
+#ifdef __PROSPERO__
+            r->help = "This PS5 runs a private room while SSU is open. Friends who connect directly can see your IP address.";
+#else
             r->help = ui_text("Host a room: this PC runs the room while the game is open, and friends can see your IP address. Once the game "
                               "runs as host, netplay_address.txt says what to give friends. The room code also shows at the top (Now) "
                               "when an outside address for friends is found.");
+#endif
         if (net.mode == NET_PRIVATE || net.mode == NET_CUSTOM || net.mode == NET_HOST)
         {
             if (net.mode == NET_HOST)
@@ -1594,7 +1648,11 @@ static void build(void)
         r = add(R_NET_NAME, K_TEXT, W_RESTART, "Your name", "What other players see (up to 32 letters).");
         snprintf(r->value, sizeof r->value, "%s", net.name[0] ? net.name : "(picked at the first online start)");
         r = add(R_NET_DIRECT, K_CHOICE, W_RESTART, "Direct connections",
+#ifdef __PROSPERO__
+                "Private servers only. Direct connections share your IP address with other players. The official lobby always uses the relay.");
+#else
                 "Private rooms and This network (LAN) only. On: players connect to each other directly (less lag), and a room on this network is announced. Off: everything goes through the host's game. The official lobbies never use direct connections.");
+#endif
         snprintf(r->value, sizeof r->value, "%s", on_off(net.direct));
         r = add(R_NET_DELAY, K_CHOICE, W_NOW, "Input delay",
                 "The frames the game's own netcode waits before your inputs count online (Auto: its own choice, from the connection). Fewer frames answer sooner but stutter on a slow connection. Counts from the next match.");
@@ -2212,6 +2270,9 @@ static void change(const Row *row, int dir)
         break;
     case R_NET_MODE:
         net.mode = cycle(net.mode, NET_MODE_COUNT, dir);
+#ifdef __PROSPERO__
+        if (net.mode == NET_LAN) net.mode = cycle(net.mode, NET_MODE_COUNT, dir);
+#endif
         net_save_server();
         break;
     case R_NET_REGION: /* Auto, then each region */
@@ -3515,12 +3576,44 @@ static int news_frame(u64 nb, int *toggle)
 /* Only a recent in-game confirmation may open the system browser. Neither a
  * controller press in Settings nor background connectivity polling counts. */
 static ULONGLONG game_confirm;
+static ULONGLONG join_notice_until;
+int menu_lobby_refused(void)
+{
+    const char *message = ssu_lobby_notice();
+    if (!message) return 0;
+    __atomic_store_n(&join_notice_until, 0, __ATOMIC_RELEASE);
+    toast_for(message, 10000);
+    return 1;
+}
+
+/* The lobby may reply after the game has returned to its main menu.
+ * Keep this check off the normal render path when no request is pending. */
+static void poll_online_notice(ULONGLONG now)
+{
+    ULONGLONG end = __atomic_load_n(&join_notice_until, __ATOMIC_ACQUIRE);
+    if (!end) return;
+    if (!ps5_authenticated() || net_local_ip()) {
+        __atomic_store_n(&join_notice_until, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    if (menu_lobby_refused()) return;
+    if (now >= end || net_unreachable()) {
+        __atomic_store_n(&join_notice_until, 0, __ATOMIC_RELEASE);
+        toast_for("Could not reach the lobby. Check Settings > Online for details.", 7000);
+    }
+}
 int gfx_present_again(void);
 void ps5_online_request(void)
 {
-    if (ps5_authenticated() || menu_blocks_input() || osk_state) return;
+    if (menu_blocks_input() || osk_state) return;
     ULONGLONG at = __atomic_exchange_n(&game_confirm, 0, __ATOMIC_ACQ_REL);
-    if (!at || GetTickCount64() - at > 3000 || !ps5_service_open("online", 0)) return;
+    if (!at || GetTickCount64() - at > 3000) return;
+    if (ps5_authenticated()) {
+        if (!menu_lobby_refused())
+            __atomic_store_n(&join_notice_until, GetTickCount64() + 10000, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!ps5_service_open("online", 0)) return;
     /* Like the software keyboard, this runs on the requesting guest thread.
      * The service itself never calls the GPU and can wait for the browser. */
     while (ps5_service_active()) {
@@ -3528,7 +3621,12 @@ void ps5_online_request(void)
         Sleep(16);
     }
     if (ps5_authenticated()) {
-        for (int i = 0; i < 50 && net_configured() && !net_local_ip(); ++i) Sleep(100);
+        for (int i = 0; i < 50 && net_configured() && !net_local_ip(); ++i) {
+            if (menu_lobby_refused()) return;
+            Sleep(100);
+        }
+        if (!net_local_ip())
+            __atomic_store_n(&join_notice_until, GetTickCount64() + 10000, __ATOMIC_RELEASE);
     }
 }
 #endif
@@ -3537,6 +3635,9 @@ int menu_frame(int *overlay, int f3)
 {
     if (!ui_locale_initialized) ui_locale_load(display_ini_path());
     ULONGLONG now = GetTickCount64();
+#ifdef __PROSPERO__
+    poll_online_notice(now);
+#endif
     overlay_on = overlay;
     for (u32 s = 0; s < PAD_SLOTS; s++)
         pad_info(s, &pads[s]);

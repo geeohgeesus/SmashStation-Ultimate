@@ -114,6 +114,12 @@ static BOOL CALLBACK choose(PINIT_ONCE o, PVOID p, PVOID *c) {
 }
 static void start(void) { InitOnceExecuteOnce(&once, choose, NULL, NULL); }
 
+#ifdef __PROSPERO__
+/* Reuse the same initialization lock as lazy startup. A first GPU command
+ * arriving during this work waits for it and cannot start a second device. */
+void ps5_prepare_renderer(void) { start(); }
+#endif
+
 /* the entry points that draw: the choice, then the chosen back end's */
 static void start_clear(const u32 *regs, u32 arg) { start(); gfx_backend.clear(regs, arg); }
 static void start_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) { start(); gfx_backend.draw(regs, cb, indexed); }

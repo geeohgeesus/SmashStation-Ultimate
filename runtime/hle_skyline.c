@@ -1449,8 +1449,21 @@ static void line_status(Cpu *c) {
         for (u32 i = 0; i < plan.count; ++i) {
             c->x[0] = fighter;
             unsigned previous_line = ps5_profile_plugin_begin(plan.call[i].index + 1);
+
+#ifdef SSU_MATCH_WATCH
+            if (ssu_fz_self) {
+                FZ_W(ssu_fz_self->callback,plan.call[i].index+1);
+                FZ_W(ssu_fz_self->slot,(unsigned)a.slot<256?(unsigned)a.slot:256u);
+                FZ_BUMP(ssu_fz_self->lines);
+                fz_phase(FZ_PLUGIN);
+            }
+#endif
             rt_call(c, plan.call[i].function);
             ps5_profile_plugin_end(previous_line);
+
+#ifdef SSU_MATCH_WATCH
+            if (ssu_fz_self) { FZ_W(ssu_fz_self->callback,0); fz_phase(FZ_NONE); }
+#endif
         }
         if (plan.next == plan.limit) break;
         AcquireSRWLockShared(&scripts_lock);

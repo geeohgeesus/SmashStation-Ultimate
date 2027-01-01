@@ -30,6 +30,7 @@
 #include <stdio.h>
 
 #include "host.h"
+#include "fp_mode.h"
 
 #define TOKEN_TAG 0xF1BE000000000000ull
 #define TOKEN_USE 0x0000FFFF00000000ull   /* how often the slot was used: an old fiber's token is not the new one's */
@@ -252,6 +253,7 @@ static __declspec(noinline) void arrived(void) {
 static void WINAPI fiber_main(void *param) {
     Fib *f = param;
     arrived();
+    fp_mode_check(1);
 #ifdef OPENSMASH_PS5_STARTUP
     if (++startup_entries <= 4)
         boot_report("Game entered fiber %u at %#llx", startup_entries, (unsigned long long)f->cpu->x[30]);
@@ -293,17 +295,34 @@ HLE(_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_) {
     me->cpu = c;
     st64(save, me->token);
 
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_FIBER_LOCK,0);
+#endif
+
     AcquireSRWLockExclusive(&lock);
     Fib *next = by_token(target);
     int fresh = !next;
+
+#ifdef SSU_MATCH_WATCH
+    fz_wait(FZ_RUN,0);
+#endif
     if (fresh) {   /* a fresh fiber: the frame InitializeFiber prepared at `target` - in a spare slot if there is one */
         if (!nspare) reclaim();
         next = nspare ? spare[--nspare] : NULL;   /* (never `me`: spares are not running) */
         if (next) {
             next->token = TOKEN_TAG | ((next->token + (1ull << 32)) & TOKEN_USE) | (next->token & 0xFFFFFFFF);
+
+#ifdef SSU_MATCH_WATCH
+            FZ_BUMP(ssu_fz.reused);
+            if (!(next->token & TOKEN_USE)) FZ_BUMP(ssu_fz.wraps);
+#endif
             next->finalized = 0;
         }
         started++;
+
+#ifdef SSU_MATCH_WATCH
+        FZ_BUMP(ssu_fz.fresh); fz_phase(FZ_NEW_FIBER);
+#endif
     }
     if (next) next->running++;
     ReleaseSRWLockExclusive(&lock);
@@ -337,9 +356,18 @@ HLE(_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_) {
     Cpu *n = next->cpu;
     n->thread = c->thread; n->tpidrro = c->tpidrro; n->tpidr = c->tpidr; n->fpcr = c->fpcr; n->fpsr = c->fpsr;
     left = me;
+
+#ifdef SSU_MATCH_WATCH
+    if (ssu_fz_self) {
+        FZ_BUMP(ssu_fz_self->switches);
+        FZ_W(ssu_fz_self->fiber,(unsigned)next->token + 1u);
+        fz_phase(FZ_SWITCH);
+    }
+#endif
     SwitchToFiber(next->host);
     /* Resumed - possibly on another thread, whose identity the switcher handed us. */
     arrived();
+    fp_mode_check(1);
 }
 
 #ifdef OPENSMASH_PS5_STARTUP

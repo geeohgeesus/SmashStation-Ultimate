@@ -4,6 +4,7 @@
 #include "boot_view.h"
 #include <ps5platform/videoout.h>
 #include <stdint.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,14 +49,14 @@ int open_screen(void) {
     return rc;
 }
 
-static int present_canvas(void) {
+static int present_area(unsigned x0, unsigned y0, unsigned x1, unsigned y1) {
     const int idx = (int)(marker & 1);
     uint32_t *buffer = mapping + idx * SurfaceBytes/4;
-    for (unsigned y = 0; y < Height; ++y) {
+    for (unsigned y = y0; y < y1; ++y) {
         unsigned ly = y & 127;
         unsigned row = ((ly << 4) & 0x70) ^ ((ly << 5) & 0xf00) ^
                        ((ly << 9) & 0x1000) ^ ((ly << 8) & 0x4000);
-        for (unsigned x = 0; x < Stride; ++x) {
+        for (unsigned x = x0; x < x1; ++x) {
             unsigned lx = x & 127;
             unsigned col = ((lx << 2) & 0xc) ^ ((lx << 5) & 0x380) ^ ((lx << 4) & 0x400) ^
                            ((lx << 6) & 0x800) ^ ((lx << 9) & 0xa000);
@@ -76,6 +77,34 @@ static int present_canvas(void) {
     return -3;
 }
 
+static int present_canvas(void) {
+    return present_area(0, 0, Width, Height);
+}
+
+/* The caller of show_boot owns both buffers until player startup. From
+ * then on only the host's wait loop and Vulkan's first mode query meet
+ * here. Finish the current flip before releasing buffers to the driver. */
+static pthread_mutex_t loading_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned loading_tick;
+static int animate;
+
+int player_loading_screen(int release) {
+    pthread_mutex_lock(&loading_lock);
+    if (release) {
+        animate = 0;
+        close_screen();
+    } else if (registered && mapping && animate) {
+        loading_track(++loading_tick);
+        /* Initialize the other buffer once, then retile just the moving strip. */
+        int rc = loading_tick == 1 ? present_canvas() :
+                 present_area(Left, LoadingY, Left+Track+5, LoadingY+LoadingH);
+        if (rc < 0) animate = 0;
+    }
+    int active = animate && registered;
+    pthread_mutex_unlock(&loading_lock);
+    return active;
+}
+
 int show_screen(const char *base, const char *update, const char *program, const char *action) {
     if (!registered || !mapping) return -1;
     paint_result(base, update, program, action);
@@ -85,7 +114,10 @@ int show_screen(const char *base, const char *update, const char *program, const
 int show_boot(enum boot_stage stage, const char *detail) {
     if (!registered || !mapping) return -1;
     paint_boot(stage, detail);
-    return present_canvas();
+    int rc = present_canvas();
+    loading_tick = 0;
+    animate = stage == BOOT_PLAY && rc == 0;
+    return rc;
 }
 
 int show_services(const char *title, const char **rows, int count, int selected, const char *hint) {

@@ -11,6 +11,8 @@
 #include "../../runtime/net_relay.c"
 #include "../../runtime/net_region.c"
 #include "../../runtime/ps5/mod_rules.h"
+#include "../../runtime/ps5/online_notice.h"
+#include "../../runtime/fp_mode.h"
 #include "../../runtime/ps5/skyline_order.h"
 
 static const char *modules[] = {
@@ -95,6 +97,15 @@ static int room_client(void) {
     for (u64 until = rt_now_ns() + 6000000000ull; rt_now_ns() < until; Sleep(10)) {
         int state = net_join_state(why, sizeof why);
         if (state == NET_JOIN_REFUSED) {
+#ifndef SSU_REFERENCE
+            if (getenv("SSU_TEST_NOTICE")) {
+                const char *msg = ssu_lobby_notice();
+                puts(msg ? msg : "OTHER");
+                reject_say(0, "", "");
+                assert(!ssu_lobby_notice());
+                return 2;
+            }
+#endif
             printf("REFUSED %s\n", why);
             return 2;
         }
@@ -123,6 +134,16 @@ static int room_client(void) {
 }
 
 int main(int argc, char **argv) {
+#ifndef SSU_REFERENCE
+    if (argc == 2 && !strcmp(argv[1], "fp")) {
+        uint32_t saved = fp_mode_get();
+        fp_mode_set(FP_MODE_USUAL | 0x2000u | 1u);
+        assert(fp_mode_check(1) && !fp_mode_check(0));
+        assert((fp_mode_get() & 1u) == 1u);
+        fp_mode_set(saved);
+        return 0;
+    }
+#endif
     assert(argc >= 3 && !((argc-3)%2));
     int patches = atoi(argv[2]), count = (argc-3)/2;
     code = patches < 0 ? count != 0 : patches;

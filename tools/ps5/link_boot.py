@@ -87,6 +87,10 @@ def build_runtime_archive(kit, output, jobs, shader_sdk=None, *, console_player=
         def compile_source(source):
             obj = work / (source.stem + ".o")
             flags = ["-std=gnu++20", "-fexceptions"] if source.suffix == ".cpp" else ["-std=gnu11"]
+            if console_player and os.environ.get("SSU_MATCH_WATCH") == "1" and source.name in (
+                    "host.c", "kernel.c", "gpu_queue.c", "gpu_vk.c", "ipc_vi.c", "hle_fiber.c", "win32.c",
+                    "hle_fight_test.c", "hle_rb_core.c", "hle_each_frame.c", "hle_skyline.c"):
+                flags += ["-DSSU_MATCH_WATCH", "-include", RUNTIME / "ps5/freeze_probe.h"]
             if source.name == "gpu_host1x.c":
                 flags += ["-DSSBU_HAVE_VPX", "-I", RUNTIME.parent / "third_party/libvpx"]
             if source.name == "ipc_opus.c":

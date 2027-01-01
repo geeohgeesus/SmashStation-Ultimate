@@ -36,6 +36,7 @@
 #else
 #include <ps5platform/heap.h>
 #include "ps5/display_surface.h"
+#include "ps5/romfs.h"
 #endif
 
 #include "display.h"
@@ -539,7 +540,13 @@ static VkCommandBuffer cmd(void) {
     if (f->recording) return f->cmd;
     if (f->submitted) {
         u64 t0 = rt_clock_ns();
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_FRAME_FENCE,0);
+#endif
         check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for a frame");
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RUN,0);
+#endif
         u64 elapsed = rt_clock_ns() - t0;
         vk_ns_wait += elapsed;
 #ifdef __PROSPERO__
@@ -1246,6 +1253,55 @@ static void present_spacing_report(void) {
 static int have_immediate, have_mailbox, recreate = 1, shown;
 static VkFormat swap_format = VK_FORMAT_B8G8R8A8_UNORM;
 
+static void read_present_modes(void) {
+    /* present modes: immediate is what vrr needs (tearing) */
+    VkPresentModeKHR modes[16];
+    uint32_t nmodes = 16;
+    VkResult result = vkGetPhysicalDeviceSurfacePresentModesKHR(physical, vk_surface, &nmodes, modes);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) nmodes = 0;
+    for (uint32_t i = 0; i < nmodes; i++) {
+        have_immediate |= modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR;
+        have_mailbox |= modes[i] == VK_PRESENT_MODE_MAILBOX_KHR;
+    }
+    display_set_tearing(have_immediate);
+    VkSurfaceFormatKHR sf[64];
+    uint32_t nsf = 64;
+    result = vkGetPhysicalDeviceSurfaceFormatsKHR(physical, vk_surface, &nsf, sf);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) nsf = 0;
+    int bgra = 0;
+    for (uint32_t i = 0; i < nsf; i++) bgra |= sf[i].format == VK_FORMAT_B8G8R8A8_UNORM;
+    swap_format = bgra || !nsf ? VK_FORMAT_B8G8R8A8_UNORM : sf[0].format;
+}
+
+#ifdef __PROSPERO__
+static PFN_vkGetInstanceProcAddr ps5_late_display;
+static u64 ps5_display_start, ps5_gate_ns, ps5_cache_read_ns, ps5_cache_init_ns, ps5_renderer_start, ps5_renderer_ready;
+
+static VkResult take_ps5_display(PFN_vkGetInstanceProcAddr get_proc) {
+    /* Even listing modes opens VideoOut. Stop the animation and drain the
+     * last flip before making any of those calls, including the early path. */
+    ps5_display_start = rt_now_ns();
+    if (ps5_loading_screen) ps5_loading_screen(1);
+    return ps5_display_surface(get_proc, instance, physical, (VkExtent2D){1920, 1080},
+                               60000, &vk_surface, &display_extent);
+}
+
+static void bind_ps5_display(void) {
+    VkResult result = take_ps5_display(ps5_late_display);
+    ps5_late_display = NULL;
+    if (result != VK_SUCCESS) {
+        ps5_note("Game display could not open");
+        rt_fatal("Could not open the PS5 display plane (%d)", (int)result);
+    }
+    VkBool32 shows = VK_FALSE;
+    if (vkGetPhysicalDeviceSurfaceSupportKHR(physical, queue_family, vk_surface, &shows) != VK_SUCCESS || !shows) {
+        ps5_note("Game display queue unavailable");
+        rt_fatal("PS5 graphics queue cannot present to the display plane");
+    }
+    read_present_modes();
+}
+#endif
+
 static VkPresentModeKHR wanted_mode(void) {
     if ((display_present_flags() & 0x200u) && have_immediate) return VK_PRESENT_MODE_IMMEDIATE_KHR;   /* vrr, SSBU_SPEED: at once */
     /* (`display` pacing cannot see this monitor's refreshes - its panel is another card's - or its rate is no multiple
@@ -1445,13 +1501,19 @@ static void submit(VkSemaphore wait, VkSemaphore signal) {
     vkResetFences(device, 1, &f->done);
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, wait ? 1u : 0u, &wait, &stage, 1, &f->cmd, signal ? 1u : 0u, &signal};
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_SEND,0);
+#endif
     check(vkQueueSubmit(queue, 1, &si, f->done), "submitting a frame");
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RUN,0);
+#endif
     f->submitted = 1;
 }
 
 static void pipeline_cache_tick(void);
 static void vk_warm_gate(void);   /* (the shader loading at the first present) */
-static int vk_gated;   /* (the first present's shader loading done: what is made from here on is made during play) */
+static volatile LONG vk_gated;   /* (the first present's shader loading done: what is made from here on is made during play) */
 static void residents_retire(void);
 static void vk_present_(u64 guest, u32 width, u32 height);
 #ifdef __PROSPERO__
@@ -1495,7 +1557,22 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
     if (recreate) {
         /* (the frame's work so far goes first: making a swap chain waits for the GPU) */
         if (frames[frame_at].recording) { submit(VK_NULL_HANDLE, VK_NULL_HANDLE); ft_forget(&frames[frame_at]); frame_at = (frame_at + 1) % nframes; }
+#ifdef __PROSPERO__
+        /* An empty guest buffer is not a picture. Keep the loader visible
+         * and retry on the next present until a color target is available. */
+        if (!ps5_late_display || find_color(guest)) {
+            if (!vk_gated) {
+                u64 start = rt_now_ns();
+                vk_warm_gate();
+                ps5_gate_ns = rt_now_ns() - start;
+                InterlockedExchange(&vk_gated, 1);
+            }
+            if (ps5_late_display) bind_ps5_display();
+            make_swapchain();
+        }
+#else
         make_swapchain();
+#endif
     }
     Frame *f = &frames[frame_at];
     VkCommandBuffer c = outside();
@@ -1508,7 +1585,13 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
     ps5_previous_draws = vk_stat_drawn;
     ++ps5_picture_id;
 #endif
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_IMAGE,0);
+#endif
     VkResult ar = hold ? VK_NOT_READY : swapchain ? vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f->acquired, VK_NULL_HANDLE, &index) : VK_ERROR_OUT_OF_DATE_KHR;
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RUN,0);
+#endif
     int showing = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR;
     if (ar == VK_SUBOPTIMAL_KHR || ar == VK_ERROR_OUT_OF_DATE_KHR) recreate = 1;
     Readback shot[4];
@@ -1588,18 +1671,33 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
         submit(f->acquired, swap_ready[index]);
         if (ft_pool) ft_present[f - frames] = 1;
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &swap_ready[index], 1, &swapchain, &index, NULL};
+#ifndef __PROSPERO__
         static int gated;
         if (!gated) {   /* (the first present: the warm start's pipelines made first, vk_warm_gate) */
             gated = 1;
             vk_warm_gate();
             vk_gated = 1;
         }
+#endif
         display_before_present();   /* (gpu_display.c: the loading animation stops) */
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_FLIP,0);
+#endif
         VkResult pr = vkQueuePresentKHR(queue, &pi);
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RUN,0);
+#endif
 #ifdef __PROSPERO__
         static int reported_game_present;
         if (!reported_game_present && composed == COMPOSE_GAME && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
             reported_game_present = 1;
+            const u64 now = rt_now_ns();
+            char boot[240];
+            snprintf(boot, sizeof boot,
+                     "First game image queued for display at %.3f s, handoff %.1f ms, renderer %.1f to %.1f ms, cache read %.1f ms, cache init %.1f ms, shader wait %.1f ms",
+                     now/1e9, (now-ps5_display_start)/1e6, ps5_renderer_start/1e6, ps5_renderer_ready/1e6,
+                     ps5_cache_read_ns/1e6, ps5_cache_init_ns/1e6, ps5_gate_ns/1e6);
+            ps5_note(boot);
             fprintf(stderr, "[vulkan] Presented a game render target (%ux%u) on the PS5 display (%ux%u)\n",
                     src->hw, src->hh, swap_w, swap_h);
         }
@@ -1623,7 +1721,13 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
 #endif
     }
     if (nshots) {
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_PICTURE_FENCE,0);
+#endif
         check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for a picture");
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RUN,0);
+#endif
         for (int i = 0; i < nshots; i++) readback_save(&shot[i]);
     }
     frame_at = (frame_at + 1) % nframes;
@@ -2228,7 +2332,13 @@ static void flush_wait(void) {
     if (!f->recording) return;
     submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
     u64 t0 = rt_clock_ns();
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RESULTS_FENCE,0);
+#endif
     check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for results");
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RUN,0);
+#endif
     u64 elapsed = rt_clock_ns() - t0;
     vk_ns_wait += elapsed;
 #ifdef __PROSPERO__
@@ -3300,7 +3410,13 @@ static VShader *find_shader_new(u64 g, int stage, u32 vs_outputs, const CbBindin
         /* (as before: a compute program is waited for up to 250 ms - a skipped launch leaves its outputs, skinned
          * vertices and learned stores, unwritten for a frame; draws are not waited for) */
 #ifdef __PROSPERO__
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_COMPUTE,0);
+#endif
         ps5_wait_compute(&s->state);
+#ifdef SSU_MATCH_WATCH
+        fz_wait(FZ_RUN,0);
+#endif
         u64 done = rt_clock_ns();
         if (done - s->queued_ns >= 16000000ull && ps5_frame_profile_enabled()) {
             u64 started = __atomic_load_n(&s->started_ns, __ATOMIC_ACQUIRE);
@@ -5363,7 +5479,15 @@ static DWORD WINAPI warm_main(void *arg) {
     int worker = id < warm_threads_bg;
 again:
     for (;;) {
-        if (!worker && id >= (warm_urgent ? warm_threads_all : warm_threads_bg)) {   /* (this thread rests: nothing waits for the list) */
+        u32 active = warm_urgent ? warm_threads_all : warm_threads_bg;
+#ifdef __PROSPERO__
+        /* Once every boot record has a worker, don't spend all cores on
+         * future stages and fighters while nnMain is still starting. Leave
+         * the normal menu workers active and keep the others for matches. */
+        if (!__atomic_load_n(&vk_gated, __ATOMIC_ACQUIRE) && !warm_group_open(&warm_groups[WG_BOOT]))
+            active = warm_threads_bg;
+#endif
+        if (!worker && id >= active) {   /* (this thread rests: nothing waits for the list) */
             Sleep(25);
             if (!warm_work_left()) break;
             if (!warm_workers && InterlockedCompareExchange(&warm_workers, 1, 0) == 0) worker = 1;   /* (no worker left: this one) */
@@ -5449,7 +5573,8 @@ static void warm_wake(void) {
  * without a groups file) are made before the game's first frame, with "Shaders N%" beside the loading animation,
  * by every warm thread; they go into our pipeline cache, so the next start has them in a second. A pipeline not made
  * yet when the game first draws with it is made then, and that draw waits (a hitch). SSBU_SHADER_PREWARM_WAIT=0: no
- * wait; N: N seconds at most (as Direct3D 11's). */
+ * wait; N: N seconds at most (as Direct3D 11's). The PS5 default is a short
+ * wait for menu shaders. Its worker pool continues in the background. */
 void watchdog_pause(int on);   /* debug_watchdog.c */
 static int warm_group_left(const WarmGroup *g) { return g->done < (LONG)g->n; }
 static void pipeline_cache_save(int background);
@@ -5501,6 +5626,11 @@ static void vk_warm_gate(void) {
 #endif
     const char *set = getenv("SSBU_SHADER_PREWARM_WAIT");
     double limit_s = set && *set ? atof(set) : 0;
+#ifdef __PROSPERO__
+    /* Only speculative prewarming is timed. A shader needed for a draw
+     * still waits for its actual pipeline. Keep explicit overrides. */
+    if (!set || !*set) limit_s = 0.24;
+#endif
     prepare_wait();   /* (the loading screen shows "Preparing shaders N%" while a cold cache is made) */
     if ((set && *set && limit_s <= 0) || !warm_running || !warm_nrecords || !warm_ngroups) { InterlockedExchange(&warm_urgent, 0); return; }
     u64 t0 = GetTickCount64();
@@ -5798,7 +5928,8 @@ static void warm_start(void) {
     if (vk_warm_only()) warm_budget = 0;   /* (its pipelines are given back as they are made: warm_one) */
     warm_bytes0 = private_bytes();
     warm_t0 = rt_clock_ns();
-    /* every processor but two while the first frame (or a fight's) waits; a quarter of them behind the menus */
+    /* Launch and fight groups can use all but two processors. A quarter
+     * keep warming behind menus and on PS5 after boot jobs are assigned. */
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     u32 cpus = si.dwNumberOfProcessors;
@@ -7804,6 +7935,9 @@ static int draw_objects(void) {
     snprintf(pipeline_cache_path, sizeof pipeline_cache_path, "%s/vulkan_%04x_%04x.pipelines", cache_dir(), limits_vendor, limits_device);
     void *initial = NULL;
     size_t initial_size = 0;
+#ifdef __PROSPERO__
+    u64 cache_start = rt_now_ns();
+#endif
     FILE *f = fopen(pipeline_cache_path, "rb");
     if (f) {
         fseek(f, 0, SEEK_END);
@@ -7812,6 +7946,9 @@ static int draw_objects(void) {
         if (size > 0 && (initial = malloc((size_t)size)) && fread(initial, 1, (size_t)size, f) == (size_t)size) initial_size = (size_t)size;
         fclose(f);
     }
+#ifdef __PROSPERO__
+    ps5_cache_read_ns = rt_now_ns() - cache_start;
+#endif
     /* compute: set 0 - no vertex streams; storage buffers (u0-15) written */
     n = 0;
     b[n++] = (VkDescriptorSetLayoutBinding){SPIRV_BINDING_CBV(0), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
@@ -7828,12 +7965,18 @@ static int draw_objects(void) {
     VkPipelineLayoutCreateInfo cli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &cs_set_layout, 0, NULL};
     if (vkCreatePipelineLayout(device, &cli, NULL, &cs_layout) != VK_SUCCESS) return 0;
 
+#ifdef __PROSPERO__
+    cache_start = rt_now_ns();
+#endif
     VkPipelineCacheCreateInfo pcci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, initial_size, initial};
     if (vkCreatePipelineCache(device, &pcci, NULL, &pipeline_cache) != VK_SUCCESS) {
         pcci.initialDataSize = 0;
         if (vkCreatePipelineCache(device, &pcci, NULL, &pipeline_cache) != VK_SUCCESS) pipeline_cache = VK_NULL_HANDLE;
     }
     if (initial_size) fprintf(stderr, "[vulkan] pipeline cache: %.1f MB from %s\n", initial_size / 1048576.0, pipeline_cache_path);
+#ifdef __PROSPERO__
+    ps5_cache_init_ns = rt_now_ns() - cache_start;
+#endif
     if (pipeline_cache && pcci.initialDataSize) pipeline_cache_kept = initial_size;
     free(initial);
 
@@ -8064,6 +8207,9 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
 #ifdef _WIN32
     nv_cache_vulkan_setup(cache_dir());   /* (NVIDIA's driver cache in the game's folder: before the driver loads, gpu_nvcache.c) */
 #endif
+#ifdef __PROSPERO__
+    ps5_renderer_start = rt_now_ns();
+#endif
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)vk_loader(why, size);
     if (!gipa) return NULL;
     InitializeCriticalSection(&lock);
@@ -8114,11 +8260,7 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
 #ifdef __PROSPERO__
-    r = ps5_display_surface(gipa, instance, physical, (VkExtent2D){1920, 1080}, 60000, &vk_surface, &display_extent);
-    if (r != VK_SUCCESS) {
-        snprintf(why, size, "cannot open the PS5 display plane (%d)", (int)r);
-        return start_undo();
-    }
+    ps5_late_display = NULL;
 #endif
     snprintf(card, sizeof card, "%s", props.deviceName);
     /* (auto: Vulkan on AMD's, NVIDIA's and Intel's cards - gpu_backend.c asked Direct3D 11's choice of card first; this is Vulkan's;
@@ -8157,6 +8299,18 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     uint32_t nfam = 32;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &nfam, fams);
     int family = -1;
+#ifdef __PROSPERO__
+    if (ps5_loading_screen) family = ps5_unique_draw_family(fams, nfam);
+    if (family >= 0) {
+        ps5_late_display = gipa;
+    } else {
+        r = take_ps5_display(gipa);
+        if (r != VK_SUCCESS) {
+            snprintf(why, size, "cannot open the PS5 display plane (%d)", (int)r);
+            return start_undo();
+        }
+    }
+#endif
     for (uint32_t i = 0; i < nfam && family < 0; i++) {
         VkBool32 shows = VK_FALSE;
         if ((fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (fams[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
@@ -8309,21 +8463,7 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
 
     if (!draw_objects()) { snprintf(why, size, "%s: cannot make the drawing's descriptor layouts or stand-in resources", card); return start_undo(); }
 
-    /* present modes: immediate is what vrr needs (tearing) */
-    VkPresentModeKHR modes[16];
-    uint32_t nmodes = 16;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(physical, vk_surface, &nmodes, modes);
-    for (uint32_t i = 0; i < nmodes; i++) {
-        have_immediate |= modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR;
-        have_mailbox |= modes[i] == VK_PRESENT_MODE_MAILBOX_KHR;
-    }
-    display_set_tearing(have_immediate);
-    VkSurfaceFormatKHR sf[64];
-    uint32_t nsf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(physical, vk_surface, &nsf, sf);
-    int bgra = 0;
-    for (uint32_t i = 0; i < nsf; i++) bgra |= sf[i].format == VK_FORMAT_B8G8R8A8_UNORM;
-    swap_format = bgra || !nsf ? VK_FORMAT_B8G8R8A8_UNORM : sf[0].format;
+    if (vk_surface) read_present_modes();
     render_scale = scale_wanted();
     char driver[48];   /* (NVIDIA's own numbering, 10 bits then 8: 610.88; the others' as Vulkan's) */
     if (props.vendorID == 0x10de) snprintf(driver, sizeof driver, "%u.%02u", props.driverVersion >> 22, (props.driverVersion >> 14) & 0xff);
@@ -8339,6 +8479,9 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
 #endif
     makers_start();
     warm_start();
+#ifdef __PROSPERO__
+    ps5_renderer_ready = rt_now_ns();
+#endif
     if (limits_vendor == 0x10de) nv_cache_check(1);
     return &VULKAN;
 }

@@ -31,7 +31,7 @@ Use an empty output directory. The command generates the interface object from t
 
 ```sh
 out="$PWD/build/ssu-v1"
-python tools/ps5/build_launcher.py --kit "$KIT" \
+SSU_MATCH_WATCH=1 python tools/ps5/build_launcher.py --kit "$KIT" \
   --python-sdk "$SDK" --python-source "$CPY" \
   --console-runtime "$BRPS64" --out "$out"
 "$KIT/tools/bin/llvm-nm" --defined-only "$out/launcher.elf" \
@@ -55,7 +55,7 @@ python -m unittest \
   test_ps5_launcher test_ps5_fighter_outline test_ps5_game_card test_ps5_revisions \
   test_mod_switch.Headers test_ps5_full_program test_ps5_unit_queue \
   test_ps5_standalone test_gpu_hotpaths test_ps5_texture_samples \
-  test_ps5_skyline test_ps5_net_mods test_ps5_pacing test_ps5_stages test_ps5_library \
+  test_ps5_skyline test_ps5_wireless test_ps5_startup_wait test_ps5_net_mods test_ps5_pacing test_ps5_stages test_ps5_library \
   test_ps5_recovery test_ps5_build_output test_ps5_roster_layout test_ps5_stage_pack
 cc -std=c11 -Wall -Werror tests/test_stage_routes.c -o "$out/test_stage_routes"
 "$out/test_stage_routes"
@@ -135,7 +135,9 @@ On hardware, check the `[stages]` messages in `player.log`. Registration confirm
 
 ## Plugin builds and cross-platform play
 
-The desktop reference for this comparison is [OpenSmash v0.6.3](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/tree/8bf99afdf689aabbf8f2edef0643b0676fd99ae7). On Linux, set `SSU_OPENSMASH_SOURCE` to the absolute path of an unmodified checkout before running the tests above. The network tests compile the reference directly from that checkout and compare its JOIN mod bytes and Battle Arena key against the SSU code. With the variable unset the tests compare the two paths in the local tree.
+Local Wireless uses the OpenSmash room service and account prompt. Match the region and netplay version on each console, then use **Create a Room** and **Rooms List** in the game. The standard lobby uses version 2. A previously saved version 3 preference still selects its separate lobby.
+
+The desktop reference for this comparison is [OpenSmash v0.6.4](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/tree/7ddc7d110e2f418abd320f94665fa43af32fc99d). On Linux, set `SSU_OPENSMASH_SOURCE` to the absolute path of an unmodified checkout before running the tests above. The network tests compile the reference directly from that checkout and compare its JOIN mod bytes and Battle Arena key against the SSU code. With the variable unset the tests compare the two paths in the local tree.
 
 With the reference checkout present, two additional tests run the desktop and SSU relay clients in separate processes on loopback. Each takes a turn hosting. Both ends must exchange game datagrams in a room with no mods and a room with matching synthetic packs and a desktop-only library. Changing a shared resource size, removing a plugin or toggling patches on one side must produce the usual mod mismatch.
 
@@ -145,7 +147,7 @@ With the reference checkout present, two additional tests run the desktop and SS
 | Two folders include the same plugin build | Both folders count online. The first folder owns the plugin's position and the last copy supplies its contents. All copies undergo local verification. |
 | A player disables and re-enables a pack | The original load order and conflict winner survive. Changing the order deliberately changes which files win. |
 | A folder has only metadata | Its named entry survives with a zero sum. Missing folders or failed reads still stop the selection from being advertised. |
-| Public, private, custom, host, LAN and offline settings | Both players read the same writable configuration. HDR selects protocol 2 for the session without changing the saved protocol, private code or custom destination. |
+| Public, private, custom, host and offline settings | Both players read the same writable configuration. HDR selects protocol 2 for the session without changing the saved protocol, private code or custom destination. |
 
 The comparison uses synthetic files and local clients. Desktop Windows extensions require a console implementation of their functionality. PS5 uses delay-based play and native CSK registration. A first-run roster entry can require a restart before the fighter is available.
 
