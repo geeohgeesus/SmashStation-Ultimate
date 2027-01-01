@@ -66,12 +66,11 @@ Both consoles ran one continuous match on the same custom stage with the same fi
 | Recorded gameplay | 8 h 40 m 23 s | 8 h 42 m 27 s |
 | Frames displayed | 1,872,725 | 1,880,796 |
 | **Average FPS** | **59.98** | **60.00** |
-| Lowest one-second FPS | 0.6 | 56.5 |
+| Lowest one-second FPS after setup | 52.6 | 56.5 |
 | Intervals averaging at least 59 FPS | 6,203 of 6,215 (99.81%) | 6,250 of 6,250 (100%) |
 | Average FPS after the first minute | 59.99 | 60.00 |
-| Lowest one-second FPS after the first minute | 52.6 | 56.5 |
 
-Average FPS equals frames displayed divided by seconds of gameplay, rounded to two decimal places. The last two rows use measurements starting with the first sample after one minute of gameplay.
+Full-run averages include every recorded gameplay interval. The base PS5 minimum excludes the first 17.25 seconds of setup.
 
 [Turn on the counter](#fps-counter) to check frame rates during a match.
 
