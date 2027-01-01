@@ -24,7 +24,9 @@ SmashStation Ultimate brings [OpenSmash-Ultimate](https://github.com/OpenSmash-U
 
 **Online play is back.** SSU fixes the OpenSmash version error that could leave **Online** unresponsive after sign-in. **Local Wireless** opens the OpenSmash sign-in page when needed and lists compatible rooms over the internet.
 
-**Playing with friends?** Choose the same region and netplay version. Version **2** is the default. Updates preserve your saved choice. If you only see yourself online, check **Settings → Online → Now** on both systems. One player chooses **Local Wireless → Create a Room** and the others select **Rooms List**. [See the online guide](#online).
+**Only seeing yourself online?** On your PS5, open **Settings → Online**. Once connected, check the **Now** row for your active netplay version. Version **2** is the default. Updates keep your saved choice.
+
+**Playing with friends?** Make sure your region and netplay version match your friends’ settings. To host, choose **Local Wireless → Create a Room**. To join, open **Local Wireless → Rooms List** and select your friend’s room. [See the online guide](#online).
 
 **Startup is easier to follow.** An animated loading screen stays visible while SSU hands off to the game. If a match freezes, include `freeze.log` when available with your [bug report](#report-a-bug).
 
@@ -161,11 +163,11 @@ Choose **Online** or **Local Wireless** on the game’s main menu. SSU uses the 
 
 PS5 and PC use the same OpenSmash rooms and mod matching rules. This includes compatible movesets, added fighters and extra stage slots.
 
-1. Install the **same downloads** and enable the same mods and variants in the same order on both systems. Include reskins. Leave **ARCropolis code patches** on **Auto** unless a mod requires another setting. The active patch state must match.
+1. Install the **same downloads** as the other players. Match their enabled mods, variants and load order, including reskins. Leave **ARCropolis code patches** on **Auto** unless a mod requires another setting. The active patch state must match.
 2. Close SSU from PS5 Home and reopen it. PC players should also restart after changes. **Settings → Mods → Running now** shows what the current session is using. Changes for the next launch leave the current online session unchanged.
 3. With netplay version 3, use **Settings → Lobby → Rooms** to check for missing or different mods. On version 2, compare your active mods with the host. A costume-only install can differ from a full plugin install. Compare file IDs if the names look identical. OpenSmash uses file paths and sizes for matching, so different releases of the same size can look alike.
 
-OpenSmash [excludes desktop libraries from mod matching](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/blob/v0.6.4/runtime/net_relay.c#L1966-L1998). SSU skips `.dll`, `.so` and `.dylib` files in mixed packs and keeps compatible resources and Switch plugins. A PC-only extension that changes gameplay can still cause a desync. Use the same compatible `.nro` on both systems when available.
+OpenSmash [excludes desktop libraries from mod matching](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/blob/v0.6.4/runtime/net_relay.c#L1966-L1998). SSU skips `.dll`, `.so` and `.dylib` files in mixed packs and keeps compatible resources and Switch plugins. A PC-only extension that changes gameplay can still cause a desync. When available, use the same compatible `.nro` as the other players.
 
 If a plugin fails to build, check `SSU Log/launch.log`. SSU keeps the regular player available for local play while you repair the installation. The launcher only advertises a mod selection it can load.
 
