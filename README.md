@@ -73,36 +73,6 @@ Both consoles ran one continuous match on the same custom stage with the same fi
 
 Average FPS equals frames displayed divided by seconds of gameplay, rounded to two decimal places. The last two rows use measurements starting with the first sample after one minute of gameplay.
 
-### Average gameplay FPS
-
-**Base PS5 · Firmware 13.60 · Eight fighters · 25 mods enabled**
-
-Each build ran three matches. The low is the slowest one-second reading during combat.
-
-| SSU build | Average FPS | Lowest one-second FPS |
-| --- | ---: | ---: |
-| [1.0.7](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.7) | 58.10 | 33.7 |
-| [1.0.8](https://github.com/geeohgeesus/SmashStation-Ultimate/releases/tag/v1.0.8) | **59.73** | **50.7** |
-
-### PS5 Pro gameplay sample
-
-**PS5 Pro · Firmware 14.42 · 25 mods enabled**
-
-A diagnostic build based on SSU 1.0.8 (`1.0.9-test.1` in the logs) averaged **59.96 FPS** over **2 h 19 m 42 s** of recorded gameplay. The lowest one-second reading, **41.9 FPS**, came in the first minute of the sample.
-
-SSU displayed 502,576 frames during the sample. The log recorded frame counts at roughly five-second intervals. **1,655 of 1,672 intervals (99.0%) averaged at least 59 FPS.** The saved logs cover only part of the [overnight test](#gameplay-on-ps5-pro).
-
-### Endurance tests
-
-**SSU 1.0.5 · Eight CPU fighters · One continuous match per console**
-
-Each match ran on a single stage without a crash, freeze or restart during the time shown.
-
-| Console | Firmware | Time in match | Average FPS |
-| --- | --- | ---: | ---: |
-| PS5 Pro | 14.42 | 14 h 36 m 39 s | **57.67** |
-| Base PS5 | 13.60 | 8 h 42 m | **54.89** |
-
 [Turn on the counter](#fps-counter) to check frame rates during a match.
 
 ## What you need
@@ -228,7 +198,7 @@ On the **Game** tab, change **Interface language** for SSU’s menus and **Game 
 
 ### FPS counter
 
-Open **Settings → Game → FPS counter**. The top-left number counts frames displayed over the last second. Taller bars mean longer gaps between frames. The [benchmarks](#benchmarks) below measure gameplay over longer runs.
+Open **Settings → Game → FPS counter**. The top-left number counts frames displayed over the last second. Taller bars mean longer gaps between frames. The [benchmarks](#benchmarks) measure gameplay over longer runs.
 
 ## Online
 
@@ -460,7 +430,7 @@ Testing has yet to cover eight physical controllers, every firmware version, Hew
 
 ## Credits and license
 
-**Huge shout out to [@DrFedarov](https://github.com/DrFedarov)** for finding the source of CPU spikes in busy matches and contributing [PS5 fiber stack reuse](https://github.com/geeohgeesus/SmashStation-Ultimate/pull/9). See the [benchmark comparison](#average-gameplay-fps).
+**Huge shout out to [@DrFedarov](https://github.com/DrFedarov)** for finding the source of CPU spikes in busy matches and contributing [PS5 fiber stack reuse](https://github.com/geeohgeesus/SmashStation-Ultimate/pull/9). See the [base PS5 and PS5 Pro comparison](#benchmarks).
 
 **Huge thanks to [@Denkishi](https://github.com/Denkishi), [@SNO2207](https://github.com/SNO2207) and the entire [OpenSmash-Ultimate team](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/graphs/contributors).** Their work on [ssbu-recomp](https://github.com/Denkishi/ssbu-recomp) and WindowSmash made this port possible. The original PS5 port built on [OpenSmash-Ultimate v0.6.0](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/tree/c08daec2ac1f08edd6c269a596e217b4b369a790), including its ARM64 translator, runtime, graphics and audio systems, controller settings, mod support and online services. See [Releases](https://github.com/geeohgeesus/SmashStation-Ultimate/releases) for details about compatibility with later OpenSmash versions.
 
