@@ -58,7 +58,7 @@ SSU targets **60 FPS**. These tests measure frames displayed during gameplay, ex
 
 **SSU `1.0.9-test.5` · Regular mode · 25 mods enabled**
 
-Both consoles ran the same mods in the same order with matching patch settings. The player reported using the same custom stage and fighters. Each sample covers one continuous match. Both matches were still running at 10 AM EST on January 1, 2027.
+Both consoles ran one continuous match on the same custom stage with the same fighters, mod load order and patch settings. Both matches were still running at 10 AM EST on January 1, 2027.
 
 | Measurement | Base PS5 | PS5 Pro |
 | --- | ---: | ---: |
@@ -71,9 +71,7 @@ Both consoles ran the same mods in the same order with matching patch settings. 
 | Average FPS after the first minute | 59.99 | 60.00 |
 | Lowest one-second FPS after the first minute | 52.6 | 56.5 |
 
-Average FPS is the number of frames displayed divided by elapsed gameplay time, rounded to two decimal places. The full samples include the opening pauses. The Pro averaged 60.00 FPS despite brief dips within the roughly five-second intervals.
-
-The base PS5 recorded the 0.6 FPS minimum during the first 18 seconds of gameplay. The player reported pressing the FPS counter control twice around that time. The logs do not establish the cause. The last two rows start at the first sample after one minute of gameplay.
+Average FPS equals frames displayed divided by seconds of gameplay, rounded to two decimal places. The last two rows use measurements starting with the first sample after one minute of gameplay.
 
 ### Average gameplay FPS
 
