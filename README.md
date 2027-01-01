@@ -54,6 +54,27 @@ For fixes, new features and improvements in each version, see [all SSU releases]
 
 SSU targets **60 FPS**. These tests measure frames displayed during gameplay, excluding menus and loading screens. Stage, fighter lineup, mods and first-time effects can change the results.
 
+### Overnight gameplay on base PS5 and PS5 Pro
+
+**SSU `1.0.9-test.5` · Regular mode · 25 mods enabled**
+
+Both consoles ran the same mods in the same order with matching patch settings. The player reported using the same custom stage and fighters. Each sample covers one continuous match. Both matches were still running at 10 AM EST on January 1, 2027.
+
+| Measurement | Base PS5 | PS5 Pro |
+| --- | ---: | ---: |
+| Firmware | 13.60 | 14.42 |
+| Recorded gameplay | 8 h 40 m 23 s | 8 h 42 m 27 s |
+| Frames displayed | 1,872,725 | 1,880,796 |
+| **Average FPS** | **59.98** | **60.00** |
+| Lowest one-second FPS | 0.6 | 56.5 |
+| Intervals averaging at least 59 FPS | 6,203 of 6,215 (99.81%) | 6,250 of 6,250 (100%) |
+| Average FPS after the first minute | 59.99 | 60.00 |
+| Lowest one-second FPS after the first minute | 52.6 | 56.5 |
+
+Average FPS is the number of frames displayed divided by elapsed gameplay time, rounded to two decimal places. The full samples include the opening pauses. The Pro averaged 60.00 FPS despite brief dips within the roughly five-second intervals.
+
+The base PS5 recorded the 0.6 FPS minimum during the first 18 seconds of gameplay. The player reported pressing the FPS counter control twice around that time. The logs do not establish the cause. The last two rows start at the first sample after one minute of gameplay.
+
 ### Average gameplay FPS
 
 **Base PS5 · Firmware 13.60 · Eight fighters · 25 mods enabled**
